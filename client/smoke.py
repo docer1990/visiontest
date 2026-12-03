@@ -85,6 +85,34 @@ def check_install(binary, jar, env, cwd):
     assert rejected[0] == 1 and not rejected[1] and b"reinstall" in rejected[2], rejected
 
 
+def check_interrupted_output(binary, env, cwd):
+    reader, writer = os.pipe()
+    try:
+        os.set_blocking(writer, False)
+        while True:
+            try:
+                os.write(writer, b"x" * 4096)
+            except BlockingIOError:
+                break
+        os.set_blocking(writer, True)
+        with subprocess.Popen(
+            [binary, "flow", "--help"], env=env, cwd=cwd,
+            stdin=subprocess.DEVNULL, stdout=writer, stderr=subprocess.PIPE,
+        ) as process:
+            try:
+                time.sleep(0.5)
+                assert process.poll() is None, "Expected the full pipe to block CLI output"
+                process.terminate()
+                assert process.wait(timeout=4) == 1, "Expected an interrupted exit"
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+    finally:
+        os.close(writer)
+        os.close(reader)
+
+
 def check_lifecycle_json(invoke, workdir):
     def result(*args):
         code, stdout, stderr = invoke(["daemon", *args, "--json"])
@@ -124,8 +152,10 @@ def main():
             )
             check_install(binary, jar, env, workdir)
             check_mcp(binary, env, workdir)
-            for option in ("--help", "--version"):
-                assert native([option]) == jvm([option]), option
+            native_help, jvm_help = native(["--help"]), jvm(["--help"])
+            assert native_help[0] == jvm_help[0] == 0 and not native_help[2] and not jvm_help[2]
+            assert native_help[1].split() == jvm_help[1].split(), (native_help, jvm_help)
+            assert native(["--version"]) == jvm(["--version"])
             linked_runtime = Path(workdir) / "runtime-link"
             linked_runtime.symlink_to(workdir, target_is_directory=True)
             unsafe = run([binary], env | {"VISIONTEST_DAEMON_DIR": str(linked_runtime)},
@@ -152,6 +182,22 @@ def main():
             assert len(set(results)) == 1, results
             started = json.loads(native(["daemon", "status", "--json"])[1])
             assert started["running"] and started["compatible"], started
+            check_interrupted_output(binary, env, workdir)
+            adb = Path(workdir) / "platform-tools" / "adb"
+            adb.parent.mkdir()
+            adb.write_text("#!/bin/sh\ntouch adb-invoked\nexit 1\n")
+            adb.chmod(0o700)
+            options = Path(workdir) / "java-options"
+            options.write_text("-DANDROID_ADB_SERVER_PORT=5010\n")
+            argfile_env = env | {
+                "JDK_JAVA_OPTIONS": f"@{options}",
+                "ANDROID_HOME": workdir,
+                "ANDROID_SDK_ROOT": workdir,
+                "PATH": f"{adb.parent}:{env['PATH']}",
+            }
+            rejected = run([binary], argfile_env, workdir, ["get_device_info", "-p", "android"])
+            assert rejected[0] == 1 and b"JDK_JAVA_OPTIONS" in rejected[2], rejected
+            assert not (Path(workdir) / "adb-invoked").exists()
             without_java = env | {"JAVA_HOME": str(Path(workdir) / "missing-jdk")}
             warm_args = ["get_device_info", "--help"]
             assert run([binary], without_java, workdir, warm_args) == jvm(warm_args)

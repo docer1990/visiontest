@@ -76,7 +76,9 @@ dispatch. Reinstall the paired assets, stop the old daemon explicitly, and retry
 the operation only after establishing its outcome.
 
 The client preserves the caller cwd, environment, terminal dimensions, stdout
-interactivity, SLF4J and ADB routing properties. It reads stdin on demand, bounds
+interactivity, SLF4J and ADB routing properties. JVM argument files in
+`JDK_JAVA_OPTIONS` require explicit `--standalone` execution. For device calls
+through the daemon, put JVM options directly in the environment variable. It reads stdin on demand, bounds
 framing and socket I/O, and sends cancellation on interruption after dispatch.
 Disconnect or cancellation may leave a native action's outcome uncertain.
 
@@ -86,3 +88,7 @@ Disconnect or cancellation may leave a native action's outcome uncertain.
 both platforms against the JVM client, exercises demand-driven flow input and
 concurrent starts, and uses one isolated owned daemon. Device-side acceptance
 requires real Android and iOS targets and the operations listed in issue #90.
+
+An interruption requests cancellation. If blocked terminal output prevents
+normal cancellation, the client exits and closes its socket after a two-second
+grace period. Disconnect does not confirm that an in-flight native action stopped.

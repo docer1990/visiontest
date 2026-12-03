@@ -119,8 +119,15 @@ fn run() -> Result<u8> {
     }
 
     let interrupted = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register_conditional_shutdown(libc::SIGALRM, 1, Arc::clone(&interrupted))?;
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         signal_hook::flag::register(signal, Arc::clone(&interrupted))?;
+        // SAFETY: alarm is async-signal-safe and bounds cancellation even during a blocked output write.
+        unsafe {
+            signal_hook::low_level::register(signal, || {
+                libc::alarm(2);
+            })?;
+        }
     }
     let runtime = Runtime::new()?;
     let start = || {
@@ -289,6 +296,10 @@ fn execution_request(arguments: Vec<String>) -> Result<Value> {
     for name in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
         if let Some(options) = environment.get(name) {
             for option in shlex::split(options).with_context(|| format!("Invalid {name}"))? {
+                ensure!(
+                    name != "JDK_JAVA_OPTIONS" || !option.starts_with('@'),
+                    "JDK_JAVA_OPTIONS argument files require --standalone; use explicit JVM options to use the daemon"
+                );
                 if let Some(property) = option.strip_prefix("-D") {
                     let (key, value) = property.split_once('=').unwrap_or((property, ""));
                     if key.starts_with("org.slf4j.simpleLogger.") {

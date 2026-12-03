@@ -96,6 +96,30 @@ Ask your agent for a concrete check, for example:
 > Test that continuing from the welcome screen opens Home. Follow this project's
 > build instructions, verify the result, and report the evidence.
 
+## Build and test the CLI from source
+
+From the VisionTest repository root, use JDK 17+, stable Rust with Cargo, and
+`unzip` to build the Kotlin JAR and its matching Rust executable.
+
+```bash
+./gradlew :app:shadowJar
+client/build-client.sh app/build/libs/visiontest.jar app/build/libs/visiontest
+app/build/libs/visiontest --version
+app/build/libs/visiontest daemon status --json
+```
+
+Run the CLI smoke test with Python 3.9+ to check installation, MCP stdio, daemon
+startup, and command parity without a mobile device.
+
+```bash
+python3 client/smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
+```
+
+For a manual device check, start the platform's automation server, then run
+`app/build/libs/visiontest get_device_info -p android --json` with one authorized
+Android device or emulator. Use `-p ios` with one booted iOS simulator. See the
+[installation guide](docs/installation.md) for platform setup.
+
 ## A first CLI test
 
 The installed Rust executable automatically starts and reuses a local Kotlin

@@ -283,16 +283,16 @@ Connect VisionTest to an MCP client:
 
 ```bash
 # Claude Code
-claude mcp add visiontest java -- -jar ~/.local/share/visiontest/visiontest.jar
+claude mcp add visiontest -- visiontest
 
 # OpenAI Codex CLI
-codex mcp add visiontest -- java -jar ~/.local/share/visiontest/visiontest.jar
+codex mcp add visiontest -- visiontest
 ```
 
 <details>
 <summary>Configuration for Claude Desktop, Copilot CLI, and OpenCode</summary>
 
-JSON configuration files require an absolute JAR path; they do not expand `~`.
+Use the absolute path to the installed executable in JSON configuration files; they do not expand `~`.
 
 Claude Desktop uses `~/Library/Application Support/Claude/claude_desktop_config.json`
 on macOS or `~/.config/Claude/claude_desktop_config.json` on Linux:
@@ -301,8 +301,7 @@ on macOS or `~/.config/Claude/claude_desktop_config.json` on Linux:
 {
   "mcpServers": {
     "visiontest": {
-      "command": "java",
-      "args": ["-jar", "/ABSOLUTE/PATH/TO/.local/share/visiontest/visiontest.jar"]
+      "command": "/ABSOLUTE/PATH/TO/.local/bin/visiontest"
     }
   }
 }
@@ -317,7 +316,7 @@ with `"type": "stdio"`. OpenCode uses this entry in a project or user
   "mcp": {
     "visiontest": {
       "type": "local",
-      "command": ["java", "-jar", "/ABSOLUTE/PATH/TO/.local/share/visiontest/visiontest.jar"]
+      "command": ["/ABSOLUTE/PATH/TO/.local/bin/visiontest"]
     }
   }
 }
@@ -325,7 +324,7 @@ with `"type": "stdio"`. OpenCode uses this entry in a project or user
 
 </details>
 
-For MCP, launch the JAR without CLI arguments (or with `serve`). Keep stdout
+For MCP, run `visiontest` without arguments or with `serve`. Keep stdout
 reserved for the protocol. Use discovered tool schemas instead of CLI flags.
 
 ## Configuration

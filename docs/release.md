@@ -17,8 +17,7 @@ Prepare a release from the repository root on the commit intended for publicatio
    - `version` in `app/build.gradle.kts`, which becomes the JAR `Implementation-Version` and CLI/MCP version
    - `versionName` in `automation-server/build.gradle.kts`
 
-   Increment Android `versionCode` so existing installations can upgrade. For
-   VisionTest 1.0.1, use `versionCode = 4`.
+   Increment Android `versionCode` so existing installations can upgrade.
 
 3. Confirm both files agree and commit the version change before tagging. The release tag is the same value with a `v` prefix: `vX.Y.Z`.
 4. Ensure the GitHub CLI is authenticated before using it for remote checks:
@@ -29,13 +28,10 @@ Prepare a release from the repository root on the commit intended for publicatio
 
 ## Local verification
 
-Run the complete local build before publishing:
-
-```bash
-./gradlew build
-```
-
-This exercises the Kotlin/JVM tests, packaged-JAR end-to-end tests, coverage gate, static analysis, and Android module build checks. The release workflow additionally runs the iOS tests and automation-server smoke check on its macOS runner.
+Run the [repository gate](../AGENTS.md#verification), then
+[build and smoke-test the native CLI](../CONTRIBUTING.md#build-and-smoke-test-the-cli)
+against the release JAR. The release workflow also runs the iOS tests and
+automation-server smoke check on macOS.
 
 Release-specific changes and upgrade steps are recorded in
 [the VisionTest 1.0.1 notes](releases/1.0.1.md).
@@ -46,8 +42,9 @@ branch and its final release commit, dispatch the workflow on that branch and
 wait for that run to pass:
 
 ```bash
-gh workflow run android-emulator-smoke.yaml --ref <release-branch>
-gh run list --workflow android-emulator-smoke.yaml --branch <release-branch>
+release_branch=$(git branch --show-current)
+gh workflow run android-emulator-smoke.yaml --ref "$release_branch"
+gh run list --workflow android-emulator-smoke.yaml --branch "$release_branch"
 gh run view RUN_ID
 ```
 
@@ -70,22 +67,22 @@ Tags matching `v*` trigger `.github/workflows/release.yaml`.
 
 ## Pipeline outputs
 
-The release workflow publishes exactly these GitHub Release assets:
+The release publishes these assets. Each binary, APK, JAR, and archive has a
+matching `.sha256` file.
 
 | Asset | Purpose |
-|---|---|
-| `visiontest.jar` | Kotlin MCP server and CLI fat JAR |
-| `visiontest.jar.sha256` | SHA-256 checksum for the JAR |
-| `automation-server.apk` | Android host application |
-| `automation-server.apk.sha256` | SHA-256 checksum for the host APK |
-| `automation-server-test.apk` | Android instrumentation server |
-| `automation-server-test.apk.sha256` | SHA-256 checksum for the instrumentation APK |
+| --- | --- |
+| `visiontest-linux-x86_64`, `visiontest-linux-arm64` | Rust CLI for Linux |
+| `visiontest-darwin-x86_64`, `visiontest-darwin-arm64` | Rust CLI for macOS |
+| `visiontest.jar` | Shared Kotlin daemon and MCP server JAR |
+| `automation-server.apk`, `automation-server-test.apk` | Android app and instrumentation server |
 | `ios-automation-server.tar.gz` | Portable macOS arm64 XCUITest bundle |
-| `ios-automation-server.tar.gz.sha256` | SHA-256 checksum for the iOS bundle |
-| `install.sh` | Network installer |
-| `run-visiontest.sh` | Source-checkout and default-install launcher |
+| `install.sh`, `run-visiontest.sh` | Installer and source launcher |
 
-The iOS build job creates its archive and checksum on macOS. The final release job builds the JAR and both APKs, generates their three checksums, downloads the iOS artifact, and uploads all ten files.
+The package job stages the JAR, both APKs, and the archive from the iOS build
+job. Each native CLI job builds against that same JAR, verifies the pair, and
+runs the isolated CLI smoke test. The publish job gathers the artifacts after
+all four native jobs pass.
 
 ## Verification
 
@@ -111,7 +108,7 @@ gh run list --workflow release.yaml
 gh run view RUN_ID --log-failed
 ```
 
-Identify the failing job first: Kotlin/MCP tests, Android tests, iOS tests or smoke check, iOS bundle construction, or final release staging. Reproduce the corresponding command locally where the required platform is available. For a transient runner or network failure, retry only the failed jobs:
+Identify the failing job first: Kotlin tests, native CLI build or smoke test, Android tests, iOS tests or bundle, or release staging. Reproduce the corresponding command locally where the required platform is available. For a transient runner or network failure, retry only the failed jobs:
 
 ```bash
 gh run rerun RUN_ID --failed

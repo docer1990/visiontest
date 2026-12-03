@@ -15,9 +15,9 @@ The JAR MUST start the MCP stdio server when invoked with no arguments or when i
 MUST NOT construct the CLI tree or load Clikt, Mordant, or device components.
 Authoritative parsing and validation run in the daemon. Root `--standalone` opts
 into execution in the caller JVM. Root help/version and `init` run locally.
-`daemon start`, `daemon status [--json]`, and `daemon stop` run locally without a
-platform or native backend. The internal host sentinel is only recognized as the
-first argument. Root argument files use the local authoritative parser so their
+`daemon start`, `daemon status`, and `daemon stop` run locally without a
+platform or native backend. All three commands accept `--json`. The internal
+host sentinel is only recognized as the first argument. Root argument files use the local authoritative parser so their
 contents and nesting are never reinterpreted by the launcher.
 
 #### Scenario: No arguments

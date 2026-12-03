@@ -53,8 +53,9 @@ Reuse device/server setup across tests/retries until target changes, restarts,
 disconnects or failures. App reuse does not waive the restart before a recorded flow.
 
 Ordinary device commands automatically start and reuse a per-user Kotlin daemon.
-Use `visiontest daemon status --json` to inspect it; lifecycle commands need no
-platform. The host serializes commands and whole flows and exits after 15 idle
+Use `visiontest daemon status --json` to inspect it. Start, status, and stop accept
+`--json` and need no platform. Stop reports acceptance. Use status to confirm
+shutdown. The host serializes commands and whole flows and exits after 15 idle
 minutes. `visiontest --standalone COMMAND ...` executes in the caller JVM. Paths,
 environment, stdin and trace paths belong to each caller. Do not run external or
 standalone automation concurrently with daemon work on the same target.

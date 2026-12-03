@@ -127,7 +127,9 @@ The installed Rust executable automatically starts and reuses a local Kotlin
 daemon for device commands. Warm calls run without a caller JVM. The host retains
 connections and serializes whole commands and flows. Java 17+ is still required
 for the daemon, MCP stdio, standalone mode, and `visiontest init`. Use `visiontest --standalone COMMAND ...` to execute in the caller JVM.
-`visiontest daemon status --json`, `daemon start`, and `daemon stop` need no platform.
+`visiontest daemon start`, `daemon status`, and `daemon stop` need no platform
+and each accepts `--json`. Start reports the running daemon's PID. Stop reports
+whether it accepted the shutdown request. Use status to confirm shutdown.
 The daemon exits after 15 idle minutes. After upgrading, use `visiontest daemon stop`
 to stop the old host, then run the next command explicitly. If a binary and JAR
 mismatch is reported, rerun the installer with matching release assets first.

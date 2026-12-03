@@ -14,7 +14,8 @@ are streamed as bytes, so JSON keeps its original field types and precision.
 | Root `--standalone` | Bundled JVM CLI | Command output and existing exit mapping |
 | Root `@file` | Bundled JVM parser | Command output and existing exit mapping |
 | Root `--trace-performance PATH` or `--trace-performance=PATH` | Requests carry the original arguments to the daemon. Traced local and lifecycle invocations use the JVM trace gateway. | JSONL trace file and original command output |
-| `daemon start`, `daemon stop`, `daemon -h` / `--help`, `daemon` | Native lifecycle control | Text |
+| `daemon start [--json]`, `daemon stop [--json]` | Native lifecycle control | Text / JSON |
+| `daemon -h` / `--help`, `daemon` | Native lifecycle usage | Text |
 | `daemon status [--json]` | Native lifecycle control | Text / JSON |
 | `init [--agent LIST]` | Bundled JVM CLI | Text and project-local skill file |
 

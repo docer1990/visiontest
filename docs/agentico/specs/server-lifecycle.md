@@ -103,9 +103,12 @@ The MCP contract MUST expose Android `stop_automation_server` and iOS `ios_stop_
 ### Requirement: Automatic CLI host lifetime is separate from native lifetime
 
 Ordinary device invocations MUST start or reuse one compatible per-user daemon.
-`daemon start`, `daemon status [--json]`, and `daemon stop` MUST require neither
-a platform nor device inventory and MUST NOT contact a native backend. An idle
-host MUST expire after 15 minutes with no active or queued request. Stop MUST
+`daemon start`, `daemon status`, and `daemon stop` MUST require neither
+a platform nor device inventory and MUST NOT contact a native backend. Each
+command accepts `--json`. Start reports `{"running":true,"pid":123}` after daemon
+readiness. Stop reports `{"accepted":true}` when shutdown is accepted and
+`{"accepted":false}` when no shutdown request is accepted. Use status to observe
+when shutdown is complete. An idle host MUST expire after 15 minutes with no active or queued request. Stop MUST
 reject new work and drain accepted work for at most 30 seconds before cancellation
 and bounded cleanup. The instance lease MUST remain held until active work and
 cleanup settle. Daemon disposal MUST leave independently controlled Android

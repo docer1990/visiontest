@@ -16,7 +16,7 @@ use std::{env, fs};
 const BUILD: &str = include_str!(concat!(env!("OUT_DIR"), "/daemon-build.sha256"));
 const VERSION: &str = include_str!(concat!(env!("OUT_DIR"), "/version"));
 const HELP: &str = include_str!(concat!(env!("OUT_DIR"), "/help"));
-const LIFECYCLE_USAGE: &str = "Usage: visiontest daemon {start|status [--json]|stop}";
+const LIFECYCLE_USAGE: &str = "Usage: visiontest daemon {start|status|stop} [--json]";
 
 fn main() -> ExitCode {
     match run() {
@@ -101,7 +101,7 @@ fn run() -> Result<u8> {
                 println!("{LIFECYCLE_USAGE}");
                 return Ok(0);
             }
-            ["start"] | ["stop"] | ["status"] | ["status", "--json"] => (),
+            ["start" | "status" | "stop"] | ["start" | "status" | "stop", "--json"] => (),
             _ => {
                 eprintln!("{LIFECYCLE_USAGE}");
                 return Ok(2);
@@ -145,7 +145,12 @@ fn run() -> Result<u8> {
     match route {
         Route::Lifecycle(action) if action[0] == "start" => {
             connect(start()?, true)?;
-            println!("Daemon running (PID {}).", runtime.pid()?);
+            let pid = runtime.pid()?;
+            if action.len() == 2 {
+                println!("{}", json!({"running": true, "pid": pid}));
+            } else {
+                println!("Daemon running (PID {pid}).");
+            }
             Ok(0)
         }
         Route::Lifecycle(action) => {
@@ -179,14 +184,13 @@ fn print_lifecycle(action: &[String], response: Option<Value>) -> Result<()> {
                 })
                 .transpose()?
                 .unwrap_or(false);
-            println!(
-                "{}",
-                if accepted {
-                    "Daemon stopping."
-                } else {
-                    "Daemon stopped."
-                }
-            );
+            if action.len() == 2 {
+                println!("{}", json!({"accepted": accepted}));
+            } else if accepted {
+                println!("Daemon stopping.");
+            } else {
+                println!("Daemon stopped.");
+            }
         }
         _ => {
             let status = match response {

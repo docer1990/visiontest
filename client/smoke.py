@@ -85,6 +85,27 @@ def check_install(binary, jar, env, cwd):
     assert rejected[0] == 1 and not rejected[1] and b"reinstall" in rejected[2], rejected
 
 
+def check_lifecycle_json(invoke, workdir):
+    def result(*args):
+        code, stdout, stderr = invoke(["daemon", *args, "--json"])
+        assert code == 0 and not stderr, (args, code, stdout, stderr)
+        return json.loads(stdout)
+
+    assert result("stop") == {"accepted": False}
+    started = result("start")
+    assert type(started["pid"]) is int and started["pid"] > 0, started
+    assert started == {"running": True, "pid": result("status")["pid"]}, started
+    assert result("start") == started
+    assert result("stop") == {"accepted": True}
+    for _ in range(100):
+        if not (Path(workdir) / "ready.json").exists():
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("Owned daemon did not release its registration")
+    assert result("status") == {"running": False}
+
+
 def main():
     binary, jar = map(lambda value: str(Path(value).resolve()), sys.argv[1:])
     java = str(Path(os.environ["JAVA_HOME"]) / "bin/java") if os.getenv("JAVA_HOME") else "java"
@@ -96,6 +117,11 @@ def main():
         try:
             status = native(["daemon", "status", "--json"])
             assert status[0] == 0 and json.loads(status[1]) == {"running": False}, status
+            check_lifecycle_json(native, workdir)
+            check_lifecycle_json(
+                lambda args: native(["--trace-performance", str(Path(workdir) / "lifecycle.jsonl"), *args]),
+                workdir,
+            )
             check_install(binary, jar, env, workdir)
             check_mcp(binary, env, workdir)
             for option in ("--help", "--version"):

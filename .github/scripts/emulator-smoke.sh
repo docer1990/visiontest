@@ -57,7 +57,7 @@ echo "::endgroup::"
 
 
 echo "::group::Fixture wait and recorded flow"
-adb install -r benchmarks/fixtures/android/build/outputs/apk/debug/benchmark-fixture-debug.apk
+adb install -r benchmarks/fixtures/android/build/outputs/apk/debug/android-test-fixture-debug.apk
 adb shell am start -n dev.visiontest.benchmark/.MainActivity --es scenario navigation --es language en
 "$CLI" wait_for_element --platform android --resource-id dev.visiontest.benchmark:id/start --json
 "$CLI" flow --platform android --json --record \

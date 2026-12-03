@@ -168,7 +168,7 @@ isolated Android target:
 ./gradlew :app:shadowJar
 ./gradlew :automation-server:assembleDebug :automation-server:assembleDebugAndroidTest
 ./gradlew :automation-server:installDebug :automation-server:installDebugAndroidTest
-./gradlew :benchmark-fixture:assembleDebug
+./gradlew :android-test-fixture:assembleDebug
 ```
 
 For iOS, change the destination model if necessary. The fixture's derived-data

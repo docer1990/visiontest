@@ -54,7 +54,7 @@ jobs:
           ./gradlew shadowJar \
             :automation-server:assembleDebug \
             :automation-server:assembleDebugAndroidTest \
-            :benchmark-fixture:assembleDebug \
+            :android-test-fixture:assembleDebug \
             --no-daemon
 
       - name: Build native CLI

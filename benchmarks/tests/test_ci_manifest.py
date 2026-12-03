@@ -66,7 +66,7 @@ class CLITests(unittest.TestCase):
         self.output = self.root / 'results/manifest.json'
         self.files = [
             'app/build/libs/visiontest.jar',
-            'benchmarks/fixtures/android/build/outputs/apk/debug/benchmark-fixture-debug.apk',
+            'benchmarks/fixtures/android/build/outputs/apk/debug/android-test-fixture-debug.apk',
             'automation-server/build/outputs/apk/debug/automation-server-debug.apk',
             'automation-server/build/outputs/apk/androidTest/debug/automation-server-debug-androidTest.apk',
         ]

@@ -76,9 +76,9 @@ dispatch. Reinstall the paired assets, stop the old daemon explicitly, and retry
 the operation only after establishing its outcome.
 
 The client preserves the caller cwd, environment, terminal dimensions, stdout
-interactivity, SLF4J and ADB routing properties. JVM argument files in
-`JDK_JAVA_OPTIONS` require explicit `--standalone` execution. For device calls
-through the daemon, put JVM options directly in the environment variable. It reads stdin on demand, bounds
+interactivity, SLF4J and ADB routing properties. For device calls through the daemon, put JVM options directly in their
+environment variables. Option files, agents, and syntax whose interpretation
+differs between the native client and Java require explicit `--standalone`. It reads stdin on demand, bounds
 framing and socket I/O, and sends cancellation on interruption after dispatch.
 Disconnect or cancellation may leave a native action's outcome uncertain.
 

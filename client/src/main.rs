@@ -295,10 +295,28 @@ fn execution_request(arguments: Vec<String>) -> Result<Value> {
     let mut routing = BTreeMap::new();
     for name in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
         if let Some(options) = environment.get(name) {
+            ensure!(
+                !options.chars().any(|character| {
+                    matches!(character, '#' | '\\')
+                        || (character.is_control() && !matches!(character, '\t' | '\n'))
+                        || (character.is_whitespace() && !character.is_ascii())
+                }),
+                "Ambiguous {name} syntax requires --standalone",
+            );
             for option in shlex::split(options).with_context(|| format!("Invalid {name}"))? {
                 ensure!(
-                    name != "JDK_JAVA_OPTIONS" || !option.starts_with('@'),
-                    "JDK_JAVA_OPTIONS argument files require --standalone; use explicit JVM options to use the daemon"
+                    ![
+                        "@",
+                        "-XX:VMOptionsFile=",
+                        "-XX:Flags=",
+                        "-javaagent:",
+                        "-agentlib:",
+                        "-agentpath:",
+                        "-Xrun",
+                    ]
+                    .iter()
+                    .any(|prefix| option.starts_with(prefix)),
+                    "Option files and Java agents in {name} require --standalone",
                 );
                 if let Some(property) = option.strip_prefix("-D") {
                     let (key, value) = property.split_once('=').unwrap_or((property, ""));

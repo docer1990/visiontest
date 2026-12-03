@@ -189,15 +189,22 @@ def main():
             adb.chmod(0o700)
             options = Path(workdir) / "java-options"
             options.write_text("-DANDROID_ADB_SERVER_PORT=5010\n")
-            argfile_env = env | {
-                "JDK_JAVA_OPTIONS": f"@{options}",
+            fake_adb_env = env | {
                 "ANDROID_HOME": workdir,
                 "ANDROID_SDK_ROOT": workdir,
                 "PATH": f"{adb.parent}:{env['PATH']}",
             }
-            rejected = run([binary], argfile_env, workdir, ["get_device_info", "-p", "android"])
-            assert rejected[0] == 1 and b"JDK_JAVA_OPTIONS" in rejected[2], rejected
-            assert not (Path(workdir) / "adb-invoked").exists()
+            for name, value in (
+                ("JDK_JAVA_OPTIONS", f"@{options}"),
+                ("JDK_JAVA_OPTIONS", "-cp # -DANDROID_ADB_SERVER_PORT=5010"),
+                ("JAVA_TOOL_OPTIONS", "-Dexample=1\r-DANDROID_ADB_SERVER_PORT=5010"),
+                ("_JAVA_OPTIONS", f"-XX:VMOptionsFile={options}"),
+            ):
+                rejected = run(
+                    [binary], fake_adb_env | {name: value}, workdir, ["get_device_info", "-p", "android"],
+                )
+                assert rejected[0] == 1 and name.encode() in rejected[2], rejected
+                assert not (Path(workdir) / "adb-invoked").exists()
             without_java = env | {"JAVA_HOME": str(Path(workdir) / "missing-jdk")}
             warm_args = ["get_device_info", "--help"]
             assert run([binary], without_java, workdir, warm_args) == jvm(warm_args)

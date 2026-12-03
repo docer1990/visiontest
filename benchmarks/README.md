@@ -159,6 +159,9 @@ available and otherwise skips. The harness and lifecycle tests need no Python
 packages or real device. Validate workflow YAML with an available YAML parser,
 and run `actionlint .github/workflows/command-benchmarks.yaml` when installed.
 
+For a warm Rust versus JVM client comparison against the same daemon, use
+the [daemon benchmark](../docs/benchmarks/daemon.md) with `--native-cli`.
+
 ## Build native artifacts and fixtures
 
 Build the host JAR and Android server APK pair, then install the pair on the
@@ -168,7 +171,7 @@ isolated Android target:
 ./gradlew :app:shadowJar
 ./gradlew :automation-server:assembleDebug :automation-server:assembleDebugAndroidTest
 ./gradlew :automation-server:installDebug :automation-server:installDebugAndroidTest
-./gradlew :benchmark-fixture:assembleDebug
+./gradlew :android-test-fixture:assembleDebug
 ```
 
 For iOS, change the destination model if necessary. The fixture's derived-data
@@ -317,7 +320,7 @@ subsequent collection. Do not silently omit failed attempts from a report.
 | Option | Meaning |
 | --- | --- |
 | `--mode cli` / `mcp` | Fresh CLI command process / MCP stdio tool invocation |
-| `--lifecycle warm` | Native backend stays running; MCP reuses an initialized process per case and tracing state; CLI still starts a new JVM |
+| `--lifecycle warm` | Native backend stays running; MCP reuses an initialized process per case and tracing state; the checked-in JVM CLI prefix starts a new JVM |
 | `--lifecycle host-cold` | Fresh host process per attempt, including MCP initialization and shutdown |
 | `--tracing paired` | Matched off/on trials for overhead comparison |
 | `--tracing off` / `on` | Single-state trials; `--samples` counts individual measured attempts per case |

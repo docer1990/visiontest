@@ -7,6 +7,8 @@ TD-020 records the architecture. This delivery preserves the shared operations
 from TD-003 and the flow engine from TD-016. It changes host process lifetime,
 not native RPC methods, UI observation freshness or MCP execution.
 
+The [installed Rust CLI](native-cli.md) uses this same protocol and host lifecycle.
+
 ## Entry points
 
 Ordinary device commands use a local daemon and start it automatically if absent.

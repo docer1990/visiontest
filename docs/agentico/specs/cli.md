@@ -4,6 +4,9 @@
 
 The command-line interface provides scriptable access to selected VisionTest operations while preserving the no-argument MCP stdio entry point used by agent hosts.
 
+The installed Rust executable and bundled Kotlin JAR use the
+[native CLI contract](native-cli.md) for entry point routing and release pairing.
+
 ## Requirements
 
 ### Requirement: The entry point routes MCP and CLI modes by the first argument
@@ -12,9 +15,9 @@ The JAR MUST start the MCP stdio server when invoked with no arguments or when i
 MUST NOT construct the CLI tree or load Clikt, Mordant, or device components.
 Authoritative parsing and validation run in the daemon. Root `--standalone` opts
 into execution in the caller JVM. Root help/version and `init` run locally.
-`daemon start`, `daemon status [--json]`, and `daemon stop` run locally without a
-platform or native backend. The internal host sentinel is only recognized as the
-first argument. Root argument files use the local authoritative parser so their
+`daemon start`, `daemon status`, and `daemon stop` run locally without a
+platform or native backend. All three commands accept `--json`. The internal
+host sentinel is only recognized as the first argument. Root argument files use the local authoritative parser so their
 contents and nesting are never reinterpreted by the launcher.
 
 #### Scenario: No arguments
@@ -42,7 +45,7 @@ contents and nesting are never reinterpreted by the launcher.
 - **When** `daemon status --json` is invoked while stopped
 - **Then** it SHALL emit `{"running":false}` and exit 0
 - **When** ordinary device commands start the host
-- **Then** separate client JVMs SHALL reuse the same host PID and reusable component graph
+- **Then** separate CLI invocations SHALL reuse the same host PID and reusable component graph
 - **And** the host SHALL be detached from the launching client process group
 - **And** incompatible execution SHALL report explicit stop/restart guidance without fallback or replay
 

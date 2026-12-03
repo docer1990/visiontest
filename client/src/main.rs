@@ -1,0 +1,390 @@
+mod protocol;
+mod runtime;
+
+use anyhow::{Context, Result, ensure};
+use protocol::{Connection, valid_build};
+use runtime::Runtime;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::{self, IsTerminal, Read};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::{Arc, atomic::AtomicBool};
+use std::{env, fs};
+
+const BUILD: &str = include_str!(concat!(env!("OUT_DIR"), "/daemon-build.sha256"));
+const VERSION: &str = include_str!(concat!(env!("OUT_DIR"), "/version"));
+const HELP: &str = include_str!(concat!(env!("OUT_DIR"), "/help"));
+const LIFECYCLE_USAGE: &str = "Usage: visiontest daemon {start|status|stop} [--json]";
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("Daemon communication failed: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Route<'a> {
+    Kotlin,
+    Lifecycle(&'a [String]),
+    Execute,
+    StartServer,
+}
+
+fn route(arguments: &[String]) -> Route<'_> {
+    if arguments.is_empty() || matches!(arguments[0].as_str(), "serve" | "--internal-daemon-host") {
+        return Route::Kotlin;
+    }
+    let mut kotlin_lifecycle = false;
+    let mut root_local = false;
+    let mut cursor = arguments.iter().enumerate();
+    while let Some((index, argument)) = cursor.next() {
+        match argument.as_str() {
+            "--" => break,
+            "--standalone" | "--help" | "-h" | "--version" => root_local = true,
+            "--trace-performance" => {
+                kotlin_lifecycle = true;
+                cursor.next();
+            }
+            option if option.starts_with("--trace-performance=") => kotlin_lifecycle = true,
+            option if option.starts_with('-') => kotlin_lifecycle = true,
+            "init" => return Route::Kotlin,
+            "daemon" if root_local || kotlin_lifecycle => return Route::Kotlin,
+            "daemon" => return Route::Lifecycle(&arguments[index + 1..]),
+            file if file.starts_with('@') && !file.starts_with("@@") => return Route::Kotlin,
+            "start_automation_server" if !root_local => return Route::StartServer,
+            _ => break,
+        }
+    }
+    if root_local {
+        Route::Kotlin
+    } else {
+        Route::Execute
+    }
+}
+
+fn run() -> Result<u8> {
+    let arguments = env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| anyhow::anyhow!("Command arguments must be UTF-8"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let version = VERSION.trim();
+    let build = BUILD.trim();
+    ensure!(
+        valid_build(build) && !version.is_empty(),
+        "Unbound client; build it with client/build-client.sh"
+    );
+    match arguments.as_slice() {
+        [arg] if matches!(arg.as_str(), "--help" | "-h") => {
+            print!("{HELP}");
+            return Ok(0);
+        }
+        [arg] if arg == "--version" => {
+            println!("visiontest version {version}");
+            return Ok(0);
+        }
+        _ => (),
+    }
+
+    let route = route(&arguments);
+    if let Route::Lifecycle(action) = &route {
+        match &action.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            [] | ["-h"] | ["--help"] => {
+                println!("{LIFECYCLE_USAGE}");
+                return Ok(0);
+            }
+            ["start" | "status" | "stop"] | ["start" | "status" | "stop", "--json"] => (),
+            _ => {
+                eprintln!("{LIFECYCLE_USAGE}");
+                return Ok(2);
+            }
+        }
+    }
+    let jar = jar_path()?;
+    verify_jar(&jar, build)?;
+    if arguments == ["--internal-check-install"] {
+        return Ok(0);
+    }
+    if route == Route::Kotlin {
+        return Err(java(&jar).args(&arguments).exec())
+            .context("Cannot launch Java; set JAVA_HOME or add java to PATH");
+    }
+
+    let interrupted = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register_conditional_shutdown(libc::SIGALRM, 1, Arc::clone(&interrupted))?;
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        signal_hook::flag::register(signal, Arc::clone(&interrupted))?;
+        // SAFETY: alarm is async-signal-safe and bounds cancellation even during a blocked output write.
+        unsafe {
+            signal_hook::low_level::register(signal, || {
+                libc::alarm(2);
+            })?;
+        }
+    }
+    let runtime = Runtime::new()?;
+    let start = || {
+        runtime.start(&interrupted, || {
+            java(&jar)
+                .arg("--internal-daemon-host")
+                .env("VISIONTEST_DAEMON_DIR", runtime.directory())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("Cannot start daemon; set JAVA_HOME or add java to PATH")?;
+            Ok(())
+        })
+    };
+    let connect = |stream, execution| -> Result<_> {
+        let connection = Connection::new(stream, &interrupted)?;
+        connection.handshake(version, build, execution)?;
+        Ok(connection)
+    };
+
+    match route {
+        Route::Lifecycle(action) if action[0] == "start" => {
+            connect(start()?, true)?;
+            let pid = runtime.pid()?;
+            if action.len() == 2 {
+                println!("{}", json!({"running": true, "pid": pid}));
+            } else {
+                println!("Daemon running (PID {pid}).");
+            }
+            Ok(0)
+        }
+        Route::Lifecycle(action) => {
+            let kind = action[0].as_str();
+            let response = runtime
+                .connect()?
+                .map(|stream| connect(stream, false)?.control(kind))
+                .transpose()?;
+            print_lifecycle(action, response)?;
+            Ok(0)
+        }
+        Route::Execute | Route::StartServer => {
+            let show_progress = route == Route::StartServer
+                && io::stderr().is_terminal()
+                && env::var_os("TERM").is_none_or(|term| term != "dumb");
+            let request = execution_request(arguments)?;
+            connect(start()?, true)?.execute(request, show_progress)
+        }
+        Route::Kotlin => unreachable!(),
+    }
+}
+
+fn print_lifecycle(action: &[String], response: Option<Value>) -> Result<()> {
+    match action[0].as_str() {
+        "stop" => {
+            let accepted = response
+                .map(|value| {
+                    value["accepted"]
+                        .as_bool()
+                        .context("Invalid daemon stop response")
+                })
+                .transpose()?
+                .unwrap_or(false);
+            if action.len() == 2 {
+                println!("{}", json!({"accepted": accepted}));
+            } else if accepted {
+                println!("Daemon stopping.");
+            } else {
+                println!("Daemon stopped.");
+            }
+        }
+        _ => {
+            let status = match response {
+                Some(mut value) if value["details"].is_object() => value["details"].take(),
+                Some(_) => anyhow::bail!("Invalid daemon status response"),
+                None => json!({"running": false}),
+            };
+            if action.len() == 2 {
+                println!("{status}");
+            } else if status.get("pid").is_some() {
+                println!(
+                    "Daemon running (PID {}, compatible={}).",
+                    status["pid"], status["compatible"]
+                );
+            } else {
+                println!("Daemon stopped.");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn jar_path() -> Result<PathBuf> {
+    if let Some(path) = env::var_os("VISIONTEST_JAR") {
+        return Ok(PathBuf::from(path));
+    }
+    let binary = env::current_exe()?.canonicalize()?;
+    Ok(binary.with_file_name("visiontest.jar"))
+}
+
+fn verify_jar(path: &Path, build: &str) -> Result<()> {
+    let verify = || -> Result<()> {
+        let mut zip = zip::ZipArchive::new(fs::File::open(path)?)?;
+        let mut value = String::new();
+        zip.by_name("daemon-build.sha256")?
+            .take(256)
+            .read_to_string(&mut value)?;
+        ensure!(
+            value.trim() == build,
+            "JAR build differs from the client build"
+        );
+        Ok(())
+    };
+    verify().with_context(|| {
+        format!(
+            "Cannot use {}; reinstall the matching visiontest executable and JAR",
+            path.display()
+        )
+    })
+}
+
+fn java(jar: &Path) -> Command {
+    let executable = env::var_os("JAVA_HOME")
+        .filter(|path| !path.is_empty())
+        .map_or_else(
+            || PathBuf::from("java"),
+            |path| PathBuf::from(path).join("bin/java"),
+        );
+    let mut command = Command::new(executable);
+    command.arg("-jar").arg(jar);
+    command
+}
+
+fn execution_request(arguments: Vec<String>) -> Result<Value> {
+    let environment: BTreeMap<_, _> = env::vars_os()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    let (mut width, mut height) = (0, 0);
+    let interactive = io::stdout().is_terminal();
+    if interactive && io::stdin().is_terminal() {
+        // SAFETY: ioctl fills the winsize at the supplied writable address.
+        let mut dimensions: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut dimensions) } == 0 {
+            width = dimensions.ws_col;
+            height = dimensions.ws_row;
+        }
+    }
+    let dimension = |measured, name, default| {
+        if (1..=10_000).contains(&measured) {
+            return measured;
+        }
+        environment
+            .get(name)
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|value| (1..=10_000).contains(value))
+            .unwrap_or(default)
+    };
+
+    let mut logging = BTreeMap::new();
+    let mut routing = BTreeMap::new();
+    for name in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
+        if let Some(options) = environment.get(name) {
+            ensure!(
+                !options.chars().any(|character| {
+                    matches!(character, '#' | '\\')
+                        || (character.is_control() && !matches!(character, '\t' | '\n'))
+                        || (character.is_whitespace() && !character.is_ascii())
+                }),
+                "Ambiguous {name} syntax requires --standalone",
+            );
+            for option in shlex::split(options).with_context(|| format!("Invalid {name}"))? {
+                ensure!(
+                    ![
+                        "@",
+                        "-XX:VMOptionsFile=",
+                        "-XX:Flags=",
+                        "-javaagent:",
+                        "-agentlib:",
+                        "-agentpath:",
+                        "-Xrun",
+                    ]
+                    .iter()
+                    .any(|prefix| option.starts_with(prefix)),
+                    "Option files and Java agents in {name} require --standalone",
+                );
+                if let Some(property) = option.strip_prefix("-D") {
+                    let (key, value) = property.split_once('=').unwrap_or((property, ""));
+                    if key.starts_with("org.slf4j.simpleLogger.") {
+                        logging.insert(key.to_owned(), value.to_owned());
+                    }
+                    if key == "ANDROID_ADB_SERVER_PORT" {
+                        routing.insert(key.to_owned(), value.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let cwd = env::current_dir()?;
+    Ok(json!({
+        "arguments": arguments, "cwd": cwd.to_str().context("Caller directory must be UTF-8")?,
+        "loggingProperties": logging, "routingProperties": routing,
+        "terminal": {
+            "width": dimension(width, "COLUMNS", 79),
+            "height": dimension(height, "LINES", 24),
+            "interactive": interactive
+        },
+        "environment": environment
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_root_start_command_selects_startup_progress() {
+        for args in [
+            vec!["start_automation_server", "-p", "ios"],
+            vec![
+                "--trace-performance",
+                "trace.jsonl",
+                "start_automation_server",
+                "-p",
+                "ios",
+            ],
+        ] {
+            let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            assert_eq!(route(&args), Route::StartServer);
+        }
+        let args = ["input_text", "start_automation_server"].map(String::from);
+        assert_eq!(route(&args), Route::Execute);
+    }
+
+    #[test]
+    fn command_arguments_never_select_a_launcher_route() {
+        let cases = [
+            (vec!["input_text", "--standalone"], Route::Execute),
+            (vec!["flow", "--step", "daemon"], Route::Execute),
+            (vec!["--", "daemon"], Route::Execute),
+            (
+                vec!["--trace-performance", "daemon", "flow"],
+                Route::Execute,
+            ),
+            (vec!["--standalone", "flow"], Route::Kotlin),
+            (vec!["@commands.txt"], Route::Kotlin),
+            (vec!["@@commands.txt"], Route::Execute),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(
+                route(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>()),
+                expected
+            );
+        }
+    }
+}

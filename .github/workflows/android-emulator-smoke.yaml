@@ -7,7 +7,7 @@ name: Android Emulator Smoke Test
 # flaky.
 #
 # This drives the REAL end-to-end chain a user (or agent) uses: the visiontest
-# CLI from the fat JAR -> adam/adb -> APK install -> instrumentation -> JSON-RPC
+# Rust CLI -> Kotlin daemon -> adam/adb -> APK install -> instrumentation -> JSON-RPC
 # server on the device.
 
 on:
@@ -54,7 +54,13 @@ jobs:
           ./gradlew shadowJar \
             :automation-server:assembleDebug \
             :automation-server:assembleDebugAndroidTest \
+            :android-test-fixture:assembleDebug \
             --no-daemon
+
+      - name: Build native CLI
+        run: |
+          rustup toolchain install stable --profile minimal
+          client/build-client.sh app/build/libs/visiontest.jar app/build/libs/visiontest
 
       - name: Run smoke test on emulator
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
@@ -66,7 +72,7 @@ jobs:
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           # The action runs `script` through `sh -c` (dash on ubuntu-latest), so
           # the smoke test lives in a bash file instead of inline: dash rejects
-          # `set -o pipefail`, which the `java ... | tee` pipelines rely on.
+          # `set -o pipefail`, which the `visiontest ... | tee` pipelines rely on.
           script: bash .github/scripts/emulator-smoke.sh
 
       - name: Upload smoke artifacts
@@ -76,6 +82,8 @@ jobs:
           name: emulator-smoke
           path: |
             smoke-screenshot.png
+            smoke-flow.json
+            flow-artifacts/
             install.log
             start.log
           if-no-files-found: ignore

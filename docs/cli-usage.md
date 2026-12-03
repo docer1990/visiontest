@@ -43,8 +43,7 @@ iOS `--bundle-id` must be nonblank and does not count as a selector; Android
 rejects it.
 
 Upgrade both Android automation APKs or the iOS XCUITest bundle before using
-these new native methods or targeted input. Updating only the CLI/MCP JAR is
-insufficient. Restart the automation server after upgrading its artifacts.
+these new native methods or targeted input. Update the platform server alongside the VisionTest CLI and JAR. Restart the automation server after upgrading its artifacts.
 Inspect the action result and verify the app outcome. All 14 UI interactions
 support opt-in `--json`, including `tap_on_element`, gestures and keyboard/alert
 actions. JSON results contain `success` without JSON-RPC framing. A normal
@@ -87,8 +86,8 @@ hide stderr, since this can remove meaningful errors or application text.
 SLF4J system properties can override packaged defaults, for example:
 
 ```bash
-java -Dorg.slf4j.simpleLogger.defaultLogLevel=debug \
-  -jar ~/.local/share/visiontest/visiontest.jar available_device -p android --json
+JAVA_TOOL_OPTIONS="-Dorg.slf4j.simpleLogger.defaultLogLevel=debug" \
+  visiontest available_device -p android --json
 ```
 
 Debug logging can be verbose. Use it to investigate a specific problem, then

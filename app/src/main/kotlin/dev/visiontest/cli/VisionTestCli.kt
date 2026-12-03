@@ -59,8 +59,8 @@ class VisionTestCli internal constructor(
     readStdin: () -> String = { System.`in`.bufferedReader().readText() },
     acquireComponents: ((TraceRuntime) -> ComponentHolder)? = null,
 ) : NoOpCliktCommand(name = "visiontest", help =
-    "Device commands automatically reuse a local daemon. Manage it with daemon start, daemon status [--json], " +
-        "or daemon stop. Use --standalone to execute in this JVM.") {
+    "Device commands automatically reuse a local daemon. Manage it with daemon start, daemon status, " +
+        "or daemon stop. Add --json for structured lifecycle output. Use --standalone to execute in this JVM.") {
     @Suppress("UnusedPrivateProperty")
     private val standalone by option("--standalone", help = "Execute device commands in this JVM").flag()
 

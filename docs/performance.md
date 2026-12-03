@@ -28,12 +28,12 @@ Set the environment variable on the server process, for example:
 
 ```bash
 VISIONTEST_TRACE_PERFORMANCE=./traces/mcp.jsonl \
-  java -jar ~/.local/share/visiontest/visiontest.jar
+  visiontest serve
 ```
 
 For a managed MCP server, configure the same variable in its server environment.
 The server reads it once at startup; missing or blank values disable tracing.
-Starting the JAR without arguments or with `serve` selects MCP mode. Arguments
+Starting VisionTest without arguments or with `serve` selects MCP mode. Arguments
 after `serve` are ignored, so use the environment rather than a CLI trace option
 for that mode. Stop the server normally to allow the session to drain.
 

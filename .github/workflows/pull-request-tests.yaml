@@ -42,6 +42,25 @@ jobs:
           name: app-test-results
           path: app/build/test-results/
 
+  native-cli-tests:
+    name: Rust CLI and Kotlin daemon parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - run: cargo fmt --manifest-path client/Cargo.toml --check
+      - run: cargo clippy --locked --manifest-path client/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --locked --manifest-path client/Cargo.toml
+      - run: ./gradlew :app:shadowJar --no-daemon
+      - run: client/build-client.sh app/build/libs/visiontest.jar app/build/libs/visiontest
+      - run: python3 client/smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
+
   automation-server-tests:
     name: Automation Server Tests (:automation-server)
     runs-on: ubuntu-latest

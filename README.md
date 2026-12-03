@@ -72,7 +72,8 @@ curl -fsSL https://github.com/docer1990/visiontest/releases/latest/download/inst
 ```
 
 The installer verifies downloads and installs the launcher under `~/.local/bin`.
-It installs the JAR and Android APK pair, plus the prebuilt iOS bundle on macOS
+It installs the native CLI, its matching Kotlin JAR, and the Android APK pair,
+plus the prebuilt iOS bundle on macOS
 arm64. Add `~/.local/bin` to PATH if needed. See the
 [installation guide](docs/installation.md) for platform setup, custom paths and
 the iOS source fallback.
@@ -95,14 +96,47 @@ Ask your agent for a concrete check, for example:
 > Test that continuing from the welcome screen opens Home. Follow this project's
 > build instructions, verify the result, and report the evidence.
 
+## Build and test the CLI from source
+
+From the VisionTest repository root, use JDK 17+, stable Rust with Cargo, and
+`unzip` to build the Kotlin JAR and its matching Rust executable.
+
+```bash
+./gradlew :app:shadowJar
+client/build-client.sh app/build/libs/visiontest.jar app/build/libs/visiontest
+app/build/libs/visiontest --version
+app/build/libs/visiontest daemon status --json
+```
+
+Run the CLI smoke test with Python 3.9+ to check installation, MCP stdio, daemon
+startup, and command parity without a mobile device.
+
+```bash
+python3 client/smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
+```
+
+For a manual device check, start the platform's automation server, then run
+`app/build/libs/visiontest get_device_info -p android --json` with one authorized
+Android device or emulator. Use `-p ios` with one booted iOS simulator. See the
+[installation guide](docs/installation.md) for platform setup. In a terminal,
+`start_automation_server` shows an animated indicator while waiting for the server.
+
 ## A first CLI test
 
-Device commands automatically start and reuse a local Kotlin daemon. Each invocation
-is a fresh client; the host retains connections and serializes whole commands and
-flows. Use `visiontest --standalone COMMAND ...` to execute in the caller JVM.
-`visiontest daemon status --json`, `daemon start`, and `daemon stop` need no platform.
-The daemon exits after 15 idle minutes. After upgrading, stop the old host and retry
-explicitly; incompatible builds are never replaced silently.
+The installed Rust executable automatically starts and reuses a local Kotlin
+daemon for device commands. Warm calls run without a caller JVM. The host retains
+connections and serializes whole commands and flows. Java 17+ is still required
+for the daemon, MCP stdio, standalone mode, and `visiontest init`. Use `visiontest --standalone COMMAND ...` to execute in the caller JVM.
+`visiontest daemon start`, `daemon status`, and `daemon stop` need no platform
+and each accepts `--json`. Start reports the running daemon's PID. Stop reports
+whether it accepted the shutdown request. Use status to confirm shutdown.
+The daemon exits after 15 idle minutes. After upgrading, use `visiontest daemon stop`
+to stop the old host, then run the next command explicitly. If a binary and JAR
+mismatch is reported, rerun the installer with matching release assets first.
+
+To uninstall, stop the daemon and remove `~/.local/bin/visiontest` and the
+VisionTest installation directory (default `~/.local/share/visiontest`, or
+the directory selected via `VISIONTEST_DIR`).
 
 Use exactly one usable Android device or one booted iOS simulator. The daemon checks
 inventory for each operation; external MCP and standalone clients must also be
@@ -249,16 +283,16 @@ Connect VisionTest to an MCP client:
 
 ```bash
 # Claude Code
-claude mcp add visiontest java -- -jar ~/.local/share/visiontest/visiontest.jar
+claude mcp add visiontest -- visiontest
 
 # OpenAI Codex CLI
-codex mcp add visiontest -- java -jar ~/.local/share/visiontest/visiontest.jar
+codex mcp add visiontest -- visiontest
 ```
 
 <details>
 <summary>Configuration for Claude Desktop, Copilot CLI, and OpenCode</summary>
 
-JSON configuration files require an absolute JAR path; they do not expand `~`.
+Use the absolute path to the installed executable in JSON configuration files; they do not expand `~`.
 
 Claude Desktop uses `~/Library/Application Support/Claude/claude_desktop_config.json`
 on macOS or `~/.config/Claude/claude_desktop_config.json` on Linux:
@@ -267,8 +301,7 @@ on macOS or `~/.config/Claude/claude_desktop_config.json` on Linux:
 {
   "mcpServers": {
     "visiontest": {
-      "command": "java",
-      "args": ["-jar", "/ABSOLUTE/PATH/TO/.local/share/visiontest/visiontest.jar"]
+      "command": "/ABSOLUTE/PATH/TO/.local/bin/visiontest"
     }
   }
 }
@@ -283,7 +316,7 @@ with `"type": "stdio"`. OpenCode uses this entry in a project or user
   "mcp": {
     "visiontest": {
       "type": "local",
-      "command": ["java", "-jar", "/ABSOLUTE/PATH/TO/.local/share/visiontest/visiontest.jar"]
+      "command": ["/ABSOLUTE/PATH/TO/.local/bin/visiontest"]
     }
   }
 }
@@ -291,7 +324,7 @@ with `"type": "stdio"`. OpenCode uses this entry in a project or user
 
 </details>
 
-For MCP, launch the JAR without CLI arguments (or with `serve`). Keep stdout
+For MCP, run `visiontest` without arguments or with `serve`. Keep stdout
 reserved for the protocol. Use discovered tool schemas instead of CLI flags.
 
 ## Configuration

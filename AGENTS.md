@@ -15,9 +15,10 @@ usage belongs in `README.md`; the skill installed into other projects by
 
 ## Architecture
 
-VisionTest has three runtime components:
+VisionTest has four runtime components:
 
-- `app/`: Kotlin/JVM MCP server and CLI
+- `client/`: Rust installed CLI and Unix socket client
+- `app/`: Kotlin/JVM MCP server, daemon, and authoritative CLI parser
 - `automation-server/`: Android UIAutomator instrumentation server
 - `ios-automation-server/`: iOS XCUITest automation server
 

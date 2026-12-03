@@ -1,5 +1,10 @@
 # Test mobile apps with VisionTest
 
+The installed VisionTest CLI uses a native executable and starts a Kotlin daemon
+for device commands. Java 17+ is required for the daemon, standalone mode, and
+`visiontest init`. After updating VisionTest, run `visiontest daemon stop` if the
+running daemon is from an earlier build.
+
 ## Workflow
 
 Establish the platform, app ID, target, starting state and expected outcome.

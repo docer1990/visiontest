@@ -72,7 +72,8 @@ curl -fsSL https://github.com/docer1990/visiontest/releases/latest/download/inst
 ```
 
 The installer verifies downloads and installs the launcher under `~/.local/bin`.
-It installs the JAR and Android APK pair, plus the prebuilt iOS bundle on macOS
+It installs the native CLI, its matching Kotlin JAR, and the Android APK pair,
+plus the prebuilt iOS bundle on macOS
 arm64. Add `~/.local/bin` to PATH if needed. See the
 [installation guide](docs/installation.md) for platform setup, custom paths and
 the iOS source fallback.
@@ -97,12 +98,18 @@ Ask your agent for a concrete check, for example:
 
 ## A first CLI test
 
-Device commands automatically start and reuse a local Kotlin daemon. Each invocation
-is a fresh client; the host retains connections and serializes whole commands and
-flows. Use `visiontest --standalone COMMAND ...` to execute in the caller JVM.
+The installed Rust executable automatically starts and reuses a local Kotlin
+daemon for device commands. Warm calls run without a caller JVM. The host retains
+connections and serializes whole commands and flows. Java 17+ is still required
+for the daemon, MCP stdio, standalone mode, and `visiontest init`. Use `visiontest --standalone COMMAND ...` to execute in the caller JVM.
 `visiontest daemon status --json`, `daemon start`, and `daemon stop` need no platform.
-The daemon exits after 15 idle minutes. After upgrading, stop the old host and retry
-explicitly; incompatible builds are never replaced silently.
+The daemon exits after 15 idle minutes. After upgrading, use `visiontest daemon stop`
+to stop the old host, then run the next command explicitly. If a binary and JAR
+mismatch is reported, rerun the installer with matching release assets first.
+
+To uninstall, stop the daemon and remove `~/.local/bin/visiontest` and the
+VisionTest installation directory (default `~/.local/share/visiontest`, or
+the directory selected via `VISIONTEST_DIR`).
 
 Use exactly one usable Android device or one booted iOS simulator. The daemon checks
 inventory for each operation; external MCP and standalone clients must also be

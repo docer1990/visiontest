@@ -133,8 +133,9 @@ contract is [docs/agentico/specs/cli.md](docs/agentico/specs/cli.md); use
 `visiontest --help` to inspect the built artifact. CLI adapters delegate to the
 same registrar operations exposed through MCP.
 
-Ordinary device CLI calls forward through a lightweight client to the per-user
-Unix-socket daemon; `--standalone` keeps execution in the caller JVM. Lifecycle
+The installed Rust client in `client/` forwards device calls to the per-user
+Unix-socket daemon. `--standalone` selects the JVM CLI. The thin JVM client remains
+available through `java -jar` for source development and parity measurements. Lifecycle
 commands run without platform/device setup. Authoritative parsing stays in the
 existing CLI, and retained `DaemonComponents` wrap the same registrar graph. Keep
 request cwd/environment/stdin/trace/output scoped to `CliExecutionContext`; never
@@ -474,6 +475,27 @@ curl -X POST http://localhost:9009/jsonrpc -H 'Content-Type: application/json' \
 # Stop the server: kill the xcodebuild process (Ctrl+C in Terminal 1)
 ```
 
+### Building and testing the Rust CLI
+
+Install stable Rust, Cargo, Java 17+, and `unzip` for a source build. Build the
+fat JAR and generate a matching executable from that exact JAR.
+
+```bash
+./gradlew :app:shadowJar
+client/build-client.sh app/build/libs/visiontest.jar app/build/libs/visiontest
+cargo fmt --manifest-path client/Cargo.toml --check
+cargo clippy --locked --manifest-path client/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path client/Cargo.toml
+python3 client/smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
+```
+
+`run-visiontest.sh` picks up the adjacent executable automatically. Build it again
+after modifying the JAR. The build obtains root help from Kotlin and embeds the
+JAR's version and fingerprint. Init executes in the paired JAR and reads its
+embedded skill resource directly. Release builds use the same staged JAR for
+all four macOS and Linux architecture builds. Installed release users need Java
+but can install without Rust or Cargo.
+
 ### Testing the Installer
 
 You can test `install.sh` locally without publishing a release using `--local-jar`:
@@ -514,7 +536,10 @@ HOME="$INSTALL_TEST_HOME" PATH="$INSTALL_TEST_BIN:$PATH" \
   "$INSTALL_TEST_BIN/visiontest" --help
 ```
 
-The `EXIT` trap removes only the validated temporary root. Local-JAR mode skips downloading the JAR, APKs, and iOS bundle from GitHub Releases — it copies your local build instead. Agent setup is no longer performed by `install.sh`; use `visiontest init --agent <agents>` to install agent instructions when needed.
+The `EXIT` trap removes only the validated temporary root. Local-JAR mode uses
+a matching executable next to the JAR, a binary passed with `--local-client
+PATH`, or a source build through `client/build-client.sh` when Cargo is available.
+It skips APK and iOS bundle downloads. Agent setup is no longer performed by `install.sh`; use `visiontest init --agent <agents>` to install agent instructions when needed.
 
 ## Extending VisionTest
 

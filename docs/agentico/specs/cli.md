@@ -4,6 +4,9 @@
 
 The command-line interface provides scriptable access to selected VisionTest operations while preserving the no-argument MCP stdio entry point used by agent hosts.
 
+The installed Rust executable and bundled Kotlin JAR use the
+[native CLI contract](native-cli.md) for entry point routing and release pairing.
+
 ## Requirements
 
 ### Requirement: The entry point routes MCP and CLI modes by the first argument
@@ -42,7 +45,7 @@ contents and nesting are never reinterpreted by the launcher.
 - **When** `daemon status --json` is invoked while stopped
 - **Then** it SHALL emit `{"running":false}` and exit 0
 - **When** ordinary device commands start the host
-- **Then** separate client JVMs SHALL reuse the same host PID and reusable component graph
+- **Then** separate CLI invocations SHALL reuse the same host PID and reusable component graph
 - **And** the host SHALL be detached from the launching client process group
 - **And** incompatible execution SHALL report explicit stop/restart guidance without fallback or replay
 

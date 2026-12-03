@@ -115,3 +115,6 @@ flow-artifacts/
 # Empty Directory
 # ===================================
 android-server/
+
+# Rust CLI
+/client/target/

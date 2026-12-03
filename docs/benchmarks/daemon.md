@@ -1,8 +1,9 @@
 # Automatic CLI daemon: behavior and measurement
 
 Ordinary device commands start and reuse a per-user Kotlin host automatically.
-Each invocation still starts a fresh client JVM. The client forwards arguments and
-caller context; the host parses the existing CLI and calls the same registrars as
+The installed Rust executable forwards arguments and caller context without a
+caller JVM. The JVM client remains available through the JAR for comparison. In
+both cases, the host parses the existing CLI and calls the same registrars as
 standalone CLI and MCP. UI observations, target inventory and native health are
 fresh. Reusing a host does not cache UI results.
 
@@ -75,6 +76,11 @@ ANDROID_HOME="$HOME/Library/Android/sdk" PATH="$HOME/Library/Android/sdk/platfor
 python3 -m benchmarks.daemon --platform ios \
   --target SIMULATOR_UDID --output benchmarks/daemon-results/ios --repetitions 10
 ```
+
+Pass `--native-cli app/build/libs/visiontest` to alternate Rust and JVM warm
+invocations against the same daemon and backend. Build that executable from the
+measured JAR before running the collection. Paired samples retain raw output and
+record byte-for-byte equality, which can differ for reports with timing fields.
 
 The runner creates an isolated private daemon directory and stops that host in
 cleanup. It does not start/stop native servers, install apps or shut down devices.

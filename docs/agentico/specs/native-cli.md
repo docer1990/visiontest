@@ -27,6 +27,11 @@ The parser still enforces platform-specific option rules, including iOS-only
 stdin demand, recording and artifact paths use the existing Kotlin flow engine.
 See the [CLI contract](cli.md) for exit codes, validation and output semantics.
 
+For interactive native CLI invocations of `start_automation_server`, stderr
+shows an animated wait indicator when the daemon takes time to respond. It clears
+before the first result or diagnostic, or when the request ends. Redirected
+stderr and terminals with `TERM=dumb` receive the usual command output.
+
 | Command | Platform | Command-specific arguments and options | Output |
 | --- | --- | --- | --- |
 | `flow` | Both | `--bundle-id`, `--compact`, `--type`, `--region`, `--include-bounds`, `--observe`, `--on-failure`, `--evidence-timeout`, `--step`, `--file`, `--stdin`, `--json`, `--record`, `--step-timeout`, `--timeout` | Text / JSON + artifacts |

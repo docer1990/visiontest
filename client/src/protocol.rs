@@ -60,14 +60,14 @@ impl<'a> Connection<'a> {
         Ok(response)
     }
 
-    pub fn execute(&self, mut request: Value) -> Result<u8> {
+    pub fn execute(&self, mut request: Value, show_progress: bool) -> Result<u8> {
         let id = uuid::Uuid::new_v4().to_string();
         request["kind"] = json!("execute");
         request["requestId"] = json!(&id);
         let frame = encode(&request)?;
         let result = self
             .write(&frame, Instant::now() + CONTROL, true)
-            .and_then(|()| self.execution_response(&id));
+            .and_then(|()| self.execution_response(&id, show_progress));
         if let Err(error) = result {
             // A partial frame may have reached the host. Disconnect also cancels host work.
             if let Ok(cancel) = encode(&json!({"kind": "cancel", "requestId": id})) {
@@ -80,13 +80,17 @@ impl<'a> Connection<'a> {
         result
     }
 
-    fn execution_response(&self, id: &str) -> Result<u8> {
+    fn execution_response(&self, id: &str, show_progress: bool) -> Result<u8> {
         let deadline = Instant::now() + Duration::from_secs(7200);
+        let mut progress = show_progress.then(StartupProgress::new);
         let mut total = 0;
         let mut requested = false;
         let mut input: Option<(mpsc::Receiver<_>, Instant)> = None;
         loop {
             let frame = self.receive(deadline, || {
+                if let Some(progress) = &mut progress {
+                    progress.tick();
+                }
                 let Some((receiver, expiry)) = &input else {
                     return Ok(());
                 };
@@ -107,6 +111,7 @@ impl<'a> Connection<'a> {
             );
             match frame["kind"].as_str() {
                 Some(stream @ ("stdout" | "stderr")) => {
+                    drop(progress.take());
                     let bytes = STANDARD
                         .decode(frame["data"].as_str().context("Missing output data")?)
                         .context("Invalid base64 output")?;
@@ -211,6 +216,44 @@ impl<'a> Connection<'a> {
     fn check_signal(&self) -> Result<()> {
         ensure!(!self.interrupted.load(Ordering::Relaxed), "Interrupted");
         Ok(())
+    }
+}
+
+struct StartupProgress {
+    next_frame: Instant,
+    frame: usize,
+}
+
+impl StartupProgress {
+    fn new() -> Self {
+        Self {
+            next_frame: Instant::now() + Duration::from_millis(400),
+            frame: 0,
+        }
+    }
+
+    fn tick(&mut self) {
+        const FRAMES: [char; 4] = ['|', '/', '-', '\\'];
+        let now = Instant::now();
+        if now < self.next_frame {
+            return;
+        }
+        let mut stderr = io::stderr().lock();
+        let indicator = FRAMES[self.frame % FRAMES.len()];
+        let _ = write!(stderr, "\r{indicator} Waiting for the automation server...");
+        let _ = stderr.flush();
+        self.frame += 1;
+        self.next_frame = now + Duration::from_millis(100);
+    }
+}
+
+impl Drop for StartupProgress {
+    fn drop(&mut self) {
+        if self.frame > 0 {
+            let mut stderr = io::stderr().lock();
+            let _ = stderr.write_all(b"\r\x1b[2K");
+            let _ = stderr.flush();
+        }
     }
 }
 
@@ -336,7 +379,7 @@ mod tests {
         });
         let connection = Connection::new(client, &flag).unwrap();
         let error = connection
-            .execute(json!({"arguments": ["flow"]}))
+            .execute(json!({"arguments": ["flow"]}), false)
             .unwrap_err();
         assert!(error.to_string().contains("Interrupted"));
         peer.join().unwrap();
@@ -356,7 +399,7 @@ mod tests {
         let flag = AtomicBool::new(false);
         let connection = Connection::new(client, &flag).unwrap();
         let error = connection
-            .execute(json!({"arguments": ["flow"]}))
+            .execute(json!({"arguments": ["flow"]}), false)
             .unwrap_err();
         assert!(error.to_string().contains("dispatch outcome is uncertain"));
         peer.join().unwrap();

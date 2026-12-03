@@ -118,7 +118,8 @@ python3 client/smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
 For a manual device check, start the platform's automation server, then run
 `app/build/libs/visiontest get_device_info -p android --json` with one authorized
 Android device or emulator. Use `-p ios` with one booted iOS simulator. See the
-[installation guide](docs/installation.md) for platform setup.
+[installation guide](docs/installation.md) for platform setup. In a terminal,
+`start_automation_server` shows an animated indicator while waiting for the server.
 
 ## A first CLI test
 

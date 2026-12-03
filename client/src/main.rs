@@ -33,6 +33,7 @@ enum Route<'a> {
     Kotlin,
     Lifecycle(&'a [String]),
     Execute,
+    StartServer,
 }
 
 fn route(arguments: &[String]) -> Route<'_> {
@@ -56,6 +57,7 @@ fn route(arguments: &[String]) -> Route<'_> {
             "daemon" if root_local || kotlin_lifecycle => return Route::Kotlin,
             "daemon" => return Route::Lifecycle(&arguments[index + 1..]),
             file if file.starts_with('@') && !file.starts_with("@@") => return Route::Kotlin,
+            "start_automation_server" if !root_local => return Route::StartServer,
             _ => break,
         }
     }
@@ -155,9 +157,12 @@ fn run() -> Result<u8> {
             print_lifecycle(action, response)?;
             Ok(0)
         }
-        Route::Execute => {
+        Route::Execute | Route::StartServer => {
+            let show_progress = route == Route::StartServer
+                && io::stderr().is_terminal()
+                && env::var_os("TERM").is_none_or(|term| term != "dumb");
             let request = execution_request(arguments)?;
-            connect(start()?, true)?.execute(request)
+            connect(start()?, true)?.execute(request, show_progress)
         }
         Route::Kotlin => unreachable!(),
     }
@@ -308,6 +313,25 @@ fn execution_request(arguments: Vec<String>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_root_start_command_selects_startup_progress() {
+        for args in [
+            vec!["start_automation_server", "-p", "ios"],
+            vec![
+                "--trace-performance",
+                "trace.jsonl",
+                "start_automation_server",
+                "-p",
+                "ios",
+            ],
+        ] {
+            let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            assert_eq!(route(&args), Route::StartServer);
+        }
+        let args = ["input_text", "start_automation_server"].map(String::from);
+        assert_eq!(route(&args), Route::Execute);
+    }
 
     #[test]
     fn command_arguments_never_select_a_launcher_route() {

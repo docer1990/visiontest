@@ -396,6 +396,9 @@ download_ios_bundle() {
 
 link_client() {
     mkdir -p "$BIN_DIR"
+    if [ "$RESOLVED_VISIONTEST_HOME" -ef "$BIN_DIR" ]; then
+        return
+    fi
     chmod 755 "$BIN_DIR"
     local link_stage
     link_stage=$(mktemp -d "$BIN_DIR/.visiontest.XXXXXX")

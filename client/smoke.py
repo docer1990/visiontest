@@ -84,6 +84,13 @@ def check_install(binary, jar, env, cwd):
     )
     assert rejected[0] == 1 and not rejected[1] and b"reinstall" in rejected[2], rejected
 
+    direct_env = install_env | {"VISIONTEST_DIR": str(bin_dir)}
+    direct = run(["bash"], direct_env, cwd, args)
+    assert direct[0] == 0, direct
+    assert installed.is_file() and not installed.is_symlink()
+    assert (bin_dir / "visiontest.jar").is_file()
+    assert run([str(installed)], direct_env, cwd, ["--version"])[0] == 0
+
 
 def check_interrupted_output(binary, env, cwd):
     reader, writer = os.pipe()

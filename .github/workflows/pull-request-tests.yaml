@@ -94,7 +94,7 @@ jobs:
   ios-automation-tests:
     name: iOS Automation Server Tests
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -149,9 +149,10 @@ jobs:
           trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
 
           echo "Waiting for /health on :9009..."
-          for i in $(seq 1 120); do
-            if curl -sf http://localhost:9009/health > /dev/null; then
-              echo "Server healthy after ~$((i*2))s"
+          started=$SECONDS
+          while true; do
+            if curl --max-time 2 -sf http://localhost:9009/health > /dev/null; then
+              echo "Server healthy after $((SECONDS-started))s"
               break
             fi
             if ! kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -159,7 +160,7 @@ jobs:
               tail -150 server-xcodebuild.log
               exit 1
             fi
-            if [ "$i" = 120 ]; then
+            if (( SECONDS - started >= 240 )); then
               echo "Server did not become healthy within 240s"
               tail -150 server-xcodebuild.log
               exit 1
@@ -168,21 +169,21 @@ jobs:
           done
 
           echo "device.getInfo:"
-          INFO=$(curl -sf -X POST http://localhost:9009/jsonrpc \
+          INFO=$(curl --max-time 30 -sf -X POST http://localhost:9009/jsonrpc \
             -H 'Content-Type: application/json' \
             -d '{"jsonrpc":"2.0","id":1,"method":"device.getInfo","params":{}}')
           echo "$INFO"
           echo "$INFO" | grep -q '"result"'
 
           echo "ui.tapByCoordinates:"
-          TAP=$(curl -sf -X POST http://localhost:9009/jsonrpc \
+          TAP=$(curl --max-time 30 -sf -X POST http://localhost:9009/jsonrpc \
             -H 'Content-Type: application/json' \
             -d '{"jsonrpc":"2.0","id":2,"method":"ui.tapByCoordinates","params":{"x":100,"y":200}}')
           echo "$TAP"
           echo "$TAP" | grep -q '"result"'
 
           echo "unknown method returns a JSON-RPC error (not a crash):"
-          ERR=$(curl -s -X POST http://localhost:9009/jsonrpc \
+          ERR=$(curl --max-time 30 -s -X POST http://localhost:9009/jsonrpc \
             -H 'Content-Type: application/json' \
             -d '{"jsonrpc":"2.0","id":3,"method":"no.suchMethod","params":{}}')
           echo "$ERR"

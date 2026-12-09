@@ -185,26 +185,28 @@ def collect(prefix, *, platform_name, target, output, repetitions, timeout_ms, e
                             if index % 2:
                                 clients.reverse()
                         paired_outputs = []
-                        for client_mode, client_prefix in clients:
-                            trace = output / f'{name}-{client_mode}-{index}.trace.jsonl'
-                            phase = 'first_use' if index == 0 else 'subsequent'
-                            setup = prepare(prefix, platform_name=platform_name, target=target, timeout_ms=timeout_ms, env=env)
-                            if setup['setup_error']:
-                                row = {'duration_ns': None, 'duration_ms': None, 'exit_code': None, 'stdout': '',
-                                       'stderr': '', 'timed_out': False, 'mode': client_mode, 'phase': phase,
-                                       'command': command, 'uncertain': False, 'trace_complete': False}
-                            else:
-                                row = execute(client_prefix, command, mode=client_mode, phase=phase,
-                                              timeout_ms=timeout_ms, env=env, trace_path=trace)
-                            row.update(case=name, iteration=index, rss_kib=rss_kib(status().get('pid')), **setup)
-                            paired_outputs.append(row)
-                        if len(paired_outputs) == 2:
-                            first, second = paired_outputs
-                            parity = all(first[key] == second[key] for key in ('exit_code', 'stdout', 'stderr'))
+                        try:
+                            for client_mode, client_prefix in clients:
+                                trace = output / f'{name}-{client_mode}-{index}.trace.jsonl'
+                                phase = 'first_use' if index == 0 else 'subsequent'
+                                setup = prepare(prefix, platform_name=platform_name, target=target, timeout_ms=timeout_ms, env=env)
+                                if setup['setup_error']:
+                                    row = {'duration_ns': None, 'duration_ms': None, 'exit_code': None, 'stdout': '',
+                                           'stderr': '', 'timed_out': False, 'mode': client_mode, 'phase': phase,
+                                           'command': command, 'uncertain': False, 'trace_complete': False}
+                                else:
+                                    row = execute(client_prefix, command, mode=client_mode, phase=phase,
+                                                  timeout_ms=timeout_ms, env=env, trace_path=trace)
+                                row.update(case=name, iteration=index, rss_kib=rss_kib(status().get('pid')), **setup)
+                                paired_outputs.append(row)
+                            if len(paired_outputs) == 2:
+                                first, second = paired_outputs
+                                parity = all(first[key] == second[key] for key in ('exit_code', 'stdout', 'stderr'))
+                                for row in paired_outputs:
+                                    row['paired_output_equal'] = parity
+                        finally:
                             for row in paired_outputs:
-                                row['paired_output_equal'] = parity
-                        for row in paired_outputs:
-                            record(row)
+                                record(row)
                     if mode == 'daemon':
                         time.sleep(1)
                         record({'mode': mode, 'phase': 'idle_rss', 'case': name,

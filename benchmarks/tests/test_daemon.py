@@ -71,6 +71,24 @@ class DaemonBenchmarkTest(unittest.TestCase):
                               '--json'], calls[6][0])
             self.assertEqual(calls[6][0], calls[9][0])
 
+    def test_interrupted_pair_preserves_completed_measurement(self):
+        result = dict(exit_code=0, stdout='{}', stderr='', timed_out=False)
+
+        def execute(prefix, command, *, mode, phase, **kwargs):
+            if mode == 'rust':
+                raise KeyboardInterrupt
+            return {**result, 'mode': mode, 'phase': phase}
+
+        with tempfile.TemporaryDirectory() as temporary, patch.object(daemon, 'run_process', return_value=result):
+            output = Path(temporary) / 'result'
+            with self.assertRaises(KeyboardInterrupt):
+                daemon.collect(['java'], native_prefix=['rust'], platform_name='ios', target='fixture',
+                               output=output, repetitions=1, timeout_ms=1000, env={}, execute=execute,
+                               prepare=lambda *args, **kwargs: {'setup_error': None})
+            rows = [json.loads(line) for line in (output / 'samples.jsonl').read_text().splitlines()]
+            self.assertEqual(('daemon', 'first_use'), (rows[-1]['mode'], rows[-1]['phase']))
+            self.assertNotIn('paired_output_equal', rows[-1])
+
     def test_complete_trace_exposes_host_costs_and_no_initialization_is_explicit_zero(self):
         result = dict(duration_ns=1200000, exit_code=0, stdout='{}', stderr='', timed_out=False)
         rows = [dict(type='session'), dict(stage='invocation', durationNs=23),

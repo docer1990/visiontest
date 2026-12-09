@@ -137,10 +137,11 @@ jobs:
       - name: Smoke test the automation server (health + JSON-RPC)
         run: |
           set -euo pipefail
-          xcodebuild test-without-building \
+          NSUnbufferedIO=YES xcodebuild test-without-building \
             -project ios-automation-server/IOSAutomationServer.xcodeproj \
             -scheme IOSAutomationServer \
             -destination 'platform=iOS Simulator,name=iPhone 17' \
+            -parallel-testing-enabled NO \
             -only-testing:IOSAutomationServerUITests/AutomationServerUITest/testRunAutomationServer \
             > server-xcodebuild.log 2>&1 &
           SERVER_PID=$!
@@ -148,11 +149,13 @@ jobs:
           # fails early — a leaked runner keeps the simulator and port busy.
           trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
 
-          echo "Waiting for /health on :9009..."
+          echo "Waiting for XCUITest to enter testRunAutomationServer..."
           started=$SECONDS
+          phase="XCUITest startup"
+          timeout=600
           while true; do
             if curl --max-time 2 -sf http://localhost:9009/health > /dev/null; then
-              echo "Server healthy after $((SECONDS-started))s"
+              echo "Server healthy on :9009"
               break
             fi
             if ! kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -160,8 +163,14 @@ jobs:
               tail -150 server-xcodebuild.log
               exit 1
             fi
-            if (( SECONDS - started >= 240 )); then
-              echo "Server did not become healthy within 240s"
+            if [[ "$phase" == "XCUITest startup" ]] && grep -Fq 'Starting iOS Automation Server (XCUITest)' server-xcodebuild.log; then
+              echo "XCUITest entered the server test after $((SECONDS-started))s. Waiting for /health..."
+              phase="HTTP server startup"
+              started=$SECONDS
+              timeout=240
+            fi
+            if (( SECONDS - started >= timeout )); then
+              echo "$phase timed out after ${timeout}s"
               tail -150 server-xcodebuild.log
               exit 1
             fi

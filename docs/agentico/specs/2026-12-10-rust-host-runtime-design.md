@@ -13,3 +13,20 @@
 ## Existing contracts
 
 TD-003 defines shared operation dispatch, TD-005 defines screenshot persistence, and TD-016 defines prepared flow execution and dispatch evidence. TD-020 and TD-021 describe the Kotlin daemon and its Rust client. Their lifecycle and transport contracts are the compatibility baseline. [Issue #42](https://github.com/docer1990/visiontest/issues/42) owns explicit device selection.
+
+## Parity coverage
+
+The [installed CLI contract](native-cli.md) maps each command to its platforms,
+options, and presentation formats. The [MCP stdio fixture](../../../app/src/test/kotlin/dev/visiontest/McpStdioE2ETest.kt)
+defines the shipped tool set. These are the comparison inventories for the port.
+
+| Surface | Rust development mode | Verification |
+| --- | --- | --- |
+| `get_device_info` | Android and iOS, raw text and structured JSON, daemon and standalone | Wire fixtures and real-target JSON comparison |
+| `screenshot` | Android and iOS, default or explicit host output path, daemon and standalone | Wire fixtures, atomic writes, real-target PNG |
+| `android_get_device_info`, `ios_get_device_info`, `android_screenshot`, `ios_screenshot` | MCP stdio with Kotlin tool schemas and cancellation | Real-target stdio, wire fixtures, and request cancellation tests |
+| `daemon start`, `daemon status`, `daemon stop` | Shared local protocol and POSIX lease | Registry, queue, disconnect and control tests |
+| `init` | Offline embedded skill for Claude, OpenCode, and Codex | Kotlin CLI and generated file comparison |
+| `flow` | Standalone ordered coordinate taps with preflight and uncertain dispatch reporting | Controlled disconnect after the first POST |
+| Remaining device CLI commands and MCP tools | Kotlin distribution | Port and verify against the contract inventories above |
+| Installer and release | Kotlin distribution | Java-free install and upgrade checks remain open |

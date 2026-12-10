@@ -26,7 +26,11 @@ Artifact record: <git-common-dir>/agentico/artifacts/2026-12-10-rust-host-runtim
 - [ ] Port platform startup. The read-only smoke tests use native servers started independently or controlled HTTP fixtures.
 - [x] Add a Rust daemon host selectable for development through `client/src/main.rs`. Route Rust development mode before the JAR check. Give the Rust host a distinct protocol build identity, and acquire the existing POSIX `lock` before touching registration or socket paths. Exercise startup, request handshakes, validation before backend access, concurrent admission, deadlines, cancellation, and lifecycle shutdown with an isolated runtime directory.
 - [x] Wire MCP stdio to the shared operations. Compare initialization, tool schemas, operation responses, and protocol errors against the Kotlin implementation. Verify protocol output with a Java-free environment.
-- [ ] Compare CLI text, JSON, stderr, exit statuses, and screenshot files against Kotlin using real Android and iOS targets. Run the existing native CLI checks listed in `AGENTS.md` in addition to the Rust host checks.
+- [x] Run the Rust CLI reads on the Android API 37 arm64 emulator and the iPhone 17 iOS 27.2 simulator. Structured device info matched Kotlin on both targets and both Rust screenshots had a valid PNG signature. The iOS Kotlin comparison used standalone mode with IPv4 enabled.
+- [x] Run MCP stdio device info and screenshot against both native targets with an empty PATH. Match device info to the Rust CLI and inspect the saved PNG signature.
+- [ ] Extend the real-target comparison to raw output and error mapping. The loopback smoke covers validation before daemon startup and a flow disconnect with Java unavailable.
+- [x] Verify Kotlin and Rust daemon controls across build identities. Observe the original Kotlin PID after Rust rejects an execution attempt, then stop it explicitly and verify that the Kotlin client can control the newly started Rust daemon.
+- [x] Port standalone reads and offline `init`. Verify agent selection before writes, generated skill contents, and matching Kotlin output across the tested cases.
 
 ## Flow disconnect gate
 

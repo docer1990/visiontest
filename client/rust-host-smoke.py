@@ -2,11 +2,13 @@
 
 import http.server
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from contextlib import ExitStack
 
 
@@ -144,5 +146,48 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         assert stop.returncode == 0 and json.loads(stop.stdout)["accepted"], stop
 
 
+def check_kotlin_daemon_coexistence(binary, jar):
+    with tempfile.TemporaryDirectory(prefix="vt-upgrade-", dir="/tmp") as directory:
+        runtime = str(Path(directory) / "daemon")
+        kotlin = dict(os.environ, VISIONTEST_DAEMON_DIR=runtime, VISIONTEST_JAR=jar)
+        kotlin.pop("VISIONTEST_EXPERIMENTAL_RUST_HOST", None)
+        rust = dict(kotlin, VISIONTEST_EXPERIMENTAL_RUST_HOST="1", JAVA_HOME=directory)
+
+        def invoke(environment, *args):
+            return subprocess.run(
+                [binary, *args], env=environment, capture_output=True, timeout=20,
+                stdin=subprocess.DEVNULL, check=False,
+            )
+
+        try:
+            original = invoke(kotlin, "daemon", "start", "--json")
+            assert original.returncode == 0, original
+            pid = json.loads(original.stdout)["pid"]
+            rejected = invoke(rust, "get_device_info", "-p", "ios")
+            assert rejected.returncode == 1 and b"Incompatible daemon application build" in rejected.stderr, rejected
+            status = invoke(rust, "daemon", "status", "--json")
+            assert status.returncode == 0, status
+            assert json.loads(status.stdout)["pid"] == pid
+            assert not json.loads(status.stdout)["compatible"]
+            stop = invoke(rust, "daemon", "stop", "--json")
+            assert stop.returncode == 0 and json.loads(stop.stdout)["accepted"], stop
+
+            deadline = time.monotonic() + 5
+            while (Path(runtime) / "ready.json").is_file() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            started = invoke(rust, "daemon", "start", "--json")
+            assert started.returncode == 0, started
+            reverse_status = invoke(kotlin, "daemon", "status", "--json")
+            assert reverse_status.returncode == 0, reverse_status
+            assert not json.loads(reverse_status.stdout)["compatible"]
+            reverse_stop = invoke(kotlin, "daemon", "stop", "--json")
+            assert reverse_stop.returncode == 0 and json.loads(reverse_stop.stdout)["accepted"], reverse_stop
+        finally:
+            invoke(kotlin, "daemon", "stop")
+
+
 if __name__ == "__main__":
-    smoke(str(Path(sys.argv[1]).resolve()))
+    executable = str(Path(sys.argv[1]).resolve())
+    smoke(executable)
+    if len(sys.argv) > 2:
+        check_kotlin_daemon_coexistence(executable, str(Path(sys.argv[2]).resolve()))

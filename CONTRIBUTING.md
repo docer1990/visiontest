@@ -31,6 +31,9 @@ uses the bundled JAR by default.
 The smoke test also runs a standalone flow with two coordinate taps. The
 fixture disconnects after receiving the first tap, and the test checks that the
 report marks it as uncertain and that the second tap is skipped.
+With a paired executable, pass the path to its JAR as a second argument to
+also verify that the experimental client rejects execution against a live
+Kotlin daemon and can still use its lifecycle controls.
 
 ## Test on a device
 

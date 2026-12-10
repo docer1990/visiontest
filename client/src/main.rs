@@ -1,6 +1,7 @@
 mod host_daemon;
 mod host_dispatch;
 mod host_flow;
+mod host_init;
 mod host_mcp;
 mod protocol;
 mod runtime;
@@ -347,6 +348,9 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
     } else {
         VERSION.trim()
     };
+    if arguments.first().is_some_and(|command| command == "init") {
+        return host_init::run(&arguments, &env::current_dir()?, version);
+    }
     let interrupted = install_signal_handlers(arguments != ["--internal-rust-daemon-host"])?;
     if matches!(arguments.as_slice(), [mode, command, ..] if mode == "--standalone" && command == "flow")
     {
@@ -367,10 +371,37 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
             return Ok(0);
         }
         [arg] if matches!(arg.as_str(), "--help" | "-h") => {
-            println!("Usage: visiontest <get_device_info|screenshot|daemon|serve>");
+            println!("Usage: visiontest <get_device_info|screenshot|daemon|init|serve>");
             return Ok(0);
         }
         _ => (),
+    }
+
+    if let Some((mode, commands)) = arguments.split_first()
+        && mode == "--standalone"
+    {
+        if let Some(help) = visiontest::host_cli::read_help(commands) {
+            print!("{help}");
+            return Ok(0);
+        }
+        let command = match visiontest::host_cli::parse_read_command(commands) {
+            Ok(command) => command,
+            Err(error) => {
+                eprintln!("{error}");
+                return Ok(2);
+            }
+        };
+        let cwd = env::current_dir()?;
+        return Ok(match host_dispatch::run_read(command, &cwd, &interrupted) {
+            Ok(output) => {
+                println!("{output}");
+                0
+            }
+            Err(error) => {
+                eprintln!("{}", error.message);
+                error.code
+            }
+        });
     }
 
     let executable = env::current_exe()?;

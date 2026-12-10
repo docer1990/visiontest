@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
-use visiontest::host_cli::parse_read_command;
+use visiontest::host_cli::{ReadCommand, parse_read_command};
 use visiontest::host_process::run_inventory;
 use visiontest::host_reads::{ReadFailure, execute_read};
 use visiontest::target_admission::{AdmissionError, admit_target};
@@ -76,6 +76,14 @@ fn dispatch(request: &Value, cancelled: &AtomicBool) -> Result<String, ReadFailu
         code: error.exit_code(),
         message: error.to_string(),
     })?;
+    run_read(command, cwd, cancelled)
+}
+
+pub fn run_read(
+    command: ReadCommand,
+    cwd: &Path,
+    cancelled: &AtomicBool,
+) -> Result<String, ReadFailure> {
     execute_read(
         command,
         cwd,

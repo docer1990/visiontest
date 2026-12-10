@@ -1,15 +1,20 @@
 use anyhow::Result;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 use visiontest::host_cli::ReadCommand;
 use visiontest::host_reads::{ReadFailure, execute_read};
 use visiontest::read_operations::Platform;
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_QUEUED_CALLS: usize = 8;
 
 pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
     // SAFETY: the process owns stdin and duplicates it before borrowing its stream.
@@ -21,10 +26,10 @@ pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
     let cwd = std::env::current_dir()?;
     serve_stream(
         input,
-        io::stdout().lock(),
+        io::stdout(),
         version,
         interrupted,
-        |command, deadline| execute_read(command, &cwd, deadline, interrupted),
+        |command, deadline, cancelled| execute_read(command, &cwd, deadline, cancelled),
     )
 }
 
@@ -57,12 +62,86 @@ impl Read for InterruptibleInput<'_> {
     }
 }
 
+type Pending = Mutex<HashMap<String, Arc<AtomicBool>>>;
+
+struct Job {
+    id: Value,
+    call: PreparedCall,
+    cancelled: Arc<AtomicBool>,
+}
+
+enum Dispatch {
+    Reply(Value),
+    ToolCall(Value, PreparedCall),
+    Cancel(Value),
+}
+
 fn serve_stream(
-    mut input: impl BufRead,
-    mut output: impl Write,
+    input: impl BufRead,
+    output: impl Write + Send,
     version: &str,
     interrupted: &AtomicBool,
-    mut execute: impl FnMut(ReadCommand, Instant) -> Result<String, ReadFailure>,
+    mut execute: impl FnMut(ReadCommand, Instant, &AtomicBool) -> Result<String, ReadFailure> + Send,
+) -> Result<()> {
+    let output = Mutex::new(output);
+    let pending = Pending::default();
+    let (queue, jobs) = sync_channel::<Job>(MAX_QUEUED_CALLS);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            for job in jobs {
+                let Job {
+                    id,
+                    call,
+                    cancelled,
+                } = job;
+                let reply =
+                    if cancelled.load(Ordering::Acquire) || interrupted.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        Some(call.run(&mut execute, &cancelled))
+                    };
+                let send = {
+                    let mut pending = pending.lock().unwrap();
+                    pending.remove(&id.to_string());
+                    !cancelled.load(Ordering::Acquire) && !interrupted.load(Ordering::Acquire)
+                };
+                if send
+                    && let Some(reply) = reply
+                    && let Err(error) = write_reply(&output, &success(&id, reply))
+                {
+                    interrupted.store(true, Ordering::Release);
+                    return Err(error);
+                }
+            }
+            Ok(())
+        });
+        let reading = read_messages(input, &output, version, interrupted, &pending, &queue);
+        if reading.is_err() {
+            interrupted.store(true, Ordering::Release);
+        }
+        drop(queue);
+        while !worker.is_finished() {
+            if interrupted.load(Ordering::Acquire) {
+                for cancelled in pending.lock().unwrap().values() {
+                    cancelled.store(true, Ordering::Release);
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let writing = worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("MCP worker panicked"))?;
+        reading.and(writing)
+    })
+}
+
+fn read_messages(
+    mut input: impl BufRead,
+    output: &Mutex<impl Write>,
+    version: &str,
+    interrupted: &AtomicBool,
+    pending: &Pending,
+    queue: &SyncSender<Job>,
 ) -> Result<()> {
     let mut line = Vec::new();
     while !interrupted.load(Ordering::Acquire) {
@@ -74,22 +153,31 @@ fn serve_stream(
             break;
         }
         let oversized = size > MAX_LINE_BYTES;
-        let response = if oversized {
-            Some(failure(
+        let dispatch = if oversized {
+            Some(Dispatch::Reply(failure(
                 Value::Null,
                 -32700,
                 "MCP message exceeds line limit",
-            ))
+            )))
         } else {
             match serde_json::from_slice::<Value>(&line) {
-                Ok(request) => handle_message(request, version, &mut execute),
-                Err(_) => Some(failure(Value::Null, -32700, "Parse error")),
+                Ok(request) => handle_message(request, version),
+                Err(_) => Some(Dispatch::Reply(failure(Value::Null, -32700, "Parse error"))),
             }
         };
-        if let Some(response) = response {
-            serde_json::to_writer(&mut output, &response)?;
-            output.write_all(b"\n")?;
-            output.flush()?;
+        match dispatch {
+            Some(Dispatch::Reply(reply)) => write_reply(output, &reply)?,
+            Some(Dispatch::Cancel(id)) => {
+                if let Some(cancelled) = pending.lock().unwrap().get(&id.to_string()) {
+                    cancelled.store(true, Ordering::Release);
+                }
+            }
+            Some(Dispatch::ToolCall(id, call)) => {
+                if let Err(message) = enqueue(id.clone(), call, pending, queue) {
+                    write_reply(output, &failure(id, -32603, message))?;
+                }
+            }
+            None => (),
         }
         if oversized {
             break;
@@ -98,35 +186,75 @@ fn serve_stream(
     Ok(())
 }
 
-fn handle_message(
-    request: Value,
-    version: &str,
-    execute: &mut impl FnMut(ReadCommand, Instant) -> Result<String, ReadFailure>,
-) -> Option<Value> {
+fn enqueue(
+    id: Value,
+    call: PreparedCall,
+    pending: &Pending,
+    queue: &SyncSender<Job>,
+) -> Result<(), &'static str> {
+    let key = id.to_string();
+    let mut pending = pending.lock().unwrap();
+    if pending.contains_key(&key) {
+        return Err("An MCP request with this id is already pending");
+    }
+    let cancelled = Arc::new(AtomicBool::new(false));
+    pending.insert(key.clone(), Arc::clone(&cancelled));
+    if let Err(error) = queue.try_send(Job {
+        id,
+        call,
+        cancelled,
+    }) {
+        pending.remove(&key);
+        return Err(match error {
+            TrySendError::Full(_) => "MCP tool queue is full",
+            TrySendError::Disconnected(_) => "MCP tool worker stopped",
+        });
+    }
+    Ok(())
+}
+
+fn write_reply(output: &Mutex<impl Write>, reply: &Value) -> Result<()> {
+    let mut output = output.lock().unwrap();
+    serde_json::to_writer(&mut *output, reply)?;
+    output.write_all(b"\n")?;
+    output.flush()?;
+    Ok(())
+}
+
+fn handle_message(request: Value, version: &str) -> Option<Dispatch> {
     let method = request["method"].as_str();
-    let id = request
-        .get("id")
-        .filter(|id| id.is_string() || id.is_number());
-    if request["jsonrpc"] != "2.0" || method.is_none() {
-        return Some(failure(
+    let id = request.get("id").filter(|id| valid_id(id));
+    let invalid = || {
+        Dispatch::Reply(failure(
             id.cloned().unwrap_or(Value::Null),
             -32600,
             "Invalid Request",
-        ));
+        ))
+    };
+    if request["jsonrpc"] != "2.0" || request.get("id").is_some() && id.is_none() {
+        return Some(invalid());
     }
-    if request.get("id").is_some() && id.is_none() {
-        return Some(failure(Value::Null, -32600, "Invalid Request"));
+    let Some(method) = method else {
+        return Some(invalid());
+    };
+    let params = &request["params"];
+    if method == "notifications/cancelled" && id.is_none() {
+        return params
+            .get("requestId")
+            .filter(|id| valid_id(id))
+            .cloned()
+            .map(Dispatch::Cancel);
     }
     let id = id?;
-    let params = &request["params"];
-    let result = match method? {
+    let error = |code, message| Some(Dispatch::Reply(failure(id.clone(), code, message)));
+    let result = match method {
         "initialize" => {
             if params["protocolVersion"].as_str().is_none()
                 || !params["capabilities"].is_object()
                 || params["clientInfo"]["name"].as_str().is_none()
                 || params["clientInfo"]["version"].as_str().is_none()
             {
-                return Some(failure(id.clone(), -32602, "Invalid initialize parameters"));
+                return error(-32602, "Invalid initialize parameters");
             }
             json!({
                 "protocolVersion": "2024-11-05",
@@ -142,32 +270,63 @@ fn handle_message(
             let tools: Vec<_> = TOOLS.iter().map(Tool::schema).collect();
             json!({"tools": tools, "_meta": {}})
         }
-        "tools/call" => match call_tool(params, execute) {
-            Ok(result) => result,
-            Err(error) => return Some(failure(id.clone(), -32603, &error)),
-        },
-        method => {
-            return Some(failure(
-                id.clone(),
-                -32601,
-                &format!("Server does not support {method}"),
-            ));
-        }
+        "tools/call" => return Some(prepare_call(id.clone(), params)),
+        method => return error(-32601, &format!("Server does not support {method}")),
     };
-    Some(json!({"jsonrpc":"2.0", "id": id, "result": result}))
+    Some(Dispatch::Reply(success(id, result)))
+}
+
+fn valid_id(id: &Value) -> bool {
+    id.is_string() || id.is_number()
+}
+
+fn success(id: &Value, result: Value) -> Value {
+    json!({"jsonrpc":"2.0", "id": id, "result": result})
 }
 
 fn failure(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0", "id":id, "error":{"code":code, "message":message, "data":{}}})
 }
 
-fn call_tool(
-    params: &Value,
-    execute: &mut impl FnMut(ReadCommand, Instant) -> Result<String, ReadFailure>,
-) -> Result<Value, String> {
-    let name = params["name"].as_str().ok_or(
-        "Field 'name' is required for type with serial name 'io.modelcontextprotocol.kotlin.sdk.CallToolRequest', but it was missing"
-    )?;
+struct PreparedCall {
+    command: ReadCommand,
+    name: &'static str,
+    timeout_ms: u64,
+    deadline: Instant,
+}
+
+impl PreparedCall {
+    fn run(
+        self,
+        execute: &mut impl FnMut(ReadCommand, Instant, &AtomicBool) -> Result<String, ReadFailure>,
+        cancelled: &AtomicBool,
+    ) -> Value {
+        let timeout = || {
+            format!(
+                "Operation timed out: Tool '{}' timed out after {}ms [Code: ERR_TIMEOUT]",
+                self.name, self.timeout_ms
+            )
+        };
+        let text = if Instant::now() >= self.deadline {
+            timeout()
+        } else {
+            match execute(self.command, self.deadline, cancelled) {
+                Ok(text) => text,
+                Err(_) if Instant::now() >= self.deadline => timeout(),
+                Err(error) => format!("Error: {} [Code: ERR_UNKNOWN]", error.message),
+            }
+        };
+        text_result(&text)
+    }
+}
+
+fn prepare_call(id: Value, params: &Value) -> Dispatch {
+    let invalid = |message| Dispatch::Reply(failure(id.clone(), -32603, message));
+    let Some(name) = params["name"].as_str() else {
+        return invalid(
+            "Field 'name' is required for type with serial name 'io.modelcontextprotocol.kotlin.sdk.CallToolRequest', but it was missing",
+        );
+    };
     let arguments = params.get("arguments");
     if let Some(value) = arguments.filter(|value| !value.is_object()) {
         let kind = match value {
@@ -175,21 +334,28 @@ fn call_tool(
             Value::Array(_) => "JsonArray",
             _ => "JsonLiteral",
         };
-        return Err(format!(
+        return invalid(&format!(
             "Expected JsonObject, but had {kind} as the serialized body of kotlin.collections.LinkedHashMap at element: $.arguments\nJSON input: {value}"
         ));
     }
-    let tool = TOOLS
-        .iter()
-        .find(|tool| tool.name == name)
-        .ok_or_else(|| format!("Tool not found: {name}"))?;
+    let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) else {
+        return invalid(&format!("Tool not found: {name}"));
+    };
     let command = if tool.screenshot {
         let output = match arguments.and_then(|arguments| arguments.get("outputPath")) {
             Some(Value::String(path)) if path.contains('\0') => {
-                return Ok(invalid_argument("Invalid screenshot output path"));
+                return Dispatch::Reply(success(
+                    &id,
+                    invalid_argument("Invalid screenshot output path"),
+                ));
             }
             Some(Value::String(path)) => Some(path.clone()),
-            Some(_) => return Ok(invalid_argument("Parameter 'outputPath' must be a string")),
+            Some(_) => {
+                return Dispatch::Reply(success(
+                    &id,
+                    invalid_argument("Parameter 'outputPath' must be a string"),
+                ));
+            }
             None => None,
         };
         ReadCommand::Screenshot {
@@ -203,15 +369,15 @@ fn call_tool(
         }
     };
     let timeout_ms = if tool.screenshot { 30_000 } else { 10_000 };
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let text = match execute(command, deadline) {
-        Ok(text) => text,
-        Err(_) if Instant::now() >= deadline => format!(
-            "Operation timed out: Tool '{name}' timed out after {timeout_ms}ms [Code: ERR_TIMEOUT]"
-        ),
-        Err(error) => format!("Error: {} [Code: ERR_UNKNOWN]", error.message),
-    };
-    Ok(text_result(&text))
+    Dispatch::ToolCall(
+        id,
+        PreparedCall {
+            command,
+            name: tool.name,
+            timeout_ms,
+            deadline: Instant::now() + Duration::from_millis(timeout_ms),
+        },
+    )
 }
 
 fn invalid_argument(message: &str) -> Value {
@@ -299,7 +465,7 @@ mod tests {
 
     fn run(
         input: &str,
-        execute: impl FnMut(ReadCommand, Instant) -> Result<String, ReadFailure>,
+        mut execute: impl FnMut(ReadCommand, Instant) -> Result<String, ReadFailure> + Send,
     ) -> Vec<Value> {
         let mut output = Vec::new();
         serve_stream(
@@ -307,7 +473,7 @@ mod tests {
             &mut output,
             "1.0.1",
             &AtomicBool::new(false),
-            execute,
+            |command, deadline, _| execute(command, deadline),
         )
         .unwrap();
         String::from_utf8(output)
@@ -450,6 +616,134 @@ mod tests {
             panic!("oversized frame must not query a device")
         });
         assert_eq!(output[0]["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn cancellation_reaches_the_running_tool_and_removes_its_reply() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let first = Cursor::new(concat!(
+            r#"{"jsonrpc":"2.0","id":"running","method":"tools/call","params":{"name":"ios_get_device_info"}}"#,
+            "\n",
+        ));
+        let next = Cursor::new(concat!(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"other"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"running"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":"live","method":"ping"}"#,
+            "\n",
+        ));
+        let input = BufReader::new(first.chain(WaitForStart(Some(started_rx), next)));
+        let mut output = Vec::new();
+        serve_stream(
+            input,
+            &mut output,
+            "1.0.1",
+            &AtomicBool::new(false),
+            |_, _, cancelled| {
+                started_tx.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !cancelled.load(Ordering::Acquire) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "running tool did not see cancellation"
+                    );
+                    thread::yield_now();
+                }
+                Ok("late response".into())
+            },
+        )
+        .unwrap();
+        let replies: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            replies,
+            [json!({"jsonrpc":"2.0","id":"live","result":{"_meta":{}}})]
+        );
+    }
+
+    #[test]
+    fn bounded_queue_rejects_excess_calls_and_skips_a_cancelled_waiting_call() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let calls = (1..=MAX_QUEUED_CALLS + 2)
+            .map(|id| {
+                let name = if id == 1 {
+                    "android_get_device_info"
+                } else {
+                    "ios_get_device_info"
+                };
+                format!(
+                    "{}\n",
+                    json!({
+                        "jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":name}
+                    })
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut queued = calls[1..].concat();
+        for id in [2, 1] {
+            queued.push_str(&format!(
+                "{}\n",
+                json!({
+                    "jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":id}
+                })
+            ));
+        }
+        let input = BufReader::new(
+            Cursor::new(&calls[0]).chain(WaitForStart(Some(started_rx), Cursor::new(queued))),
+        );
+        let mut attempts = 0;
+        let mut output = Vec::new();
+        serve_stream(
+            input,
+            &mut output,
+            "1.0.1",
+            &AtomicBool::new(false),
+            |command, _, cancelled| {
+                attempts += 1;
+                if matches!(command.platform(), Platform::Android) {
+                    started_tx.send(()).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !cancelled.load(Ordering::Acquire) {
+                        assert!(
+                            Instant::now() < deadline,
+                            "running tool did not see cancellation"
+                        );
+                        thread::yield_now();
+                    }
+                }
+                Ok("native output".into())
+            },
+        )
+        .unwrap();
+        let responses: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(attempts, MAX_QUEUED_CALLS);
+        assert_eq!(responses.len(), MAX_QUEUED_CALLS);
+        assert_eq!(responses[0]["id"], MAX_QUEUED_CALLS + 2);
+        assert_eq!(responses[0]["error"]["message"], "MCP tool queue is full");
+        assert!(
+            responses
+                .iter()
+                .all(|response| response["id"] != 1 && response["id"] != 2)
+        );
+    }
+
+    struct WaitForStart<R>(Option<std::sync::mpsc::Receiver<()>>, R);
+
+    impl<R: Read> Read for WaitForStart<R> {
+        fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+            if let Some(started) = self.0.take() {
+                started.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            self.1.read(data)
+        }
     }
 
     #[test]

@@ -25,7 +25,8 @@ dispatch and MCP stdio for Android and iOS wire fixtures without Java.
 For manual development, set `VISIONTEST_EXPERIMENTAL_RUST_HOST=1` and set
 `VISIONTEST_DAEMON_DIR` to an isolated absolute path. Start the native automation
 server separately. This mode exposes `get_device_info`, `screenshot`, daemon
-controls, and the four corresponding MCP tools. The installed runtime still
+controls, `init`, and the four corresponding MCP tools. The two read commands
+also support `--standalone`. The installed runtime still
 uses the bundled JAR by default.
 The smoke test also runs a standalone flow with two coordinate taps. The
 fixture disconnects after receiving the first tap, and the test checks that the

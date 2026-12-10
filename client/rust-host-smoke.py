@@ -84,6 +84,13 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         invalid = cli("get_device_info")
         assert invalid.returncode == 2, invalid
         assert not (root / "daemon").exists()
+        invalid_init = cli("init", "--agent", "codex,unknown")
+        assert invalid_init.returncode == 2, invalid_init
+        assert not (root / ".agents").exists()
+        init = cli("init", "--agent", "codex")
+        assert init.returncode == 0, init
+        assert "name: visiontest" in (root / ".agents/skills/visiontest/SKILL.md").read_text()
+        assert not (root / "daemon").exists()
         for port in (9008, 9009):
             server = stack.enter_context(http.server.ThreadingHTTPServer(("127.0.0.1", port), Backend))
             server.taps = []
@@ -96,6 +103,8 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             info = cli("get_device_info", "-p", platform, "--json")
             assert info.returncode == 0, info
             assert json.loads(info.stdout)["productName"] == "fixture"
+            direct = cli("--standalone", "get_device_info", "-p", platform, "--json")
+            assert direct.returncode == 0 and json.loads(direct.stdout) == json.loads(info.stdout), direct
             shot = cli("screenshot", "-p", platform, "--output", f"evidence/{platform}.png")
             assert shot.returncode == 0, shot
             assert (root / "evidence" / f"{platform}.png").read_bytes() == b"\x89PNG\r\n\x1a\n"

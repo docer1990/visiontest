@@ -227,8 +227,8 @@ jobs:
             ios-automation-server.tar.gz
             ios-automation-server.tar.gz.sha256
 
-  release:
-    name: Build & Release
+  package:
+    name: Build release JAR and APKs
     needs: [mcp-server-tests, automation-server-tests, ios-automation-tests, ios-release-build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -304,18 +304,64 @@ jobs:
             fi
           done
 
+      - name: Upload release package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-package
+          path: release-staging/
+
+  native-cli:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-latest, asset: linux-x86_64}
+          - {runner: ubuntu-24.04-arm, asset: linux-arm64}
+          - {runner: macos-15-intel, asset: darwin-x86_64}
+          - {runner: macos-26, asset: darwin-arm64}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-package
+          path: release-staging
+      - name: Build, verify and checksum the native CLI
+        env:
+          ASSET: visiontest-${{ matrix.asset }}
+        run: |
+          rustup toolchain install stable --profile minimal
+          client/build-client.sh release-staging/visiontest.jar "release-staging/$ASSET"
+          "release-staging/$ASSET" --internal-check-install
+          "release-staging/$ASSET" --version
+          python3 client/smoke.py "release-staging/$ASSET" release-staging/visiontest.jar
+          (cd release-staging && shasum -a 256 "$ASSET" > "$ASSET.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cli-${{ matrix.asset }}
+          path: release-staging/visiontest-${{ matrix.asset }}*
+
+  release:
+    name: Publish release
+    needs: [package, native-cli]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: '{release-package,cli-*}'
+          merge-multiple: true
+          path: release-staging
       - name: Create GitHub Release
         uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2.5.0
         with:
           generate_release_notes: true
           files: |
-            release-staging/visiontest.jar
-            release-staging/visiontest.jar.sha256
-            release-staging/automation-server.apk
-            release-staging/automation-server.apk.sha256
-            release-staging/automation-server-test.apk
-            release-staging/automation-server-test.apk.sha256
-            release-staging/ios-automation-server.tar.gz
-            release-staging/ios-automation-server.tar.gz.sha256
+            release-staging/*
             install.sh
             run-visiontest.sh

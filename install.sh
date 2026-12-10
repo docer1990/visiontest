@@ -5,6 +5,7 @@
 # Flags:
 #   --local-jar PATH    Use a local JAR instead of downloading from GitHub Releases
 #                       (also skips APK/iOS bundle download — useful for testing)
+#   --local-client PATH  Use a matching prebuilt Rust binary with --local-jar
 #
 # Environment variables:
 #   VISIONTEST_DIR  — override install directory (default: ~/.local/share/visiontest)
@@ -14,23 +15,24 @@ umask 077
 
 # ---------- parse flags ----------
 LOCAL_JAR=""
-for arg in "$@"; do
-    case "$arg" in
-        --local-jar)        _EXPECT_JAR_PATH=true ;;
-        *)
-            if [ "${_EXPECT_JAR_PATH:-}" = "true" ]; then
-                LOCAL_JAR="$arg"
-                _EXPECT_JAR_PATH=""
+LOCAL_CLIENT=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --local-jar|--local-client)
+            if [ "$#" -lt 2 ] || [[ "$2" == --* ]]; then
+                printf '%s requires a file path argument\n' "$1" >&2
+                exit 2
             fi
+            if [ "$1" = "--local-jar" ]; then LOCAL_JAR="$2"; else LOCAL_CLIENT="$2"; fi
+            shift 2
             ;;
+        *) printf 'Unknown installer option %s\n' "$1" >&2; exit 2 ;;
     esac
 done
-
-if [ "${_EXPECT_JAR_PATH:-}" = "true" ]; then
-    printf '  \033[1;31mx\033[0m --local-jar requires a file path argument\n' >&2
+if [ -n "$LOCAL_CLIENT" ] && [ -z "$LOCAL_JAR" ]; then
+    printf '%s\n' '--local-client requires --local-jar' >&2
     exit 2
 fi
-unset _EXPECT_JAR_PATH
 
 if [ -n "$LOCAL_JAR" ] && [ ! -f "$LOCAL_JAR" ]; then
     printf '  \033[1;31mx\033[0m --local-jar: file not found: %s\n' "$LOCAL_JAR" >&2
@@ -125,11 +127,12 @@ detect_platform() {
 # ---------- Java check ----------
 
 check_java() {
-    if command -v java >/dev/null 2>&1; then
+    local java_cmd="${JAVA_HOME:+$JAVA_HOME/bin/}java"
+    if command -v "$java_cmd" >/dev/null 2>&1; then
         # Prefer java.version property (reliable across vendors); fall back to parsing -version output
-        JAVA_VER=$(java -XshowSettings:properties -version 2>&1 | grep '^ *java\.version = ' | sed -E 's/.*= (1\.)?([0-9]*).*/\2/')
+        JAVA_VER=$("$java_cmd" -XshowSettings:properties -version 2>&1 | grep '^ *java\.version = ' | sed -E 's/.*= (1\.)?([0-9]*).*/\2/')
         if [ -z "$JAVA_VER" ]; then
-            JAVA_VER=$(java -version 2>&1 | head -1 | sed -E 's/.*"(1\.)?([0-9]*).*/\2/')
+            JAVA_VER=$("$java_cmd" -version 2>&1 | head -1 | sed -E 's/.*"(1\.)?([0-9]*).*/\2/')
         fi
         if [ "$JAVA_VER" -ge 17 ] 2>/dev/null; then
             ok "Java $JAVA_VER found"
@@ -242,27 +245,49 @@ download_and_verify() {
     mv -f "$DV_TEMP_SHA" "${DV_DEST}.sha256"
 }
 
-# ---------- download JAR ----------
+# ---------- stage and verify the matching client and JAR ----------
 
-download_jar() {
-    # Use resolved path for all filesystem operations to close TOCTOU gaps
+install_pair() {
     mkdir -p "$RESOLVED_VISIONTEST_HOME"
     chmod 700 "$RESOLVED_VISIONTEST_HOME"
-
-    # Initialize cleanup tracking
     CLEANUP_FILES=()
-    trap 'if [ "${#CLEANUP_FILES[@]}" -gt 0 ]; then rm -f -- "${CLEANUP_FILES[@]}"; fi' EXIT
+    PAIR_STAGE=$(mktemp -d "$RESOLVED_VISIONTEST_HOME/pair.XXXXXX")
+    trap 'if [ "${#CLEANUP_FILES[@]}" -gt 0 ]; then rm -f -- "${CLEANUP_FILES[@]}"; fi; rm -rf -- "$PAIR_STAGE"' EXIT
 
-    info "Downloading visiontest.jar..."
-    download_and_verify \
-        "https://github.com/$REPO/releases/download/$LATEST_TAG/visiontest.jar" \
-        "https://github.com/$REPO/releases/download/$LATEST_TAG/visiontest.jar.sha256" \
-        "$RESOLVED_VISIONTEST_HOME/visiontest.jar" \
-        "visiontest.jar"
+    if [ -n "$LOCAL_JAR" ]; then
+        cp "$LOCAL_JAR" "$PAIR_STAGE/visiontest.jar"
+        if [ -z "$LOCAL_CLIENT" ]; then
+            local builder
+            builder="$(dirname "${BASH_SOURCE[0]}")/client/build-client.sh"
+            if [ -x "$(dirname "$LOCAL_JAR")/visiontest" ]; then
+                LOCAL_CLIENT="$(dirname "$LOCAL_JAR")/visiontest"
+            elif [ -x "$builder" ] && command -v cargo >/dev/null 2>&1; then
+                "$builder" "$LOCAL_JAR" "$PAIR_STAGE/visiontest"
+            else
+                error "Provide --local-client with a matching Rust binary built by client/build-client.sh"
+                exit 1
+            fi
+        fi
+        if [ -n "$LOCAL_CLIENT" ]; then
+            cp "$LOCAL_CLIENT" "$PAIR_STAGE/visiontest"
+        fi
+    else
+        local asset="visiontest-$(printf '%s' "$OS" | tr '[:upper:]' '[:lower:]')-$ARCH"
+        local release="https://github.com/$REPO/releases/download/$LATEST_TAG"
+        download_and_verify "$release/visiontest.jar" "$release/visiontest.jar.sha256" \
+            "$PAIR_STAGE/visiontest.jar" "visiontest.jar"
+        download_and_verify "$release/$asset" "$release/$asset.sha256" "$PAIR_STAGE/visiontest" "$asset"
+    fi
 
+    chmod 755 "$PAIR_STAGE/visiontest"
+    chmod 600 "$PAIR_STAGE/visiontest.jar"
+    VISIONTEST_JAR="$PAIR_STAGE/visiontest.jar" "$PAIR_STAGE/visiontest" --internal-check-install
+    # Publish both files after verification. During an interrupted upgrade each
+    # client checks the JAR before dispatch and reports a mismatch.
+    mv -f "$PAIR_STAGE/visiontest.jar" "$RESOLVED_VISIONTEST_HOME/visiontest.jar"
+    mv -f "$PAIR_STAGE/visiontest" "$RESOLVED_VISIONTEST_HOME/visiontest"
     printf '%s\n' "$LATEST_TAG" > "$RESOLVED_VISIONTEST_HOME/version.txt"
     chmod 600 "$RESOLVED_VISIONTEST_HOME/version.txt"
-    ok "Installed to $RESOLVED_VISIONTEST_HOME/visiontest.jar"
 }
 
 # ---------- download APKs ----------
@@ -367,44 +392,20 @@ download_ios_bundle() {
     ok "iOS bundle installed to $IOS_FINAL_DIR/"
 }
 
-# ---------- install from local JAR (testing mode) ----------
+# ---------- link the installed executable ----------
 
-install_local_jar() {
-    mkdir -p "$RESOLVED_VISIONTEST_HOME"
-    chmod 700 "$RESOLVED_VISIONTEST_HOME"
-
-    info "Installing from local JAR: $LOCAL_JAR"
-    cp -f "$LOCAL_JAR" "$RESOLVED_VISIONTEST_HOME/visiontest.jar"
-    chmod 600 "$RESOLVED_VISIONTEST_HOME/visiontest.jar"
-    printf 'local-dev\n' > "$RESOLVED_VISIONTEST_HOME/version.txt"
-    chmod 600 "$RESOLVED_VISIONTEST_HOME/version.txt"
-    ok "Installed local JAR to $RESOLVED_VISIONTEST_HOME/visiontest.jar"
-}
-
-# ---------- create wrapper script ----------
-
-create_wrapper() {
+link_client() {
     mkdir -p "$BIN_DIR"
-    chmod 755 "$BIN_DIR"
-
-    # Shell-escape the resolved path so it can be safely embedded in the wrapper
-    # Turns ' into '\'' for safe single-quote embedding
-    ESCAPED_VISIONTEST_HOME=$(printf '%s' "$RESOLVED_VISIONTEST_HOME" | sed "s/'/'\\\\''/g")
-
-    cat > "$BIN_DIR/visiontest" <<WRAPPER
-#!/bin/sh
-VISIONTEST_HOME='$ESCAPED_VISIONTEST_HOME'
-if [ ! -f "\$VISIONTEST_HOME/visiontest.jar" ]; then
-    DEFAULT_HOME="\$HOME/.local/share/visiontest"
-    if [ -f "\$DEFAULT_HOME/visiontest.jar" ]; then
-        VISIONTEST_HOME="\$DEFAULT_HOME"
+    if [ "$RESOLVED_VISIONTEST_HOME" -ef "$BIN_DIR" ]; then
+        return
     fi
-fi
-exec java -jar "\$VISIONTEST_HOME/visiontest.jar" "\$@"
-WRAPPER
-
-    chmod 755 "$BIN_DIR/visiontest"
-    ok "Created wrapper at $BIN_DIR/visiontest"
+    chmod 755 "$BIN_DIR"
+    local link_stage
+    link_stage=$(mktemp -d "$BIN_DIR/.visiontest.XXXXXX")
+    ln -s "$RESOLVED_VISIONTEST_HOME/visiontest" "$link_stage/visiontest"
+    mv -f "$link_stage/visiontest" "$BIN_DIR/visiontest"
+    rmdir "$link_stage"
+    ok "Linked executable at $BIN_DIR/visiontest"
 }
 
 # ---------- ensure PATH ----------
@@ -445,24 +446,24 @@ main() {
     check_java
 
     if [ -n "$LOCAL_JAR" ]; then
-        install_local_jar
         LATEST_TAG="local-dev"
     else
         fetch_latest_version
-        download_jar
+    fi
+    install_pair
+    if [ -z "$LOCAL_JAR" ]; then
         download_apks
         download_ios_bundle
-        # Disarm the cleanup trap since all downloads succeeded
-        trap - EXIT
     fi
 
-    create_wrapper
+    link_client
     ensure_path
 
     echo ""
     ok "VisionTest $LATEST_TAG installed successfully!"
     echo ""
     echo "  Installed:"
+    echo "    CLI:  $BIN_DIR/visiontest"
     echo "    JAR:  $RESOLVED_VISIONTEST_HOME/visiontest.jar"
     if [ -z "$LOCAL_JAR" ]; then
         echo "    APKs: $RESOLVED_VISIONTEST_HOME/automation-server.apk"
@@ -480,7 +481,7 @@ main() {
     echo "    visiontest"
     echo ""
     echo "  For Claude Code, add with:"
-    echo "    claude mcp add visiontest java -- -jar $RESOLVED_VISIONTEST_HOME/visiontest.jar"
+    echo "    claude mcp add visiontest -- visiontest"
     echo ""
     echo "  CLI usage (in any project):"
     echo "    visiontest --help"

@@ -50,7 +50,7 @@ private fun runLifecycleWithRootOptions(client: DaemonClient, arguments: List<St
         }
     }
     if (arguments.getOrNull(index) != "daemon" || tracePath?.isBlank() == true) {
-        System.err.println("Usage: visiontest [--trace-performance PATH] daemon {start|status [--json]|stop}")
+        System.err.println("Usage: visiontest [--trace-performance PATH] daemon {start|status|stop} [--json]")
         return 2
     }
     val action = arguments.drop(index + 1)
@@ -68,7 +68,17 @@ private fun runLifecycleWithRootOptions(client: DaemonClient, arguments: List<St
 
 private fun runLifecycle(client: DaemonClient, arguments: List<String>): Int {
     when (arguments) {
-        listOf("start") -> System.out.println("Daemon running (PID ${client.start().pid}).")
+        listOf("start"), listOf("start", "--json") -> {
+            val pid = client.start().pid
+            if (arguments.last() == "--json") {
+                System.out.println(buildJsonObject {
+                    put("running", true)
+                    put("pid", pid)
+                })
+            } else {
+                System.out.println("Daemon running (PID $pid).")
+            }
+        }
         listOf("status"), listOf("status", "--json") -> {
             val status = client.status()
             if (arguments.last() == "--json") {
@@ -78,11 +88,18 @@ private fun runLifecycle(client: DaemonClient, arguments: List<String>): Int {
                     "Daemon running (PID ${status["pid"]}, compatible=${status["compatible"]}).")
             }
         }
-        listOf("stop") -> System.out.println(if (client.stop()) "Daemon stopping." else "Daemon stopped.")
+        listOf("stop"), listOf("stop", "--json") -> {
+            val accepted = client.stop()
+            if (arguments.last() == "--json") {
+                System.out.println(buildJsonObject { put("accepted", accepted) })
+            } else {
+                System.out.println(if (accepted) "Daemon stopping." else "Daemon stopped.")
+            }
+        }
         listOf("--help"), listOf("-h"), emptyList<String>() ->
-            System.out.println("Usage: visiontest daemon {start|status [--json]|stop}")
+            System.out.println("Usage: visiontest daemon {start|status|stop} [--json]")
         else -> {
-            System.err.println("Usage: visiontest daemon {start|status [--json]|stop}")
+            System.err.println("Usage: visiontest daemon {start|status|stop} [--json]")
             return 2
         }
     }

@@ -135,15 +135,23 @@ def prepare_fixture(prefix, *, platform_name, target, timeout_ms, env):
 
 
 def collect(prefix, *, platform_name, target, output, repetitions, timeout_ms, env,
-            execute=measure, prepare=prepare_fixture):
+            execute=measure, prepare=prepare_fixture, native_prefix=None):
     """Fresh client process per sample; lifecycle calls are outside operation samples."""
     output.mkdir(parents=True, exist_ok=False)
     samples = []
+    measured_modes = ['standalone', 'daemon'] + (['rust'] if native_prefix else [])
+
     def control(*args):
         return run_process(prefix + ['daemon', *args], timeout_ms, env)
     def status():
         result = control('status', '--json')
         return json.loads(result['stdout']) if result['exit_code'] == 0 else {}
+    def host_registered():
+        runtime = env.get('VISIONTEST_DAEMON_DIR')
+        if runtime:
+            return (Path(runtime) / 'ready.json').exists()
+        return status().get('running', False)
+
     selector = 'dev.visiontest.benchmark:id/start' if platform_name == 'android' else 'start'
     wait_step = f'wait_for_element --resource-id {selector} --timeout 5000'
     if platform_name == 'ios':
@@ -160,8 +168,10 @@ def collect(prefix, *, platform_name, target, output, repetitions, timeout_ms, e
                     control('stop')
                     # Stop acknowledges before cleanup; wait for metadata removal without starting work.
                     deadline = time.monotonic() + 35
-                    while status().get('running') and time.monotonic() < deadline:
+                    while host_registered() and time.monotonic() < deadline:
                         time.sleep(.05)
+                    if host_registered():
+                        raise RuntimeError('Owned benchmark daemon did not release its registration')
                     if mode == 'daemon':
                         started = time.perf_counter_ns()
                         result = control('start')
@@ -169,18 +179,34 @@ def collect(prefix, *, platform_name, target, output, repetitions, timeout_ms, e
                                 'mode': mode, 'phase': 'cold_host', 'command': ['daemon', 'start'],
                                 'case': name, 'uncertain': False, 'rss_kib': rss_kib(status().get('pid'))})
                     for index in range(repetitions + 1):
-                        trace = output / f'{name}-{mode}-{index}.trace.jsonl'
-                        phase = 'first_use' if index == 0 else 'subsequent'
-                        setup = prepare(prefix, platform_name=platform_name, target=target, timeout_ms=timeout_ms, env=env)
-                        if setup['setup_error']:
-                            row = {'duration_ns': None, 'duration_ms': None, 'exit_code': None, 'stdout': '',
-                                   'stderr': '', 'timed_out': False, 'mode': mode, 'phase': phase,
-                                   'command': command, 'uncertain': False, 'trace_complete': False}
-                        else:
-                            row = execute(prefix, command, mode=mode, phase=phase,
-                                          timeout_ms=timeout_ms, env=env, trace_path=trace)
-                        row.update(case=name, iteration=index, rss_kib=rss_kib(status().get('pid')), **setup)
-                        record(row)
+                        clients = [(mode, prefix)]
+                        if mode == 'daemon' and native_prefix:
+                            clients.append(('rust', native_prefix))
+                            if index % 2:
+                                clients.reverse()
+                        paired_outputs = []
+                        try:
+                            for client_mode, client_prefix in clients:
+                                trace = output / f'{name}-{client_mode}-{index}.trace.jsonl'
+                                phase = 'first_use' if index == 0 else 'subsequent'
+                                setup = prepare(prefix, platform_name=platform_name, target=target, timeout_ms=timeout_ms, env=env)
+                                if setup['setup_error']:
+                                    row = {'duration_ns': None, 'duration_ms': None, 'exit_code': None, 'stdout': '',
+                                           'stderr': '', 'timed_out': False, 'mode': client_mode, 'phase': phase,
+                                           'command': command, 'uncertain': False, 'trace_complete': False}
+                                else:
+                                    row = execute(client_prefix, command, mode=client_mode, phase=phase,
+                                                  timeout_ms=timeout_ms, env=env, trace_path=trace)
+                                row.update(case=name, iteration=index, rss_kib=rss_kib(status().get('pid')), **setup)
+                                paired_outputs.append(row)
+                            if len(paired_outputs) == 2:
+                                first, second = paired_outputs
+                                parity = all(first[key] == second[key] for key in ('exit_code', 'stdout', 'stderr'))
+                                for row in paired_outputs:
+                                    row['paired_output_equal'] = parity
+                        finally:
+                            for row in paired_outputs:
+                                record(row)
                     if mode == 'daemon':
                         time.sleep(1)
                         record({'mode': mode, 'phase': 'idle_rss', 'case': name,
@@ -189,7 +215,7 @@ def collect(prefix, *, platform_name, target, output, repetitions, timeout_ms, e
             control('stop')
     summary = {}
     for name in commands:
-        for mode in ['standalone', 'daemon']:
+        for mode in measured_modes:
             group = [r for r in samples if r['case'] == name and r['mode'] == mode and r['phase'] == 'subsequent']
             good = [r['duration_ms'] for r in group if r['exit_code'] == 0 and not r['timed_out'] and not r.get('operation_failed', False)]
             summary[f'{name}/{mode}'] = {**({key + '_ms': value for key, value in summarize_durations(good).items()} if good else {}),
@@ -208,6 +234,7 @@ def main():
     parser.add_argument('--target', required=True, help='Sole Android serial or booted iOS simulator UDID')
     parser.add_argument('--jar', type=Path, default=Path('app/build/libs/visiontest.jar'))
     parser.add_argument('--java', default='java')
+    parser.add_argument('--native-cli', type=Path, help='Matching Rust executable for paired warm samples')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--repetitions', type=int, default=10)
     parser.add_argument('--timeout-ms', type=int, default=60000)
@@ -216,9 +243,11 @@ def main():
         parser.error('repetitions and timeout must be positive')
     jar = args.jar.resolve()
     with tempfile.TemporaryDirectory(prefix='vtd-', dir='/tmp') as runtime:
-        env = {**os.environ, 'VISIONTEST_DAEMON_DIR': runtime}
+        env = {**os.environ, 'VISIONTEST_DAEMON_DIR': runtime, 'VISIONTEST_JAR': str(jar)}
+        native_prefix = [str(args.native_cli.resolve())] if args.native_cli else None
         summary = collect([args.java, '-jar', str(jar)], platform_name=args.platform,
-                          target=args.target, output=args.output, repetitions=args.repetitions, timeout_ms=args.timeout_ms, env=env)
+                          target=args.target, output=args.output, repetitions=args.repetitions,
+                          timeout_ms=args.timeout_ms, env=env, native_prefix=native_prefix)
     provenance = {'host': platform.platform(), 'python': platform.python_version(),
                   'java': run_process([args.java, '-version'], 5000)['stderr'], 'platform': args.platform,
                   'target': args.target,
@@ -229,6 +258,9 @@ def main():
                                    'RSS is host resident set after completion, not peak client RSS.',
                                    'Native HTTP and health spans are reported without subtracting admission costs.',
                                    'Short local pilot; no hardware-independent speed threshold.']}
+    if args.native_cli:
+        provenance['native_cli_version'] = run_process([str(args.native_cli.resolve()), '--version'], 5000)['stdout'].strip()
+        provenance['native_cli_sha256'] = hashlib.sha256(args.native_cli.read_bytes()).hexdigest()
     (args.output / 'environment.json').write_text(json.dumps(provenance, indent=2) + '\n')
     print(json.dumps(summary, indent=2))
 

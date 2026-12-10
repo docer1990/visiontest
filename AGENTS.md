@@ -15,9 +15,10 @@ usage belongs in `README.md`; the skill installed into other projects by
 
 ## Architecture
 
-VisionTest has three runtime components:
+VisionTest has four runtime components:
 
-- `app/`: Kotlin/JVM MCP server and CLI
+- `client/`: Rust installed CLI and Unix socket client
+- `app/`: Kotlin/JVM MCP server, daemon, and authoritative CLI parser
 - `automation-server/`: Android UIAutomator instrumentation server
 - `ios-automation-server/`: iOS XCUITest automation server
 
@@ -43,6 +44,22 @@ validation and user-facing operation results.
   is copied into unrelated repositories. Do not add repository-relative links.
 
 ## Verification
+
+For native CLI changes, build the binary against the current JAR and run the
+Rust checks and isolated daemon smoke test from the repository root:
+
+```bash
+./gradlew :app:shadowJar
+client/build-client.sh app/build/libs/visiontest.jar app/build/libs/visiontest
+cargo fmt --manifest-path client/Cargo.toml --check
+cargo clippy --locked --manifest-path client/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path client/Cargo.toml
+python3 client/smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
+```
+
+For a manual check against a configured target, run
+`app/build/libs/visiontest get_device_info -p android --json` or use `-p ios`
+for iOS. The smoke script uses an isolated daemon and requires no mobile device.
 
 Use the narrowest relevant test while iterating, then run the full gate before
 opening a pull request:

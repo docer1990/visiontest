@@ -23,16 +23,6 @@ else
     exit 1
 fi
 
-# Find Java
-if [ -n "$JAVA_HOME" ]; then
-    JAVA_CMD="$JAVA_HOME/bin/java"
-elif command -v java &> /dev/null; then
-    JAVA_CMD="java"
-else
-    echo "Error: Java not found. Set JAVA_HOME or add java to PATH" >&2
-    exit 1
-fi
-
 # Only set up Android SDK and project-relative paths when running from the repo
 if [ -f "$SCRIPT_DIR/gradlew" ] && [ "$JAR_PATH" = "$REPO_JAR" ]; then
     # Find Android SDK
@@ -62,5 +52,22 @@ if [ -f "$SCRIPT_DIR/gradlew" ] && [ "$JAR_PATH" = "$REPO_JAR" ]; then
     }
 fi
 
-# Run the server
+# Prefer the native client when built or installed alongside its matching JAR.
+CLIENT_PATH="$(dirname "$JAR_PATH")/visiontest"
+if [ -x "$CLIENT_PATH" ]; then
+    export VISIONTEST_JAR="$JAR_PATH"
+    exec "$CLIENT_PATH" "$@"
+fi
+
+# Find Java
+if [ -n "$JAVA_HOME" ]; then
+    JAVA_CMD="$JAVA_HOME/bin/java"
+elif command -v java &> /dev/null; then
+    JAVA_CMD="java"
+else
+    echo "Error: Java not found. Set JAVA_HOME or add java to PATH" >&2
+    exit 1
+fi
+
+# Run the JVM entry point for source builds and older installations.
 exec "$JAVA_CMD" -jar "$JAR_PATH" "$@"

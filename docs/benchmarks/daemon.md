@@ -1,58 +1,23 @@
 # Automatic CLI daemon: behavior and measurement
 
 Ordinary device commands start and reuse a per-user Kotlin host automatically.
-Each invocation still starts a fresh client JVM. The client forwards arguments and
-caller context; the host parses the existing CLI and calls the same registrars as
+The installed Rust executable forwards arguments and caller context without a
+caller JVM. The JVM client remains available through the JAR for comparison. In
+both cases, the host parses the existing CLI and calls the same registrars as
 standalone CLI and MCP. UI observations, target inventory and native health are
 fresh. Reusing a host does not cache UI results.
 
 ## Operation and recovery
 
-```bash
-visiontest daemon start
-visiontest daemon status --json
-visiontest get_device_info -p android --json
-visiontest --standalone get_device_info -p android --json
-visiontest daemon stop
-```
+Use `visiontest daemon status --json` to check the host, `daemon stop` to stop it,
+and root `--standalone` to execute directly in the JVM. The
+[CLI contract](../agentico/specs/native-cli.md) documents entry points, overrides,
+and upgrade recovery. The [daemon contract](../agentico/specs/2026-10-26-persistent-cli-daemon-design.md)
+documents request isolation and cancellation.
 
-Lifecycle commands require no platform or backend. Root help/version and `init`
-remain local; no arguments or first-argument `serve` starts MCP. Ordinary device
-commands still require `-p android|ios`. `--standalone` is a root option and keeps
-execution in the caller JVM. It does not provide automatic failure recovery.
-
-The host serializes complete commands and flows, allows 32 queued requests and
-expires their wait after 30 seconds. It exits after 15 idle minutes. Stop rejects
-new work, drains accepted work for up to 30 seconds, then cancels and performs
-bounded cleanup. The host retains its lock until active work and cleanup settle.
-Cancellation or client disconnect does not establish native cancellation.
-
-The private user-owned socket directory defaults to a short path under `/tmp`.
-`VISIONTEST_DAEMON_DIR` can select an absolute private directory for explicit
-isolation. Different directories do not coordinate the fixed native endpoints;
-never use separate instances concurrently on one target. Do not kill a PID from
-registration metadata. Stale registration is reclaimed only under the instance
-lease. A live incompatible build is reported with explicit stop/restart guidance;
-a matching protocol still permits status/stop. After upgrading, stop the old host
-and retry the operation explicitly.
-
-Each request carries its own cwd, environment, stdin, terminal dimensions and trace
-configuration. Relative input, argument files and artifacts resolve against that
-cwd. Toolchain or artifact configuration changes can replace the retained graph.
-The daemon accepts exactly one usable Android device or one booted iOS simulator.
-Android forwarding and an explicit `ANDROID_SERIAL` must agree with that device.
-Nondefault ADB endpoints require `--standalone`. Diagnostic `available_device` and
-`automation_server_status` remain exempt from inventory admission; iOS owned stop
-also works after simulator disconnection. The iOS fixed-port backend has no
-identity handshake, so inventory admission does not prove backend identity.
-
-Only daemon clients share its execution boundary. Serialize external standalone
-and MCP work yourself. A response lost after dispatch may mean an action completed:
-inspect app state, retain confirmed flow steps, and never replay automatically.
-When completion is unknown, restart the native backend and daemon explicitly
-before further mutations. Daemon disposal closes owned iOS startup children and
-host resources. Android instrumentation remains separately controlled by
-`stop_automation_server`. Never stop unrelated xcodebuild processes or ADB servers.
+Use one active target per platform. The benchmark owns a private daemon
+directory, but separate daemon instances still share the fixed native endpoints.
+Keep other clients away from the test target until collection finishes.
 
 ## Reproduce a paired collection
 
@@ -71,10 +36,15 @@ to build identity.
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest benchmarks.tests.test_daemon -q
 ANDROID_HOME="$HOME/Library/Android/sdk" PATH="$HOME/Library/Android/sdk/platform-tools:$PATH" \
   python3 -m benchmarks.daemon --platform android \
-  --target SERIAL --output benchmarks/daemon-results/android --repetitions 10
+  --target SERIAL --output test-output/daemon-android --repetitions 10
 python3 -m benchmarks.daemon --platform ios \
-  --target SIMULATOR_UDID --output benchmarks/daemon-results/ios --repetitions 10
+  --target SIMULATOR_UDID --output test-output/daemon-ios --repetitions 10
 ```
+
+Pass `--native-cli app/build/libs/visiontest` to alternate Rust and JVM warm
+invocations against the same daemon and backend. Build that executable from the
+measured JAR before running the collection. Paired samples retain raw output and
+record byte-for-byte equality, which can differ for reports with timing fields.
 
 The runner creates an isolated private daemon directory and stops that host in
 cleanup. It does not start/stop native servers, install apps or shut down devices.

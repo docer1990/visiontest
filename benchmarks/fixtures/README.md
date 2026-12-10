@@ -11,7 +11,7 @@ language (`en` or `it`). The `appear` and `disappear` scenarios use a fixed
 Build from the repository root:
 
 ```sh
-./gradlew :benchmark-fixture:assembleDebug
+./gradlew :android-test-fixture:assembleDebug
 xcodebuild build -project benchmarks/fixtures/ios/BenchmarkFixture.xcodeproj \
   -scheme BenchmarkFixture -destination 'platform=iOS Simulator,name=iPhone 17' \
   -derivedDataPath benchmarks/fixtures/ios/.derivedData

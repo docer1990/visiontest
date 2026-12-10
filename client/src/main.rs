@@ -1,5 +1,6 @@
 mod host_daemon;
 mod host_dispatch;
+mod host_flow;
 mod host_mcp;
 mod protocol;
 mod runtime;
@@ -347,6 +348,11 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
         VERSION.trim()
     };
     let interrupted = install_signal_handlers(arguments != ["--internal-rust-daemon-host"])?;
+    if matches!(arguments.as_slice(), [mode, command, ..] if mode == "--standalone" && command == "flow")
+    {
+        return host_flow::run(&arguments, &interrupted);
+    }
+
     match arguments.as_slice() {
         [] => {
             host_mcp::serve(version, &interrupted)?;

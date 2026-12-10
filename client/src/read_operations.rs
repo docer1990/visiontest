@@ -32,6 +32,14 @@ pub enum RpcOutcome {
 }
 
 pub fn device_info(platform: Platform, response: &[u8]) -> Result<RpcOutcome> {
+    let outcome = parse_automation_response(response)?;
+    if let RpcOutcome::Result(result) = &outcome {
+        validate_device_info(platform, result)?;
+    }
+    Ok(outcome)
+}
+
+pub fn parse_automation_response(response: &[u8]) -> Result<RpcOutcome> {
     let mut body: Map<String, Value> =
         serde_json::from_slice(response).context("Malformed automation response")?;
     if let Some(error) = body.remove("error").filter(|error| !error.is_null()) {
@@ -47,7 +55,6 @@ pub fn device_info(platform: Platform, response: &[u8]) -> Result<RpcOutcome> {
         .remove("result")
         .filter(Value::is_object)
         .context("Automation response has no result object")?;
-    validate_device_info(platform, &result)?;
     Ok(RpcOutcome::Result(result))
 }
 

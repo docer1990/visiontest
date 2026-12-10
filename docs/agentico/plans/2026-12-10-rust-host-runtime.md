@@ -32,6 +32,6 @@ Artifact record: <git-common-dir>/agentico/artifacts/2026-12-10-rust-host-runtim
 
 **Review** — checkpoint.
 
-- [ ] Add a flow that validates all steps before dispatch and performs a mutation against a controlled backend. Record that the backend received the request, then close the connection before responding. Assert that the flow reports uncertain outcome, stops at that step, and records exactly one dispatch.
+- [x] Add a standalone flow that validates all steps before dispatch and performs a mutation against a controlled backend. Record that the backend received the request, then close the connection before responding. Assert that the flow reports uncertain outcome, stops at that step, and records exactly one dispatch.
 
 The remaining CLI and MCP port, artifacts and tracing, and release cutover follow these gates. The acceptance criteria are recorded in [the design](../specs/2026-12-10-rust-host-runtime-design.md).

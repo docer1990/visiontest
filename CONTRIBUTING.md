@@ -27,6 +27,9 @@ For manual development, set `VISIONTEST_EXPERIMENTAL_RUST_HOST=1` and set
 server separately. This mode exposes `get_device_info`, `screenshot`, daemon
 controls, and the four corresponding MCP tools. The installed runtime still
 uses the bundled JAR by default.
+The smoke test also runs a standalone flow with two coordinate taps. The
+fixture disconnects after receiving the first tap, and the test checks that the
+report marks it as uncertain and that the second tap is skipped.
 
 ## Test on a device
 

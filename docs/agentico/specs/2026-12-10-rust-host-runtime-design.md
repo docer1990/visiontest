@@ -1,0 +1,15 @@
+# Rust host runtime
+
+[Issue #92](https://github.com/docer1990/visiontest/issues/92) moves the installed host runtime to Rust on macOS and Linux, arm64 and x86_64. The Android instrumentation APKs and iOS XCUITest server retain their existing health and JSON-RPC contracts.
+
+## Migration
+
+1. Add a development-only Rust runtime selection. Implement `get_device_info` and `screenshot` once and dispatch them from CLI daemon requests and MCP stdio on both platforms. Reuse the Unix socket protocol and preserve current target admission and selection. Validate arguments before constructing a backend. Resolve screenshot paths in the caller's working directory and atomically replace the destination after decoding the PNG.
+2. Compare the Rust and Kotlin paths for output, errors, exit codes, and artifacts. Run both Rust entry points with Java absent and smoke test against an Android target and an iOS simulator. Keep the release runtime on Kotlin during this comparison.
+3. Run a flow containing a mutation against a controlled backend that closes the connection after accepting the mutation. The result must report uncertain action outcome and the backend must receive exactly one mutation. Complete this check before expanding the port.
+4. Port remaining CLI commands, MCP tools, daemon lifecycle, standalone mode, init, flows, recording, and performance tracing. Keep operation logic shared. Verify demand-driven stdin, request context, bounded admission and deadlines, cancellation, partial output, stale state, and shutdown. Derive a parity matrix from the existing CLI and MCP contracts.
+5. Switch packaging after parity. Remove the JAR from the installed distribution, retain prebuilt Android APKs, and verify fresh install and upgrade on all four supported host combinations. Account for an active Kotlin daemon during upgrade and preserve explicit lifecycle control. Update user and contributor docs to identify the Java-free runtime and the JDK requirement for building Android APKs.
+
+## Existing contracts
+
+TD-003 defines shared operation dispatch, TD-005 defines screenshot persistence, and TD-016 defines prepared flow execution and dispatch evidence. TD-020 and TD-021 describe the Kotlin daemon and its Rust client. Their lifecycle and transport contracts are the compatibility baseline. [Issue #42](https://github.com/docer1990/visiontest/issues/42) owns explicit device selection.

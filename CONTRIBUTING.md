@@ -15,6 +15,19 @@ python3 client/smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
 
 The build pairs the Rust executable with that exact Kotlin JAR. Rebuild the executable whenever the JAR changes. The smoke test uses an isolated daemon and verifies installation, upgrade, CLI parity, and MCP stdio without a mobile target.
 
+## Experimental Rust host
+
+Build with `cargo build --locked --manifest-path client/Cargo.toml` and run the
+fixture smoke test with `python3 client/rust-host-smoke.py client/target/debug/visiontest`.
+The smoke test requires free local ports 9008 and 9009. It exercises CLI daemon
+dispatch and MCP stdio for Android and iOS wire fixtures without Java.
+
+For manual development, set `VISIONTEST_EXPERIMENTAL_RUST_HOST=1` and set
+`VISIONTEST_DAEMON_DIR` to an isolated absolute path. Start the native automation
+server separately. This mode exposes `get_device_info`, `screenshot`, daemon
+controls, and the four corresponding MCP tools. The installed runtime still
+uses the bundled JAR by default.
+
 ## Test on a device
 
 Use one authorized Android device or emulator, or one booted iOS simulator. See the [installation guide](docs/installation.md) for platform setup.

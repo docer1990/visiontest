@@ -87,7 +87,7 @@ fn validate_device_info(platform: Platform, result: &Value) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Platform {
     Android,
     Ios,

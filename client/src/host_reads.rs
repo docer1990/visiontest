@@ -1,5 +1,5 @@
 use crate::host_cli::ReadCommand;
-use crate::host_http::HostHttp;
+use crate::host_http::{HostHttp, HttpError};
 use crate::read_operations::Platform;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 pub struct ReadFailure {
     pub code: u8,
+    pub http_status: Option<u16>,
     pub message: String,
 }
 
@@ -17,7 +18,11 @@ pub fn execute_read(
     cancelled: &AtomicBool,
 ) -> Result<String, ReadFailure> {
     let platform = command.platform();
-    let failure = |message| ReadFailure { code: 1, message };
+    let failure = |message| ReadFailure {
+        code: 1,
+        message,
+        http_status: None,
+    };
     let http = HostHttp::for_platform(platform).map_err(|error| failure(error.to_string()))?;
     let healthy = http
         .health(
@@ -31,6 +36,7 @@ pub fn execute_read(
     if !healthy {
         return Err(ReadFailure {
             code: 3,
+            http_status: None,
             message: match platform {
                 Platform::Android => {
                     "Automation server is not running. Use 'start_automation_server' first."
@@ -48,7 +54,14 @@ pub fn execute_read(
             deadline.min(Instant::now() + Duration::from_secs(30)),
             cancelled,
         )
-        .map_err(|error| failure(error.to_string()))?;
+        .map_err(|error| ReadFailure {
+            code: 1,
+            http_status: match &error {
+                HttpError::Status { code, .. } => Some(*code),
+                _ => None,
+            },
+            message: error.to_string(),
+        })?;
     command
         .render(&raw, cwd)
         .map_err(|error| failure(error.to_string()))

@@ -30,6 +30,13 @@ class Backend(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         assert self.path == "/jsonrpc"
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.server.fail_posts:
+            body = b"fixture unavailable"
+            self.send_response(503)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if request["method"] == "ui.tapByCoordinates":
             self.server.taps.append(request["params"])
             self.close_connection = True
@@ -96,6 +103,7 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         for port in (9008, 9009):
             server = stack.enter_context(http.server.ThreadingHTTPServer(("127.0.0.1", port), Backend))
             server.taps = []
+            server.fail_posts = False
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             stack.callback(server.shutdown)
@@ -119,7 +127,7 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             {"id": 4, "method": "tools/call", "params": {"name": "ios_screenshot", "arguments": {"outputPath": "evidence/mcp.png"}}},
         ]
         payload = "".join(json.dumps({"jsonrpc": "2.0", **msg}) + "\n" for msg in messages).encode()
-        mcp = subprocess.run([binary, "serve"], input=payload, env=env, cwd=root, capture_output=True, timeout=20)
+        mcp = subprocess.run([binary, "serve", "ignored"], input=payload, env=env, cwd=root, capture_output=True, timeout=20)
         assert mcp.returncode == 0, mcp
         responses = {message["id"]: message for message in map(json.loads, mcp.stdout.splitlines())}
         assert responses[1]["result"]["serverInfo"]["name"] == "vision-test", responses
@@ -127,6 +135,17 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         assert "fixture" in responses[3]["result"]["content"][0]["text"], responses
         assert "Screenshot saved to " in responses[4]["result"]["content"][0]["text"], responses
         assert (root / "evidence/mcp.png").read_bytes() == b"\x89PNG\r\n\x1a\n"
+
+        server.fail_posts = True
+        failed_mcp = subprocess.run(
+            [binary, "serve"], input=payload, env=env, cwd=root, capture_output=True, timeout=20,
+        )
+        assert failed_mcp.returncode == 0, failed_mcp
+        responses = {message["id"]: message for message in map(json.loads, failed_mcp.stdout.splitlines())}
+        assert responses[4]["result"]["content"][0]["text"] == (
+            "Command execution failed (code: 503): HTTP error: 503 - fixture unavailable [Code: ERR_CMD_FAILED]"
+        ), responses
+        server.fail_posts = False
 
         flow = ("--standalone", "flow", "-p", "ios", "--step", "tap_by_coordinates 100 200")
         invalid_flow = cli(*flow, "--step", "tap_by_coordinates invalid 400", "--json")
@@ -142,6 +161,8 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
 
         status = cli("daemon", "status", "--json")
         assert status.returncode == 0 and json.loads(status.stdout)["running"], status
+        pid = json.loads(status.stdout)["pid"]
+        assert os.getsid(pid) == pid, status
         stop = cli("daemon", "stop", "--json")
         assert stop.returncode == 0 and json.loads(stop.stdout)["accepted"], stop
 

@@ -313,7 +313,13 @@ impl PreparedCall {
             match execute(self.command, self.deadline, cancelled) {
                 Ok(text) => text,
                 Err(_) if Instant::now() >= self.deadline => timeout(),
-                Err(error) => format!("Error: {} [Code: ERR_UNKNOWN]", error.message),
+                Err(error) => match error.http_status {
+                    Some(status) => format!(
+                        "Command execution failed (code: {status}): {} [Code: ERR_CMD_FAILED]",
+                        error.message
+                    ),
+                    None => format!("Error: {} [Code: ERR_UNKNOWN]", error.message),
+                },
             }
         };
         text_result(&text)
@@ -576,7 +582,7 @@ mod tests {
             ),
             |_, _| {
                 calls += 1;
-                Err(ReadFailure { code: 3, message: "iOS automation server is not running. Use 'ios_start_automation_server' first.".into() })
+                Err(ReadFailure { code: 3, http_status: None, message: "iOS automation server is not running. Use 'ios_start_automation_server' first.".into() })
             },
         );
         assert_eq!(calls, 1);

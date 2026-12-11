@@ -362,7 +362,7 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
             host_mcp::serve(version, &interrupted)?;
             return Ok(0);
         }
-        [arg] if arg == "serve" => {
+        [arg, ..] if arg == "serve" => {
             host_mcp::serve(version, &interrupted)?;
             return Ok(0);
         }
@@ -427,7 +427,17 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
     };
     let start = || {
         runtime.start(&interrupted, || {
-            Command::new(&executable)
+            let mut command = Command::new(&executable);
+            // SAFETY: the child calls only async-signal-safe functions before exec.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            command
                 .arg("--internal-rust-daemon-host")
                 .env("VISIONTEST_DAEMON_DIR", runtime.directory())
                 .stdin(Stdio::null())

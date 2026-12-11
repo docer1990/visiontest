@@ -21,11 +21,16 @@ pub fn execute(request: &Value, cancelled: &AtomicBool) -> (u8, String, String) 
 fn dispatch(request: &Value, cancelled: &AtomicBool) -> Result<String, ReadFailure> {
     let invalid = || ReadFailure {
         code: 1,
+        http_status: None,
         message: "Invalid daemon execution request".into(),
     };
     let args: Vec<String> =
         serde_json::from_value(request["arguments"].clone()).map_err(|_| invalid())?;
-    let command = parse_read_command(&args).map_err(|message| ReadFailure { code: 2, message })?;
+    let command = parse_read_command(&args).map_err(|message| ReadFailure {
+        code: 2,
+        message,
+        http_status: None,
+    })?;
     let cwd = request["cwd"]
         .as_str()
         .map(Path::new)
@@ -74,6 +79,7 @@ fn dispatch(request: &Value, cancelled: &AtomicBool) -> Result<String, ReadFailu
     )
     .map_err(|error| ReadFailure {
         code: error.exit_code(),
+        http_status: None,
         message: error.to_string(),
     })?;
     run_read(command, cwd, cancelled)

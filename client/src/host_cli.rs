@@ -143,11 +143,18 @@ fn default_screenshot_name(platform: Platform) -> anyhow::Result<String> {
 
 pub fn read_help(arguments: &[String]) -> Option<String> {
     let (command, options) = arguments.split_first()?;
-    if !options
-        .iter()
-        .any(|option| matches!(option.as_str(), "-h" | "--help"))
-    {
-        return None;
+    let mut options = options.iter().map(String::as_str);
+    loop {
+        match options.next()? {
+            "-h" | "--help" => break,
+            "-p" | "--platform" => {
+                options.next();
+            }
+            "--output" if command == "screenshot" => {
+                options.next();
+            }
+            _ => (),
+        }
     }
     let (description, option) = match command.as_str() {
         "get_device_info" => (

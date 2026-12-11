@@ -75,3 +75,14 @@ fn screenshot_destination_is_normalized_against_caller_directory() {
     assert_eq!(std::fs::read(directory.join("capture.png")).unwrap(), b"a");
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn help_flags_are_recognized_only_outside_option_values() {
+    let help = |args: &[&str]| {
+        visiontest::host_cli::read_help(&args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>())
+    };
+    assert!(help(&["screenshot", "-p", "ios", "--output", "--help"]).is_none());
+    assert!(help(&["get_device_info", "--platform", "-h"]).is_none());
+    assert!(help(&["screenshot", "--output", "-h", "--help"]).is_some());
+    assert!(help(&["screenshot", "--output=-h", "--help"]).is_some());
+}

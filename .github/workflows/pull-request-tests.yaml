@@ -145,22 +145,29 @@ jobs:
             -only-testing:IOSAutomationServerUITests/AutomationServerUITest/testRunAutomationServer \
             > server-xcodebuild.log 2>&1 &
           SERVER_PID=$!
-          # Always reap the background xcodebuild, even when a check below
-          # fails early — a leaked runner keeps the simulator and port busy.
-          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          cleanup() {
+            local status=$?
+            if (( status != 0 )); then
+              tail -150 server-xcodebuild.log
+            fi
+            kill "$SERVER_PID" 2>/dev/null || true
+            wait "$SERVER_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
 
+          base_url=http://127.0.0.1:9009
+          rpc_timeout=90
           echo "Waiting for XCUITest to enter testRunAutomationServer..."
           started=$SECONDS
           phase="XCUITest startup"
           timeout=600
           while true; do
-            if curl --max-time 2 -sf http://localhost:9009/health > /dev/null; then
+            if curl --noproxy 127.0.0.1 --max-time 2 -sf "$base_url/health" > /dev/null; then
               echo "Server healthy on :9009"
               break
             fi
             if ! kill -0 "$SERVER_PID" 2>/dev/null; then
               echo "xcodebuild exited before the server came up"
-              tail -150 server-xcodebuild.log
               exit 1
             fi
             if [[ "$phase" == "XCUITest startup" ]] && grep -Fq 'Starting iOS Automation Server (XCUITest)' server-xcodebuild.log; then
@@ -171,28 +178,27 @@ jobs:
             fi
             if (( SECONDS - started >= timeout )); then
               echo "$phase timed out after ${timeout}s"
-              tail -150 server-xcodebuild.log
               exit 1
             fi
             sleep 2
           done
 
           echo "device.getInfo:"
-          INFO=$(curl --max-time 30 -sf -X POST http://localhost:9009/jsonrpc \
+          INFO=$(curl --noproxy 127.0.0.1 --max-time "$rpc_timeout" -sSf -X POST "$base_url/jsonrpc" \
             -H 'Content-Type: application/json' \
             -d '{"jsonrpc":"2.0","id":1,"method":"device.getInfo","params":{}}')
           echo "$INFO"
           echo "$INFO" | grep -q '"result"'
 
           echo "ui.tapByCoordinates:"
-          TAP=$(curl --max-time 30 -sf -X POST http://localhost:9009/jsonrpc \
+          TAP=$(curl --noproxy 127.0.0.1 --max-time "$rpc_timeout" -sSf -X POST "$base_url/jsonrpc" \
             -H 'Content-Type: application/json' \
             -d '{"jsonrpc":"2.0","id":2,"method":"ui.tapByCoordinates","params":{"x":100,"y":200}}')
           echo "$TAP"
           echo "$TAP" | grep -q '"result"'
 
           echo "unknown method returns a JSON-RPC error (not a crash):"
-          ERR=$(curl --max-time 30 -s -X POST http://localhost:9009/jsonrpc \
+          ERR=$(curl --noproxy 127.0.0.1 --max-time "$rpc_timeout" -sS -X POST "$base_url/jsonrpc" \
             -H 'Content-Type: application/json' \
             -d '{"jsonrpc":"2.0","id":3,"method":"no.suchMethod","params":{}}')
           echo "$ERR"

@@ -1,3 +1,8 @@
+mod host_daemon;
+mod host_dispatch;
+mod host_flow;
+mod host_init;
+mod host_mcp;
 mod protocol;
 mod runtime;
 
@@ -76,6 +81,9 @@ fn run() -> Result<u8> {
                 .map_err(|_| anyhow::anyhow!("Command arguments must be UTF-8"))
         })
         .collect::<Result<Vec<_>>>()?;
+    if env::var_os("VISIONTEST_EXPERIMENTAL_RUST_HOST").is_some_and(|value| value == "1") {
+        return run_rust_host(arguments);
+    }
     let version = VERSION.trim();
     let build = BUILD.trim();
     ensure!(
@@ -118,17 +126,7 @@ fn run() -> Result<u8> {
             .context("Cannot launch Java; set JAVA_HOME or add java to PATH");
     }
 
-    let interrupted = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register_conditional_shutdown(libc::SIGALRM, 1, Arc::clone(&interrupted))?;
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        signal_hook::flag::register(signal, Arc::clone(&interrupted))?;
-        // SAFETY: alarm is async-signal-safe and bounds cancellation even during a blocked output write.
-        unsafe {
-            signal_hook::low_level::register(signal, || {
-                libc::alarm(2);
-            })?;
-        }
-    }
+    let interrupted = install_signal_handlers(true)?;
     let runtime = Runtime::new()?;
     let start = || {
         runtime.start(&interrupted, || {
@@ -341,6 +339,173 @@ fn execution_request(arguments: Vec<String>) -> Result<Value> {
         },
         "environment": environment
     }))
+}
+
+fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
+    use sha2::{Digest, Sha256};
+    let version = if VERSION.trim().is_empty() {
+        env!("CARGO_PKG_VERSION")
+    } else {
+        VERSION.trim()
+    };
+    if arguments.first().is_some_and(|command| command == "init") {
+        return host_init::run(&arguments, &env::current_dir()?, version);
+    }
+    let interrupted = install_signal_handlers(arguments != ["--internal-rust-daemon-host"])?;
+    if matches!(arguments.as_slice(), [mode, command, ..] if mode == "--standalone" && command == "flow")
+    {
+        return host_flow::run(&arguments, &interrupted);
+    }
+
+    match arguments.as_slice() {
+        [] => {
+            host_mcp::serve(version, &interrupted)?;
+            return Ok(0);
+        }
+        [arg, ..] if arg == "serve" => {
+            host_mcp::serve(version, &interrupted)?;
+            return Ok(0);
+        }
+        [arg] if arg == "--version" => {
+            println!("visiontest version {version}");
+            return Ok(0);
+        }
+        [arg] if matches!(arg.as_str(), "--help" | "-h") => {
+            println!("Usage: visiontest <get_device_info|screenshot|daemon|init|serve>");
+            return Ok(0);
+        }
+        _ => (),
+    }
+
+    if let Some((mode, commands)) = arguments.split_first()
+        && mode == "--standalone"
+    {
+        if let Some(help) = visiontest::host_cli::read_help(commands) {
+            print!("{help}");
+            return Ok(0);
+        }
+        let command = match visiontest::host_cli::parse_read_command(commands) {
+            Ok(command) => command,
+            Err(error) => {
+                eprintln!("{error}");
+                return Ok(2);
+            }
+        };
+        let cwd = env::current_dir()?;
+        return Ok(match host_dispatch::run_read(command, &cwd, &interrupted) {
+            Ok(output) => {
+                println!("{output}");
+                0
+            }
+            Err(error) => {
+                eprintln!("{}", error.message);
+                error.code
+            }
+        });
+    }
+
+    let executable = env::current_exe()?;
+    let mut digest = Sha256::new();
+    digest.update(b"visiontest experimental Rust daemon\0");
+    io::copy(&mut fs::File::open(&executable)?, &mut digest)?;
+    let build = format!("{:x}", digest.finalize());
+    let runtime = Runtime::new()?;
+    if arguments == ["--internal-rust-daemon-host"] {
+        host_daemon::serve(
+            &runtime,
+            version,
+            &build,
+            &interrupted,
+            host_dispatch::execute,
+        )?;
+        return Ok(0);
+    }
+    let connect = |stream, execution| -> Result<_> {
+        let connection = Connection::new(stream, &interrupted)?;
+        connection.handshake(version, &build, execution)?;
+        Ok(connection)
+    };
+    let start = || {
+        runtime.start(&interrupted, || {
+            let mut command = Command::new(&executable);
+            // SAFETY: the child calls only async-signal-safe functions before exec.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            command
+                .arg("--internal-rust-daemon-host")
+                .env("VISIONTEST_DAEMON_DIR", runtime.directory())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            Ok(())
+        })
+    };
+    if let Route::Lifecycle(action) = route(&arguments) {
+        let action_words = action.iter().map(String::as_str).collect::<Vec<_>>();
+        match action_words.as_slice() {
+            [] | ["-h"] | ["--help"] => println!("{LIFECYCLE_USAGE}"),
+            ["start"] | ["start", "--json"] => {
+                connect(start()?, true)?;
+                let pid = runtime.pid()?;
+                if action.len() == 2 {
+                    println!("{}", json!({"running": true, "pid": pid}));
+                } else {
+                    println!("Daemon running (PID {pid}).");
+                }
+            }
+            ["status" | "stop"] | ["status" | "stop", "--json"] => {
+                let response = runtime
+                    .connect()?
+                    .map(|stream| connect(stream, false)?.control(&action[0]))
+                    .transpose()?;
+                print_lifecycle(action, response)?;
+            }
+            _ => {
+                eprintln!("{LIFECYCLE_USAGE}");
+                return Ok(2);
+            }
+        }
+        return Ok(0);
+    }
+    if let Some(help) = visiontest::host_cli::read_help(&arguments) {
+        print!("{help}");
+        return Ok(0);
+    }
+    if let Err(message) = visiontest::host_cli::parse_read_command(&arguments) {
+        eprintln!("{message}");
+        return Ok(2);
+    }
+    connect(start()?, true)?.execute(execution_request(arguments)?, false)
+}
+
+fn install_signal_handlers(bound_output_write: bool) -> Result<Arc<AtomicBool>> {
+    let interrupted = Arc::new(AtomicBool::new(false));
+    if bound_output_write {
+        signal_hook::flag::register_conditional_shutdown(
+            libc::SIGALRM,
+            1,
+            Arc::clone(&interrupted),
+        )?;
+    }
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        signal_hook::flag::register(signal, Arc::clone(&interrupted))?;
+        if bound_output_write {
+            // SAFETY: alarm is async-signal-safe and bounds cancellation during a blocked write.
+            unsafe {
+                signal_hook::low_level::register(signal, || {
+                    libc::alarm(2);
+                })?;
+            }
+        }
+    }
+    Ok(interrupted)
 }
 
 #[cfg(test)]

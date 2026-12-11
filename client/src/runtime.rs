@@ -1,14 +1,14 @@
-use crate::protocol::{CONTROL, valid_build};
+use crate::protocol::{CONTROL, VERSION, valid_build};
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::ffi::CStr;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -16,6 +16,28 @@ use std::time::{Duration, Instant};
 pub struct Runtime {
     directory: PathBuf,
     uid: u32,
+}
+
+pub struct HostLease {
+    listener: UnixListener,
+    socket: PathBuf,
+    registration: Option<PathBuf>,
+    _lock: File,
+}
+
+impl HostLease {
+    pub fn listener(&self) -> &UnixListener {
+        &self.listener
+    }
+}
+
+impl Drop for HostLease {
+    fn drop(&mut self) {
+        if let Some(path) = &self.registration {
+            let _ = fs::remove_file(path);
+        }
+        let _ = fs::remove_file(&self.socket);
+    }
 }
 
 impl Runtime {
@@ -52,6 +74,73 @@ impl Runtime {
 
     pub fn directory(&self) -> &Path {
         &self.directory
+    }
+
+    pub fn bind_host(&self, version: &str, build: &str) -> Result<Option<HostLease>> {
+        ensure!(
+            !version.trim().is_empty()
+                && version.encode_utf16().count() <= 128
+                && valid_build(build),
+            "Invalid daemon metadata identity"
+        );
+        self.prepare_directory()?;
+        let lock_path = self.directory.join("lock");
+        let file = self.open_private_lock(&lock_path)?;
+        let mut lock = host_file_lock();
+        // SAFETY: the live descriptor and initialized flock have the required libc layout.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &mut lock) } == -1 {
+            let error = io::Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EAGAIN)) {
+                return Ok(None);
+            }
+            return Err(error.into());
+        }
+        let socket = self.directory.join("s");
+        let registration = self.directory.join("ready.json");
+        let stale_socket = metadata(&socket)?;
+        if let Some(attrs) = &stale_socket {
+            ensure!(
+                attrs.file_type().is_socket() && attrs.uid() == self.uid,
+                "Unsafe daemon socket path {}",
+                socket.display()
+            );
+        }
+        let stale_registration = metadata(&registration)?;
+        if let Some(attrs) = &stale_registration {
+            self.validate(&registration, attrs, attrs.is_file(), 0o600)?;
+            fs::remove_file(&registration)?;
+        }
+        if stale_socket.is_some() {
+            fs::remove_file(&socket)?;
+        }
+
+        let mut host = HostLease {
+            listener: UnixListener::bind(&socket)?,
+            socket,
+            registration: None,
+            _lock: file,
+        };
+        fs::set_permissions(&host.socket, fs::Permissions::from_mode(0o600))?;
+        let bytes = serde_json::to_vec(&json!({
+            "protocol": VERSION, "appVersion": version, "build": build, "pid": std::process::id()
+        }))?;
+        let temporary = self
+            .directory
+            .join(format!("ready-{}.tmp", uuid::Uuid::new_v4()));
+        let mut output = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        let published = output
+            .write_all(&bytes)
+            .and_then(|()| fs::rename(&temporary, &registration));
+        if published.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        published?;
+        host.registration = Some(registration);
+        Ok(Some(host))
     }
 
     pub fn connect(&self) -> Result<Option<UnixStream>> {
@@ -106,26 +195,9 @@ impl Runtime {
         if let Some(stream) = self.connect_with_timeout(CONTROL, true)? {
             return Ok(stream);
         }
-        match DirBuilder::new().mode(0o700).create(&self.directory) {
-            Ok(()) => (),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(error) => return Err(error.into()),
-        }
-        self.validate_directory()?
-            .context("Daemon runtime directory disappeared")?;
+        self.prepare_directory()?;
         let path = self.directory.join("client-start.lock");
-        if let Some(attrs) = metadata(&path)? {
-            self.validate(&path, &attrs, attrs.is_file(), 0o600)?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)?;
-        let attrs = file.metadata()?;
-        self.validate(&path, &attrs, attrs.is_file(), 0o600)?;
+        let file = self.open_private_lock(&path)?;
 
         let mut launch = Some(launch);
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
@@ -134,7 +206,7 @@ impl Runtime {
                 return Ok(stream);
             }
             if launch.is_some() && take_start_lock(&file)? && !self.host_holds_lock()? {
-                // Leave stale registration cleanup to the Kotlin host under its instance lock.
+                // The host removes stale registration under its instance lock.
                 launch.take().unwrap()()?;
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
@@ -154,15 +226,39 @@ impl Runtime {
             .open(&path)?;
         let attrs = file.metadata()?;
         self.validate(&path, &attrs, attrs.is_file(), 0o600)?;
-        // SAFETY: zero initializes the unused flock fields and the C layout is from libc.
-        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-        lock.l_type = libc::F_WRLCK as _;
-        lock.l_whence = libc::SEEK_SET as _;
+        let mut lock = host_file_lock();
         let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) };
         if result == -1 {
             return Err(io::Error::last_os_error().into());
         }
         Ok(lock.l_type != libc::F_UNLCK as libc::c_short)
+    }
+
+    fn prepare_directory(&self) -> Result<()> {
+        match DirBuilder::new().mode(0o700).create(&self.directory) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error.into()),
+        }
+        self.validate_directory()?
+            .context("Daemon runtime directory disappeared")?;
+        Ok(())
+    }
+
+    fn open_private_lock(&self, path: &Path) -> Result<File> {
+        if let Some(attrs) = metadata(path)? {
+            self.validate(path, &attrs, attrs.is_file(), 0o600)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let attrs = file.metadata()?;
+        self.validate(path, &attrs, attrs.is_file(), 0o600)?;
+        Ok(file)
     }
 
     fn registration(&self) -> Result<Option<Value>> {
@@ -230,6 +326,14 @@ impl Runtime {
     }
 }
 
+fn host_file_lock() -> libc::flock {
+    // SAFETY: zero initializes the unused libc fields and gives a length of zero (until EOF).
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    lock
+}
+
 fn metadata(path: &Path) -> Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(attrs) => Ok(Some(attrs)),
@@ -248,4 +352,68 @@ fn take_start_lock(file: &File) -> Result<bool> {
         return Ok(false);
     }
     Err(error.into())
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn host_publishes_and_removes_registration() -> Result<()> {
+        let directory = PathBuf::from(format!("/tmp/vt-lease-{}", uuid::Uuid::new_v4()));
+        let runtime = Runtime {
+            directory: directory.clone(),
+            uid: unsafe { libc::geteuid() },
+        };
+        let build = "a".repeat(64);
+        let host = runtime.bind_host("test", &build)?.unwrap();
+        assert_eq!(runtime.pid()?, u64::from(std::process::id()));
+        assert!(
+            Command::new(std::env::current_exe()?)
+                .args(["--exact", "runtime::host_tests::contending_host"])
+                .env("VISIONTEST_TEST_CONTENDING_HOST", &directory)
+                .output()?
+                .status
+                .success()
+        );
+        assert_eq!(runtime.pid()?, u64::from(std::process::id()));
+        let _client = runtime.connect()?.unwrap();
+        let _server = host.listener().accept()?;
+        drop(host);
+        assert!(runtime.connect()?.is_none());
+        assert!(!directory.join("s").exists());
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn contending_host() -> Result<()> {
+        let Some(directory) = std::env::var_os("VISIONTEST_TEST_CONTENDING_HOST") else {
+            return Ok(());
+        };
+        let runtime = Runtime {
+            directory: directory.into(),
+            uid: unsafe { libc::geteuid() },
+        };
+        assert!(runtime.host_holds_lock()?);
+        assert!(runtime.bind_host("test", &"b".repeat(64))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn host_refuses_unsafe_stale_paths() -> Result<()> {
+        let directory = PathBuf::from(format!("/tmp/vt-lease-{}", uuid::Uuid::new_v4()));
+        let runtime = Runtime {
+            directory: directory.clone(),
+            uid: unsafe { libc::geteuid() },
+        };
+        runtime.prepare_directory()?;
+        let socket = directory.join("s");
+        fs::write(&socket, b"unrelated file")?;
+        assert!(runtime.bind_host("test", &"a".repeat(64)).is_err());
+        assert_eq!(fs::read(socket)?, b"unrelated file");
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
 }

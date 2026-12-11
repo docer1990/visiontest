@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 pub const CONTROL: Duration = Duration::from_secs(15);
 pub const VERSION: u64 = 1;
 const FRAME: usize = 8 * 1024 * 1024;
-const CHUNK: usize = 64 * 1024;
-const OUTPUT: usize = 64 * 1024 * 1024;
+pub(crate) const CHUNK: usize = 64 * 1024;
+pub(crate) const OUTPUT: usize = 64 * 1024 * 1024;
 
 pub struct Connection<'a> {
     stream: UnixStream,
@@ -161,7 +161,7 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    fn send(&self, value: &Value) -> Result<()> {
+    pub(crate) fn send(&self, value: &Value) -> Result<()> {
         self.write(&encode(value)?, Instant::now() + CONTROL, true)
     }
 
@@ -181,7 +181,11 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    fn receive(&self, deadline: Instant, mut tick: impl FnMut() -> Result<()>) -> Result<Value> {
+    pub(crate) fn receive(
+        &self,
+        deadline: Instant,
+        mut tick: impl FnMut() -> Result<()>,
+    ) -> Result<Value> {
         let mut header = [0; 4];
         self.read(&mut header, deadline, &mut tick)?;
         let size = u32::from_be_bytes(header) as usize;

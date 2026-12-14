@@ -1,4 +1,4 @@
-use crate::protocol::{CHUNK, CONTROL, Connection, OUTPUT, VERSION, valid_build};
+use crate::protocol::{CHUNK, CONTROL, Connection, FRAME, OUTPUT, VERSION, valid_build};
 use crate::runtime::Runtime;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -9,7 +9,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,13 +21,17 @@ const REQUEST_AGE: Duration = Duration::from_secs(7200);
 const MAX_QUEUE: usize = 32;
 const MAX_CONNECTIONS: usize = 64;
 
-type Execute<'a> = dyn Fn(&Value, &AtomicBool) -> (u8, String, String) + Sync + 'a;
+type ReadInput<'a> = dyn FnMut() -> Result<Vec<u8>> + 'a;
+type Execute<'a> = dyn for<'input> Fn(&Value, &AtomicBool, &'input mut ReadInput<'input>) -> (u8, String, String)
+    + Sync
+    + 'a;
 
 struct Request {
     message: Value,
     socket: UnixStream,
     accepted: Instant,
     cancelled: AtomicBool,
+    input: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
 }
 
 impl Request {
@@ -60,7 +64,12 @@ pub fn serve(
     version: &str,
     build: &str,
     interrupted: &AtomicBool,
-    execute: impl Fn(&Value, &AtomicBool) -> (u8, String, String) + Sync,
+    execute: impl for<'input> Fn(
+        &Value,
+        &AtomicBool,
+        &'input mut ReadInput<'input>,
+    ) -> (u8, String, String)
+    + Sync,
 ) -> Result<()> {
     let Some(lease) = runtime.bind_host(version, build)? else {
         return Ok(());
@@ -215,6 +224,7 @@ impl Host<'_> {
             socket: stream,
             accepted: Instant::now(),
             cancelled: AtomicBool::new(false),
+            input: Mutex::new(None),
         });
         let admitted = {
             let mut state = self.state.lock().unwrap();
@@ -239,13 +249,7 @@ impl Host<'_> {
             );
         }
         let mut expired = false;
-        let _ = connection.receive(request.accepted + REQUEST_AGE + QUEUE_AGE, || {
-            if request.accepted.elapsed() >= QUEUE_AGE && self.dequeue(&request) {
-                expired = true;
-                bail!("Daemon queue wait expired before execution");
-            }
-            Ok(())
-        });
+        let _ = self.receive_controls(connection, &request, &mut expired);
         if expired {
             respond(
                 connection,
@@ -255,10 +259,66 @@ impl Host<'_> {
                 "Daemon queue wait expired before execution",
             )?;
         }
-        // Every control, including malformed input, ends a read-only request.
+        // Losing the control socket cancels any in-flight operation.
         request.cancel();
         self.dequeue(&request);
         Ok(())
+    }
+
+    fn receive_controls(
+        &self,
+        connection: &Connection<'_>,
+        request: &Arc<Request>,
+        expired: &mut bool,
+    ) -> Result<()> {
+        let deadline = request.accepted + REQUEST_AGE + QUEUE_AGE;
+        let mut bytes = Vec::new();
+        loop {
+            let frame = connection.receive(deadline, || {
+                if request.accepted.elapsed() >= QUEUE_AGE && self.dequeue(request) {
+                    *expired = true;
+                    bail!("Daemon queue wait expired before execution");
+                }
+                Ok(())
+            })?;
+            ensure!(
+                frame["requestId"] == request.id(),
+                "Daemon control identity mismatch"
+            );
+            match frame["kind"].as_str() {
+                Some("cancel") => return Ok(()),
+                Some("input") => {
+                    let mut input = request.input.lock().unwrap();
+                    ensure!(input.is_some(), "Unsolicited daemon input");
+                    let data = frame["data"]
+                        .as_str()
+                        .context("Missing daemon input data")?;
+                    ensure!(
+                        data.len() <= CHUNK.div_ceil(3) * 4,
+                        "Daemon input chunk exceeds the limit"
+                    );
+                    let chunk = STANDARD
+                        .decode(data)
+                        .context("Invalid base64 daemon input")?;
+                    ensure!(
+                        chunk.len() <= CHUNK && bytes.len() + chunk.len() <= FRAME,
+                        "Daemon stdin exceeds 8 MiB"
+                    );
+                    bytes.extend(chunk);
+                    if frame["eof"]
+                        .as_bool()
+                        .context("Missing daemon input EOF flag")?
+                    {
+                        input
+                            .take()
+                            .unwrap()
+                            .send(std::mem::take(&mut bytes))
+                            .context("Daemon input was cancelled")?;
+                    }
+                }
+                _ => bail!("Unexpected daemon execution control"),
+            }
+        }
     }
 
     fn dequeue(&self, request: &Arc<Request>) -> bool {
@@ -311,7 +371,26 @@ impl Host<'_> {
             );
         }
         let (code, stdout, stderr) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute(&request.message, &request.cancelled)
+            execute(&request.message, &request.cancelled, &mut || {
+                let (sender, receiver) = mpsc::channel();
+                *request.input.lock().unwrap() = Some(sender);
+                connection.send(&json!({"kind": "stdin-request", "requestId": request.id()}))?;
+                let deadline = Instant::now() + Duration::from_secs(3600);
+                loop {
+                    ensure!(
+                        !request.cancelled.load(Ordering::Relaxed),
+                        "Daemon input cancelled"
+                    );
+                    ensure!(Instant::now() < deadline, "Timed out reading daemon stdin");
+                    match receiver.recv_timeout(POLL) {
+                        Ok(input) => return Ok(input),
+                        Err(mpsc::RecvTimeoutError::Timeout) => (),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            bail!("Cannot read daemon stdin")
+                        }
+                    }
+                }
+            })
         }))
         .unwrap_or_else(|_| (1, String::new(), "Daemon execution failed".into()));
         respond(&connection, request.id(), code, &stdout, &stderr)
@@ -472,7 +551,7 @@ mod tests {
         let host = test_host(&build);
         let (entered, observed) = mpsc::channel();
         let (cancelled, confirmation) = mpsc::channel();
-        let execute = |_: &Value, flag: &AtomicBool| {
+        let execute = |_: &Value, flag: &AtomicBool, _: &mut ReadInput<'_>| {
             entered.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
             while !flag.load(Ordering::Relaxed) && Instant::now() < deadline {

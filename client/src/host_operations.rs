@@ -1,27 +1,29 @@
-use crate::host_cli::ReadCommand;
+use crate::host_cli::HostCommand;
 use crate::host_http::{HostHttp, HttpError};
 use crate::read_operations::Platform;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-pub struct ReadFailure {
+pub struct OperationFailure {
     pub code: u8,
     pub http_status: Option<u16>,
     pub message: String,
+    pub uncertain: bool,
 }
 
-pub fn execute_read(
-    command: ReadCommand,
+pub fn execute_operation(
+    command: HostCommand,
     cwd: &Path,
     deadline: Instant,
     cancelled: &AtomicBool,
-) -> Result<String, ReadFailure> {
+) -> Result<String, OperationFailure> {
     let platform = command.platform();
-    let failure = |message| ReadFailure {
+    let failure = |message| OperationFailure {
         code: 1,
         message,
         http_status: None,
+        uncertain: false,
     };
     let http = HostHttp::for_platform(platform).map_err(|error| failure(error.to_string()))?;
     let healthy = http
@@ -34,9 +36,10 @@ pub fn execute_read(
         return Err(failure("Request cancelled".into()));
     }
     if !healthy {
-        return Err(ReadFailure {
+        return Err(OperationFailure {
             code: 3,
             http_status: None,
+            uncertain: false,
             message: match platform {
                 Platform::Android => {
                     "Automation server is not running. Use 'start_automation_server' first."
@@ -48,21 +51,36 @@ pub fn execute_read(
             .into(),
         });
     }
-    let raw = http
-        .post_json(
-            &serde_json::to_vec(&command.request()).map_err(|error| failure(error.to_string()))?,
-            deadline.min(Instant::now() + Duration::from_secs(30)),
-            cancelled,
-        )
-        .map_err(|error| ReadFailure {
+    let raw = send_rpc(&http, &command.request(), deadline, cancelled).map_err(|error| {
+        let uncertain = command.is_action() && error.possibly_dispatched();
+        OperationFailure {
             code: 1,
             http_status: match &error {
                 HttpError::Status { code, .. } => Some(*code),
                 _ => None,
             },
-            message: error.to_string(),
-        })?;
+            message: if uncertain {
+                format!("{error}; action outcome is uncertain, do not replay")
+            } else {
+                error.to_string()
+            },
+            uncertain,
+        }
+    })?;
     command
         .render(&raw, cwd)
         .map_err(|error| failure(error.to_string()))
+}
+
+pub fn send_rpc(
+    http: &HostHttp,
+    request: &serde_json::Value,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>, HttpError> {
+    http.post_json(
+        request.to_string().as_bytes(),
+        deadline.min(Instant::now() + Duration::from_secs(30)),
+        cancelled,
+    )
 }

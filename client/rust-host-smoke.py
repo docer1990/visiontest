@@ -12,6 +12,12 @@ import time
 from contextlib import ExitStack
 
 
+MUTATIONS = {
+    "ui.tapByCoordinates", "ui.swipe", "ui.swipeByDirection", "device.pressHome",
+    "device.pressBack", "ui.clearText", "ui.pressKey", "ui.dismissKeyboard", "ui.handleAlert",
+}
+
+
 class Backend(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -37,9 +43,13 @@ class Backend(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if request["method"] == "ui.tapByCoordinates":
-            self.server.taps.append(request["params"])
-            self.close_connection = True
+        method = request["method"]
+        if method in MUTATIONS:
+            self.server.actions.append((method, request["params"]))
+            if self.server.action_reply is None:
+                self.close_connection = True
+                return
+            self.send_json({"jsonrpc": "2.0", "id": request["id"], **self.server.action_reply})
             return
         if request["method"] == "device.getInfo":
             result = {
@@ -50,6 +60,15 @@ class Backend(http.server.BaseHTTPRequestHandler):
                 "productName": "fixture",
                 **({"sdkVersion": 36} if self.server.server_port == 9008 else {"osVersion": "26"}),
             }
+        elif request["method"] == "ui.dumpHierarchy":
+            self.server.hierarchy_requests.append(request["params"])
+            if request["params"].get("bundleId") == "com.example.missing":
+                self.send_json({
+                    "jsonrpc": "2.0", "id": request["id"],
+                    "error": {"code": -32000, "message": "App not available"},
+                })
+                return
+            result = {"success": True, "hierarchy": "<hierarchy/>"}
         else:
             assert request["method"] == "ui.screenshot"
             result = {"success": True, "pngBase64": "iVBORw0KGgo="}
@@ -84,14 +103,20 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             "VISIONTEST_DAEMON_DIR": str(root / "daemon"),
         }
 
-        def cli(*args):
+        def cli(*args, input_data=None):
             return subprocess.run(
                 [binary, *args], env=env, cwd=root, capture_output=True, timeout=20,
-                stdin=subprocess.DEVNULL, check=False,
+                **({"stdin": subprocess.DEVNULL} if input_data is None else {"input": input_data}),
+                check=False,
             )
 
         invalid = cli("get_device_info")
         assert invalid.returncode == 2, invalid
+        assert not (root / "daemon").exists()
+        for mode in ((), ("--standalone",)):
+            for platform, bundle in (("android", "com.example.fixture"), ("ios", " ")):
+                invalid = cli(*mode, "get_ui_hierarchy", "-p", platform, "--bundle-id", bundle)
+                assert invalid.returncode == 2, invalid
         assert not (root / "daemon").exists()
         invalid_init = cli("init", "--agent", "codex,unknown")
         assert invalid_init.returncode == 2, invalid_init
@@ -100,9 +125,13 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         assert init.returncode == 0, init
         assert "name: visiontest" in (root / ".agents/skills/visiontest/SKILL.md").read_text()
         assert not (root / "daemon").exists()
+        servers = {}
         for port in (9008, 9009):
             server = stack.enter_context(http.server.ThreadingHTTPServer(("127.0.0.1", port), Backend))
-            server.taps = []
+            servers[port] = server
+            server.hierarchy_requests = []
+            server.actions = []
+            server.action_reply = {"result": {"success": True, "extra": "preserved"}}
             server.fail_posts = False
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -119,19 +148,44 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             assert shot.returncode == 0, shot
             assert (root / "evidence" / f"{platform}.png").read_bytes() == b"\x89PNG\r\n\x1a\n"
 
+        for mode in ((), ("--standalone",)):
+            for platform in ("android", "ios"):
+                scope = ("--bundle-id", "com.example.fixture") if platform == "ios" else ()
+                hierarchy = cli(*mode, "get_ui_hierarchy", "-p", platform, *scope)
+                assert hierarchy.returncode == 0, hierarchy
+                assert json.loads(hierarchy.stdout) == {
+                    "jsonrpc": "2.0", "id": 1,
+                    "result": {"success": True, "hierarchy": "<hierarchy/>"},
+                }, hierarchy
+
         messages = [
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1"}}},
             {"method": "notifications/initialized"},
             {"id": 2, "method": "tools/list"},
             {"id": 3, "method": "tools/call", "params": {"name": "android_get_device_info", "arguments": {}}},
             {"id": 4, "method": "tools/call", "params": {"name": "ios_screenshot", "arguments": {"outputPath": "evidence/mcp.png"}}},
+            {"id": 5, "method": "tools/call", "params": {"name": "get_ui_hierarchy"}},
+            {"id": 6, "method": "tools/call", "params": {"name": "ios_get_ui_hierarchy", "arguments": {"bundleId": "com.example.fixture"}}},
+            {"id": 7, "method": "tools/call", "params": {"name": "ios_get_ui_hierarchy", "arguments": {"bundleId": 123}}},
         ]
         payload = "".join(json.dumps({"jsonrpc": "2.0", **msg}) + "\n" for msg in messages).encode()
         mcp = subprocess.run([binary, "serve", "ignored"], input=payload, env=env, cwd=root, capture_output=True, timeout=20)
         assert mcp.returncode == 0, mcp
         responses = {message["id"]: message for message in map(json.loads, mcp.stdout.splitlines())}
         assert responses[1]["result"]["serverInfo"]["name"] == "vision-test", responses
-        assert len(responses[2]["result"]["tools"]) == 4, responses
+        assert len(responses[2]["result"]["tools"]) == 19, responses
+        for request_id in (5, 6):
+            assert json.loads(responses[request_id]["result"]["content"][0]["text"])["result"]["hierarchy"] == "<hierarchy/>"
+        assert responses[7]["result"]["content"][0]["text"] == (
+            "Invalid argument: Parameter 'bundleId' must be a string [Code: ERR_INVALID_ARG]"
+        ), responses
+        assert servers[9008].hierarchy_requests == [{}] * 3
+        assert servers[9009].hierarchy_requests == [{"bundleId": "com.example.fixture"}] * 3
+        unscoped = cli("get_ui_hierarchy", "-p", "ios")
+        assert unscoped.returncode == 0 and servers[9009].hierarchy_requests[-1] == {}, unscoped
+        missing = cli("get_ui_hierarchy", "-p", "ios", "--bundle-id", "com.example.missing")
+        assert missing.returncode == 0, missing
+        assert json.loads(missing.stdout)["error"] == {"code": -32000, "message": "App not available"}
         assert "fixture" in responses[3]["result"]["content"][0]["text"], responses
         assert "Screenshot saved to " in responses[4]["result"]["content"][0]["text"], responses
         assert (root / "evidence/mcp.png").read_bytes() == b"\x89PNG\r\n\x1a\n"
@@ -147,17 +201,116 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         ), responses
         server.fail_posts = False
 
-        flow = ("--standalone", "flow", "-p", "ios", "--step", "tap_by_coordinates 100 200")
-        invalid_flow = cli(*flow, "--step", "tap_by_coordinates invalid 400", "--json")
-        assert invalid_flow.returncode == 2, invalid_flow
-        assert server.taps == [], server.taps
-        failed_flow = cli(*flow, "--step", "tap_by_coordinates 300 400", "--json")
-        assert failed_flow.returncode == 1, failed_flow
-        report = json.loads(failed_flow.stdout)
-        assert [(step["status"], step["certainty"]) for step in report["steps"]] == [
-            ("uncertain", "unknown"), ("skipped", "not_executed")
-        ], report
-        assert server.taps == [{"x": 100, "y": 200}], server.taps
+        android = servers[9008]
+        ios = servers[9009]
+        actions = [
+            ("android", "tap_by_coordinates", ("-4", "20"), "ui.tapByCoordinates", {"x": -4, "y": 20}),
+            ("android", "swipe", ("1", "2", "3", "4"), "ui.swipe",
+             {"startX": 1, "startY": 2, "endX": 3, "endY": 4, "steps": 20}),
+            ("ios", "swipe_direction", ("up", "--speed", "fast"), "ui.swipeByDirection",
+             {"direction": "up", "distance": "medium", "speed": "fast"}),
+            ("ios", "press_home", (), "device.pressHome", {}),
+            ("android", "press_back", (), "device.pressBack", {}),
+            ("android", "clear_text", (), "ui.clearText", {}),
+            ("android", "press_key", ("ENTER",), "ui.pressKey", {"action": "enter"}),
+            ("ios", "dismiss_keyboard", ("--bundle-id", "example.app"), "ui.dismissKeyboard", {"bundleId": "example.app"}),
+            ("ios", "handle_alert", ("accept", "--button-label", "Continue"), "ui.handleAlert",
+             {"action": "accept", "buttonLabel": "Continue"}),
+        ]
+        for platform, command, options, method, params in actions:
+            backend = android if platform == "android" else ios
+            for mode in ((), ("--standalone",)):
+                before = len(backend.actions)
+                result = cli(*mode, command, "-p", platform, *options, "--json")
+                assert result.returncode == 0, result
+                assert json.loads(result.stdout) == {"success": True, "extra": "preserved"}, result
+                assert backend.actions[before:] == [(method, params)], backend.actions
+
+        assert cli("press_back", "-p", "ios").returncode == 5
+        assert cli("dismiss_keyboard", "-p", "android").returncode == 5
+        assert cli("swipe", "-p", "android", "1", "2", "3", "4", "--steps=0").returncode == 2
+
+        action_calls = [
+            ("android_tap_by_coordinates", {"x": -4, "y": 20}),
+            ("ios_swipe_direction", {"direction": "up", "speed": "fast"}),
+            ("ios_handle_alert", {"action": "ACCEPT", "buttonLabel": "Continue"}),
+            ("android_press_key", {"keyCode": -1}),
+        ]
+        payload = "".join(json.dumps({
+            "jsonrpc": "2.0", "id": index, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }) + "\n" for index, (name, arguments) in enumerate(action_calls)).encode()
+        called = subprocess.run([binary, "serve"], input=payload, env=env, cwd=root, capture_output=True, timeout=20)
+        assert called.returncode == 0, called
+        texts = {
+            response["id"]: response["result"]["content"][0]["text"]
+            for response in map(json.loads, called.stdout.splitlines())
+        }
+        assert len(texts) == 4, texts
+        assert texts[3] == "Invalid argument: keyCode must be nonnegative [Code: ERR_INVALID_ARG]", texts
+        assert all(json.loads(texts[index])["result"]["success"] for index in range(3)), texts
+        assert android.actions[-1] == ("ui.tapByCoordinates", {"x": -4, "y": 20})
+        assert ios.actions[-2:] == [
+            ("ui.swipeByDirection", {"direction": "up", "distance": "medium", "speed": "fast"}),
+            ("ui.handleAlert", {"action": "accept", "buttonLabel": "Continue"}),
+        ]
+
+        android.action_reply = {"result": {"success": False, "error": "returned failure"}}
+        result = cli("press_back", "-p", "android", "--json")
+        assert result.returncode == 0 and json.loads(result.stdout)["success"] is False, result
+        android.action_reply = {"error": {"code": -32000, "message": "returned RPC error"}}
+        result = cli("press_back", "-p", "android", "--json")
+        assert result.returncode == 0 and json.loads(result.stdout) == android.action_reply, result
+        android.action_reply = {"result": {"success": "invalid"}}
+        before = len(android.actions)
+        result = cli("press_back", "-p", "android", "--json")
+        assert result.returncode == 1 and not result.stdout, result
+        assert android.actions[before:] == [("device.pressBack", {})]
+
+        (root / "actions.flow").write_text("# A flow with two actions\npress_home\nswipe_direction down\n")
+        for options, input_data in [
+            (("--file", "actions.flow"), None),
+            (("--stdin",), b"press_home\nswipe_direction down\n"),
+        ]:
+            for mode in ((), ("--standalone",)):
+                result = cli(*mode, "flow", "-p", "ios", "--json", *options, input_data=input_data)
+                assert result.returncode == 0, result
+                assert [step["command"] for step in json.loads(result.stdout)["steps"]] == [
+                    "press_home", "swipe_direction",
+                ], result
+        before = len(ios.actions)
+        with subprocess.Popen(
+            [binary, "flow", "-p", "ios", "--step", "press_home", "--stdin"],
+            env=env, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ) as invalid_flow:
+            try:
+                assert invalid_flow.wait(timeout=5) == 2
+            finally:
+                if invalid_flow.poll() is None:
+                    invalid_flow.kill()
+        assert len(ios.actions) == before
+        invalid_flow = cli("flow", "-p", "ios", "--stdin", input_data=b"press_home\npress_back\n")
+        assert invalid_flow.returncode != 0 and len(ios.actions) == before, invalid_flow
+
+        ios.action_reply = None
+        for mode in ((), ("--standalone",)):
+            before = len(ios.actions)
+            flow = (*mode, "flow", "-p", "ios", "--step", "tap_by_coordinates 100 200")
+            invalid_flow = cli(*flow, "--step", "tap_by_coordinates invalid 400", "--json")
+            assert invalid_flow.returncode == 2, invalid_flow
+            assert len(ios.actions) == before, ios.actions
+            failed_flow = cli(*flow, "--step", "press_home", "--json")
+            assert failed_flow.returncode == 1, failed_flow
+            report = json.loads(failed_flow.stdout)
+            assert [(step["status"], step["certainty"]) for step in report["steps"]] == [
+                ("uncertain", "unknown"), ("skipped", "not_executed")
+            ], report
+            assert ios.actions[before:] == [("ui.tapByCoordinates", {"x": 100, "y": 200})], ios.actions
+        before = len(ios.actions)
+        interrupted = cli("press_home", "-p", "ios", "--json")
+        assert interrupted.returncode == 1 and b"action outcome is uncertain" in interrupted.stderr, interrupted
+        assert ios.actions[before:] == [("device.pressHome", {})], ios.actions
 
         status = cli("daemon", "status", "--json")
         assert status.returncode == 0 and json.loads(status.stdout)["running"], status

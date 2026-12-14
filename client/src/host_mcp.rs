@@ -1,5 +1,5 @@
 use anyhow::Result;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -9,8 +9,9 @@ use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use visiontest::host_cli::ReadCommand;
-use visiontest::host_reads::{ReadFailure, execute_read};
+use visiontest::actions::{Action, DIRECTIONS, KEY_ACTIONS, alert_action, key_params};
+use visiontest::host_cli::HostCommand;
+use visiontest::host_operations::{OperationFailure, execute_operation};
 use visiontest::read_operations::Platform;
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -29,7 +30,7 @@ pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
         io::stdout(),
         version,
         interrupted,
-        |command, deadline, cancelled| execute_read(command, &cwd, deadline, cancelled),
+        |command, deadline, cancelled| execute_operation(command, &cwd, deadline, cancelled),
     )
 }
 
@@ -81,7 +82,8 @@ fn serve_stream(
     output: impl Write + Send,
     version: &str,
     interrupted: &AtomicBool,
-    mut execute: impl FnMut(ReadCommand, Instant, &AtomicBool) -> Result<String, ReadFailure> + Send,
+    mut execute: impl FnMut(HostCommand, Instant, &AtomicBool) -> Result<String, OperationFailure>
+    + Send,
 ) -> Result<()> {
     let output = Mutex::new(output);
     let pending = Pending::default();
@@ -289,7 +291,7 @@ fn failure(id: Value, code: i32, message: &str) -> Value {
 }
 
 struct PreparedCall {
-    command: ReadCommand,
+    command: HostCommand,
     name: &'static str,
     timeout_ms: u64,
     deadline: Instant,
@@ -298,7 +300,7 @@ struct PreparedCall {
 impl PreparedCall {
     fn run(
         self,
-        execute: &mut impl FnMut(ReadCommand, Instant, &AtomicBool) -> Result<String, ReadFailure>,
+        execute: &mut impl FnMut(HostCommand, Instant, &AtomicBool) -> Result<String, OperationFailure>,
         cancelled: &AtomicBool,
     ) -> Value {
         let timeout = || {
@@ -312,7 +314,7 @@ impl PreparedCall {
         } else {
             match execute(self.command, self.deadline, cancelled) {
                 Ok(text) => text,
-                Err(_) if Instant::now() >= self.deadline => timeout(),
+                Err(error) if !error.uncertain && Instant::now() >= self.deadline => timeout(),
                 Err(error) => match error.http_status {
                     Some(status) => format!(
                         "Command execution failed (code: {status}): {} [Code: ERR_CMD_FAILED]",
@@ -347,34 +349,69 @@ fn prepare_call(id: Value, params: &Value) -> Dispatch {
     let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) else {
         return invalid(&format!("Tool not found: {name}"));
     };
-    let command = if tool.screenshot {
-        let output = match arguments.and_then(|arguments| arguments.get("outputPath")) {
-            Some(Value::String(path)) if path.contains('\0') => {
-                return Dispatch::Reply(success(
-                    &id,
-                    invalid_argument("Invalid screenshot output path"),
-                ));
-            }
-            Some(Value::String(path)) => Some(path.clone()),
-            Some(_) => {
-                return Dispatch::Reply(success(
-                    &id,
-                    invalid_argument("Parameter 'outputPath' must be a string"),
-                ));
-            }
-            None => None,
-        };
-        ReadCommand::Screenshot {
-            platform: tool.platform,
-            output,
-        }
-    } else {
-        ReadCommand::DeviceInfo {
-            platform: tool.platform,
-            json: false,
-        }
+    let optional_string = |key| match arguments.and_then(|arguments| arguments.get(key)) {
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("Parameter '{key}' must be a string")),
+        None => Ok(None),
     };
-    let timeout_ms = if tool.screenshot { 30_000 } else { 10_000 };
+    let invalid_argument_reply =
+        |message: &str| Dispatch::Reply(success(&id, invalid_argument(message)));
+    let (command, timeout_ms) = match tool.operation {
+        ToolOperation::Screenshot => {
+            let output = match optional_string("outputPath") {
+                Ok(Some(path)) if path.contains('\0') => {
+                    return invalid_argument_reply("Invalid screenshot output path");
+                }
+                Ok(output) => output,
+                Err(message) => return invalid_argument_reply(&message),
+            };
+            (
+                HostCommand::Screenshot {
+                    platform: tool.platform,
+                    output,
+                },
+                30_000,
+            )
+        }
+        ToolOperation::Hierarchy => {
+            let bundle_id = match tool.platform {
+                Platform::Android => None,
+                Platform::Ios => match optional_string("bundleId") {
+                    Ok(bundle_id) => bundle_id,
+                    Err(message) => return invalid_argument_reply(&message),
+                },
+            };
+            (
+                HostCommand::Hierarchy {
+                    platform: tool.platform,
+                    bundle_id,
+                },
+                30_000,
+            )
+        }
+        ToolOperation::Action(action) => {
+            let params = match action_arguments(action, arguments) {
+                Ok(params) => params,
+                Err(message) => return invalid_argument_reply(&message),
+            };
+            (
+                HostCommand::Action {
+                    platform: tool.platform,
+                    action,
+                    params,
+                    json: false,
+                },
+                10_000,
+            )
+        }
+        ToolOperation::DeviceInfo => (
+            HostCommand::DeviceInfo {
+                platform: tool.platform,
+                json: false,
+            },
+            10_000,
+        ),
+    };
     Dispatch::ToolCall(
         id,
         PreparedCall {
@@ -384,6 +421,117 @@ fn prepare_call(id: Value, params: &Value) -> Dispatch {
             deadline: Instant::now() + Duration::from_millis(timeout_ms),
         },
     )
+}
+
+fn action_arguments(action: Action, arguments: Option<&Value>) -> Result<Value, String> {
+    let get = |key| arguments.and_then(|arguments| arguments.get(key));
+    let string = |key| match get(key) {
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("Parameter '{key}' must be a string")),
+        None => Ok(None),
+    };
+    let integer = |key| {
+        get(key)
+            .map(|value| {
+                value
+                    .as_i64()
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        let shown = value
+                            .as_str()
+                            .map_or_else(|| value.to_string(), str::to_owned);
+                        format!("Parameter '{key}' must be an integer, got '{shown}'")
+                    })
+            })
+            .transpose()
+    };
+
+    let mut params = Map::new();
+    for &key in action.coordinates() {
+        let value = integer(key)?.ok_or_else(|| format!("Missing required parameter '{key}'"))?;
+        params.insert(key.into(), json!(value));
+    }
+    match action {
+        Action::Swipe => {
+            params.insert("steps".into(), json!(integer("steps")?.unwrap_or(20)));
+        }
+        Action::SwipeDirection => {
+            let direction = string("direction")?.ok_or("Missing required parameter 'direction'")?;
+            if !DIRECTIONS.contains(&direction.to_lowercase().as_str()) {
+                return Err(format!(
+                    "Invalid direction '{direction}'. Must be one of: {}",
+                    DIRECTIONS.join(", ")
+                ));
+            }
+            params.insert("direction".into(), json!(direction));
+            params.insert(
+                "distance".into(),
+                json!(string("distance")?.unwrap_or_else(|| "medium".into())),
+            );
+            params.insert(
+                "speed".into(),
+                json!(string("speed")?.unwrap_or_else(|| "normal".into())),
+            );
+        }
+        Action::ClearText
+            if arguments
+                .and_then(Value::as_object)
+                .is_some_and(|obj| !obj.is_empty()) =>
+        {
+            return Err("android_clear_text does not accept arguments".into());
+        }
+        Action::PressKey => {
+            if get("bundleId").is_some() {
+                return Err("Android interactions do not support bundleId".into());
+            }
+            return key_params(integer("keyCode")?, string("action")?);
+        }
+        Action::HandleAlert => {
+            let action = string("action")?.ok_or("Missing required parameter 'action'")?;
+            params.insert("action".into(), json!(alert_action(&action)?));
+            if let Some(label) = string("buttonLabel")? {
+                if label.trim().is_empty() {
+                    return Err("buttonLabel must not be blank".into());
+                }
+                params.insert("buttonLabel".into(), json!(label));
+            }
+        }
+        _ => (),
+    }
+    if action.app_scoped()
+        && let Some(bundle) = string("bundleId")?
+    {
+        if bundle.trim().is_empty() {
+            return Err("bundleId must not be blank".into());
+        }
+        params.insert("bundleId".into(), json!(bundle));
+    }
+    Ok(Value::Object(params))
+}
+
+fn action_schema(action: Action) -> Value {
+    let mut schema = json!({"properties": {}, "type":"object"});
+    if !action.coordinates().is_empty() {
+        schema["required"] = json!(action.coordinates());
+    }
+    if action.app_scoped() {
+        schema["properties"]["bundleId"] = json!({"type": "string"});
+    }
+    match action {
+        Action::SwipeDirection => schema["required"] = json!(["direction"]),
+        Action::PressKey => {
+            schema["properties"]["action"] = json!({"type":"string", "enum":KEY_ACTIONS});
+            schema["properties"]["keyCode"] =
+                json!({"type":"integer", "minimum":0, "maximum":i32::MAX});
+        }
+        Action::HandleAlert => {
+            schema["required"] = json!(["action"]);
+            schema["properties"]["action"] = json!({"type":"string", "enum":["accept", "dismiss"]});
+            schema["properties"]["buttonLabel"] = json!({"type":"string"});
+        }
+        _ => (),
+    }
+    schema
 }
 
 fn invalid_argument(message: &str) -> Value {
@@ -396,16 +544,23 @@ fn text_result(text: &str) -> Value {
     json!({"content":[{"type":"text", "text":text}], "isError":false, "_meta":{}})
 }
 
+enum ToolOperation {
+    DeviceInfo,
+    Screenshot,
+    Hierarchy,
+    Action(Action),
+}
+
 struct Tool {
     name: &'static str,
     platform: Platform,
-    screenshot: bool,
+    operation: ToolOperation,
     description: &'static str,
 }
 
 impl Tool {
     fn schema(&self) -> Value {
-        let description = if self.screenshot {
+        let description = if matches!(self.operation, ToolOperation::Screenshot) {
             format!(
                 "{}\n\nOPTIONAL PARAMETERS:\n- outputPath: Absolute or relative path where the PNG will be written.\n  Relative paths resolve against the MCP server's working directory (typically the\n  user's current project). If the file already exists it will be overwritten.\n  Missing parent directories are created automatically.\n  If omitted, saves to ./screenshots/{}_<yyyyMMdd_HHmmss>.png relative to\n  the server's working directory (i.e. the current project, not the visiontest install dir).\n\nReturns the absolute path of the saved PNG.",
                 self.description, self.name
@@ -413,18 +568,22 @@ impl Tool {
         } else {
             self.description.to_owned()
         };
+        let schema = match self.operation {
+            ToolOperation::Action(action) => action_schema(action),
+            _ => json!({"properties": {}, "type":"object"}),
+        };
         json!({
             "name": self.name, "description": description,
-            "inputSchema": {"properties": {}, "type":"object"}
+            "inputSchema": schema
         })
     }
 }
 
-const TOOLS: [Tool; 4] = [
+const TOOLS: [Tool; 19] = [
     Tool {
         name: "android_get_device_info",
         platform: Platform::Android,
-        screenshot: false,
+        operation: ToolOperation::DeviceInfo,
         description: concat!(
             "Gets device information from the connected Android device via the automation server.\n",
             "The automation server must be running first (use start_automation_server).\n\n",
@@ -437,7 +596,7 @@ const TOOLS: [Tool; 4] = [
     Tool {
         name: "android_screenshot",
         platform: Platform::Android,
-        screenshot: true,
+        operation: ToolOperation::Screenshot,
         description: concat!(
             "Captures a screenshot of the current Android device display and saves it as a PNG file on the host.\n",
             "The automation server must be running first (use start_automation_server)."
@@ -446,7 +605,7 @@ const TOOLS: [Tool; 4] = [
     Tool {
         name: "ios_get_device_info",
         platform: Platform::Ios,
-        screenshot: false,
+        operation: ToolOperation::DeviceInfo,
         description: concat!(
             "Gets device information from the iOS simulator via the automation server.\n",
             "The iOS automation server must be running first (use ios_start_automation_server).\n\n",
@@ -456,10 +615,272 @@ const TOOLS: [Tool; 4] = [
     Tool {
         name: "ios_screenshot",
         platform: Platform::Ios,
-        screenshot: true,
+        operation: ToolOperation::Screenshot,
         description: concat!(
             "Captures a screenshot of the current iOS simulator display and saves it as a PNG file on the host.\n",
             "The iOS automation server must be running first (use ios_start_automation_server)."
+        ),
+    },
+    Tool {
+        name: "get_ui_hierarchy",
+        platform: Platform::Android,
+        operation: ToolOperation::Hierarchy,
+        description: concat!(
+            "Gets the COMPLETE UI hierarchy as XML from the current screen.\n",
+            "The automation server must be running first (use start_automation_server).\n",
+            "\n",
+            "PREFER 'get_interactive_elements' for most tasks - it returns a cleaner,\n",
+            "filtered list of elements you can actually interact with.\n",
+            "\n",
+            "USE THIS TOOL WHEN YOU NEED:\n",
+            "- Full XML structure with parent-child relationships\n",
+            "- Debug why an element isn't found by get_interactive_elements\n",
+            "- Analyze layout containers and view hierarchy\n",
+            "- Find elements with unusual/custom class names\n",
+            "- Inspect raw accessibility properties\n",
+            "\n",
+            "RETURNS: Verbose XML with ALL elements including:\n",
+            "- Layout containers (FrameLayout, LinearLayout, etc.)\n",
+            "- Invisible or disabled elements\n",
+            "- Every node in the accessibility tree\n",
+            "\n",
+            "TIP: Start with get_interactive_elements. Only use this if you need\n",
+            "the full structure or can't find what you're looking for.",
+        ),
+    },
+    Tool {
+        name: "ios_get_ui_hierarchy",
+        platform: Platform::Ios,
+        operation: ToolOperation::Hierarchy,
+        description: concat!(
+            "Gets the COMPLETE UI hierarchy as XML from the current iOS simulator screen.\n",
+            "The iOS automation server must be running first (use ios_start_automation_server).\n",
+            "\n",
+            "PREFER 'ios_get_interactive_elements' for most tasks - it returns a cleaner,\n",
+            "filtered list of elements you can actually interact with.\n",
+            "\n",
+            "USE THIS TOOL WHEN YOU NEED:\n",
+            "- Full XML structure with parent-child relationships\n",
+            "- Debug why an element isn't found by ios_get_interactive_elements\n",
+            "- Analyze layout structure\n",
+            "- Inspect raw accessibility properties\n",
+            "\n",
+            "OPTIONAL PARAMETERS:\n",
+            "- bundleId: Bundle ID of the app to query (e.g., \"com.apple.Preferences\").\n",
+            "  If not provided, queries springboard (which only shows system UI, not app content).\n",
+            "  ALWAYS provide bundleId when inspecting an app's UI.",
+        ),
+    },
+    Tool {
+        name: "android_tap_by_coordinates",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::Tap),
+        description: concat!(
+            "Tap on the Android device screen at the specified (x, y) coordinates.\n",
+            "The automation server must be running first (use start_automation_server).\n",
+            "\n",
+            "WORKFLOW: Prefer calling 'get_interactive_elements' first to locate tappable elements.\n",
+            "Each interactive element includes ready-to-use 'centerX' and 'centerY' fields that you can pass\n",
+            "directly as the 'x' and 'y' parameters to this tool.\n",
+            "If you instead use 'get_ui_hierarchy' or 'find_element', elements expose bounds in the format\n",
+            "[left,top][right,bottom] (e.g., [100,200][300,400]). In that case, manually calculate center\n",
+            "coordinates: x = (left + right) / 2, y = (top + bottom) / 2.\n",
+            "Example (manual calculation): For bounds [100,200][300,400], tap at x=200, y=300.\n",
+            "\n",
+            "USE CASES:\n",
+            "- Tap buttons, links, or interactive elements after locating them\n",
+            "- Tap at specific screen positions for gestures or navigation\n",
+            "\n",
+            "TIP: If you know the element's text or resourceId, use 'find_element' first\n",
+            "to get precise bounds rather than guessing coordinates.",
+        ),
+    },
+    Tool {
+        name: "android_swipe",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::Swipe),
+        description: concat!(
+            "Swipe on the Android device screen from one point to another.\n",
+            "The automation server must be running first (use start_automation_server).\n",
+            "\n",
+            "PARAMETERS:\n",
+            "- startX, startY: Starting coordinates of the swipe\n",
+            "- endX, endY: Ending coordinates of the swipe\n",
+            "- steps (optional, default 20): Number of steps in the swipe gesture.\n",
+            "  Controls speed and smoothness: lower = faster (10 for quick), higher = slower (50-100 for scrolling).\n",
+            "\n",
+            "USE CASES:\n",
+            "- Scroll lists: swipe from bottom to top (e.g., startY=1500, endY=500)\n",
+            "- Navigate carousels: swipe horizontally\n",
+            "- Pull-to-refresh: swipe from top to bottom\n",
+            "\n",
+            "EXAMPLE: To scroll down on a 1080x1920 screen, swipe from (540, 1400) to (540, 600).",
+        ),
+    },
+    Tool {
+        name: "android_press_back",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::Back),
+        description: concat!(
+            "Press the hardware back button on the Android device.\n",
+            "The automation server must be running first (use start_automation_server).\n",
+            "\n",
+            "USE CASES:\n",
+            "- Navigate to the previous screen in an app\n",
+            "- Dismiss dialogs, popups, or bottom sheets\n",
+            "- Close the on-screen keyboard\n",
+            "- Exit full-screen or immersive modes\n",
+            "- Cancel ongoing operations (e.g., close a search bar)\n",
+            "\n",
+            "BEHAVIOR:\n",
+            "- Equivalent to pressing the physical/virtual back button\n",
+            "- Apps may intercept this action for custom behavior\n",
+            "- Multiple presses may be needed to fully exit nested screens\n",
+            "\n",
+            "TIP: Use 'get_ui_hierarchy' after pressing back to verify the expected\n",
+            "screen is now displayed before proceeding with further actions.",
+        ),
+    },
+    Tool {
+        name: "android_press_home",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::Home),
+        description: concat!(
+            "Press the hardware home button on the Android device.\n",
+            "The automation server must be running first (use start_automation_server).\n",
+            "\n",
+            "USE CASES:\n",
+            "- Return to the device home screen from any app\n",
+            "- Minimize the current app without closing it\n",
+            "- Exit immersive or full-screen modes\n",
+            "- Reset navigation state to a known starting point\n",
+            "- Switch context before launching a different app\n",
+            "\n",
+            "BEHAVIOR:\n",
+            "- Equivalent to pressing the physical/virtual home button\n",
+            "- The current app moves to the background (not terminated)\n",
+            "- Always navigates to the launcher/home screen\n",
+            "- Works regardless of app state or navigation depth\n",
+            "\n",
+            "TIP: Use 'get_ui_hierarchy' after pressing home to confirm you're on the\n",
+            "home screen, then use 'launch_app_android' to start a different app.",
+        ),
+    },
+    Tool {
+        name: "ios_tap_by_coordinates",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::Tap),
+        description: concat!(
+            "Tap on the iOS simulator screen at the specified (x, y) coordinates.\n",
+            "The iOS automation server must be running first (use ios_start_automation_server).\n",
+            "\n",
+            "WORKFLOW: First call 'ios_get_interactive_elements' to locate the target element.\n",
+            "Use the centerX, centerY values from the returned elements.",
+        ),
+    },
+    Tool {
+        name: "ios_swipe",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::Swipe),
+        description: concat!(
+            "Swipe on the iOS simulator screen from one point to another.\n",
+            "The iOS automation server must be running first (use ios_start_automation_server).\n",
+            "\n",
+            "PARAMETERS:\n",
+            "- startX, startY: Starting coordinates\n",
+            "- endX, endY: Ending coordinates\n",
+            "- steps (optional, default 20): Controls speed (maps to duration: steps * 0.05 seconds)",
+        ),
+    },
+    Tool {
+        name: "ios_press_home",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::Home),
+        description: concat!(
+            "Press the home button on the iOS simulator.\n",
+            "The iOS automation server must be running first (use ios_start_automation_server).\n",
+            "\n",
+            "Returns to the home screen. The current app moves to the background.",
+        ),
+    },
+    Tool {
+        name: "android_clear_text",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::ClearText),
+        description: "Clears the currently focused editable Android element.",
+    },
+    Tool {
+        name: "android_press_key",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::PressKey),
+        description: "Presses one Android key by keyCode or named action: enter, tab, backspace, delete, escape.",
+    },
+    Tool {
+        name: "ios_dismiss_keyboard",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::DismissKeyboard),
+        description: "Dismisses a visible iOS software keyboard and verifies that it disappears.",
+    },
+    Tool {
+        name: "ios_handle_alert",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::HandleAlert),
+        description: "Accepts or dismisses an app or system alert, optionally by exact button label.",
+    },
+    Tool {
+        name: "android_swipe_direction",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::SwipeDirection),
+        description: concat!(
+            "Swipe in a direction on the Android device screen.\n",
+            "The automation server must be running first (use start_automation_server).\n",
+            "\n",
+            "SIMPLER than 'android_swipe' - no need to calculate coordinates!\n",
+            "Automatically uses screen center and calculates start/end points.\n",
+            "\n",
+            "PARAMETERS:\n",
+            "- direction (required): \"up\", \"down\", \"left\", \"right\"\n",
+            "- distance (optional): \"short\" (20%), \"medium\" (40%, default), \"long\" (60%)\n",
+            "- speed (optional): \"slow\", \"normal\" (default), \"fast\"\n",
+            "\n",
+            "DIRECTION BEHAVIOR:\n",
+            "- \"up\"    → Finger moves up, content scrolls DOWN (see more below)\n",
+            "- \"down\"  → Finger moves down, content scrolls UP (see more above)\n",
+            "- \"left\"  → Finger moves left (next item in carousel)\n",
+            "- \"right\" → Finger moves right (previous item / go back)\n",
+            "\n",
+            "EXAMPLES:\n",
+            "- Scroll a list down: direction=\"up\"\n",
+            "- Scroll a list up: direction=\"down\"\n",
+            "- Next carousel item: direction=\"left\"\n",
+            "- Pull to refresh: direction=\"down\", distance=\"long\", speed=\"slow\"\n",
+            "\n",
+            "USE 'android_swipe' instead when you need:\n",
+            "- Precise start/end coordinates\n",
+            "- Swipe from a specific element\n",
+            "- Diagonal swipes",
+        ),
+    },
+    Tool {
+        name: "ios_swipe_direction",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::SwipeDirection),
+        description: concat!(
+            "Swipe in a direction on the iOS simulator screen.\n",
+            "The iOS automation server must be running first (use ios_start_automation_server).\n",
+            "\n",
+            "SIMPLER than 'ios_swipe' - no need to calculate coordinates!\n",
+            "\n",
+            "PARAMETERS:\n",
+            "- direction (required): \"up\", \"down\", \"left\", \"right\"\n",
+            "- distance (optional): \"short\" (20%), \"medium\" (40%, default), \"long\" (60%)\n",
+            "- speed (optional): \"slow\", \"normal\" (default), \"fast\"\n",
+            "\n",
+            "DIRECTION BEHAVIOR:\n",
+            "- \"up\"    → Finger moves up, content scrolls DOWN\n",
+            "- \"down\"  → Finger moves down, content scrolls UP\n",
+            "- \"left\"  → Finger moves left (next item)\n",
+            "- \"right\" → Finger moves right (previous item)",
         ),
     },
 ];
@@ -471,7 +892,7 @@ mod tests {
 
     fn run(
         input: &str,
-        mut execute: impl FnMut(ReadCommand, Instant) -> Result<String, ReadFailure> + Send,
+        mut execute: impl FnMut(HostCommand, Instant) -> Result<String, OperationFailure> + Send,
     ) -> Vec<Value> {
         let mut output = Vec::new();
         serve_stream(
@@ -525,12 +946,28 @@ mod tests {
                 "android_get_device_info",
                 "android_screenshot",
                 "ios_get_device_info",
-                "ios_screenshot"
+                "ios_screenshot",
+                "get_ui_hierarchy",
+                "ios_get_ui_hierarchy",
+                "android_tap_by_coordinates",
+                "android_swipe",
+                "android_press_back",
+                "android_press_home",
+                "ios_tap_by_coordinates",
+                "ios_swipe",
+                "ios_press_home",
+                "android_clear_text",
+                "android_press_key",
+                "ios_dismiss_keyboard",
+                "ios_handle_alert",
+                "android_swipe_direction",
+                "ios_swipe_direction",
             ]
         );
         assert!(
             tools
                 .iter()
+                .take(6)
                 .all(|tool| tool["inputSchema"] == json!({"properties": {}, "type":"object"}))
         );
     }
@@ -552,13 +989,13 @@ mod tests {
         );
         assert!(matches!(
             calls[0],
-            ReadCommand::DeviceInfo {
+            HostCommand::DeviceInfo {
                 platform: Platform::Android,
                 json: false
             }
         ));
         assert!(
-            matches!(&calls[1], ReadCommand::Screenshot { platform: Platform::Ios, output: Some(path) } if path == "artifacts/frame.png")
+            matches!(&calls[1], HostCommand::Screenshot { platform: Platform::Ios, output: Some(path) } if path == "artifacts/frame.png")
         );
         assert_eq!(
             output[0]["result"],
@@ -582,7 +1019,7 @@ mod tests {
             ),
             |_, _| {
                 calls += 1;
-                Err(ReadFailure { code: 3, http_status: None, message: "iOS automation server is not running. Use 'ios_start_automation_server' first.".into() })
+                Err(OperationFailure { code: 3, http_status: None, uncertain: false, message: "iOS automation server is not running. Use 'ios_start_automation_server' first.".into() })
             },
         );
         assert_eq!(calls, 1);

@@ -1,10 +1,24 @@
+use crate::actions::{
+    Action, DIRECTIONS, DISTANCES, SPEEDS, alert_action, key_params, render_action_json,
+};
 use crate::read_operations::Platform;
+use serde_json::{Map, Value, json};
 
 #[derive(Debug)]
-pub enum ReadCommand {
+pub enum HostCommand {
+    Action {
+        platform: Platform,
+        action: Action,
+        params: Value,
+        json: bool,
+    },
     DeviceInfo {
         platform: Platform,
         json: bool,
+    },
+    Hierarchy {
+        platform: Platform,
+        bundle_id: Option<String>,
     },
     Screenshot {
         platform: Platform,
@@ -12,23 +26,76 @@ pub enum ReadCommand {
     },
 }
 
-pub fn parse_read_command(arguments: &[String]) -> Result<ReadCommand, String> {
-    let Some((command, options)) = arguments.split_first() else {
-        return Err("missing command".into());
-    };
-    let screenshot = match command.as_str() {
-        "get_device_info" => false,
-        "screenshot" => true,
-        command => return Err(format!("no such command {command}")),
-    };
-    let mut platform = None;
+#[derive(Debug)]
+pub struct ParseFailure {
+    pub code: u8,
+    pub message: String,
+}
+
+impl From<String> for ParseFailure {
+    fn from(message: String) -> Self {
+        Self { code: 2, message }
+    }
+}
+
+impl From<&str> for ParseFailure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+pub fn parse_command(arguments: &[String]) -> Result<HostCommand, ParseFailure> {
+    let (command, options) = arguments.split_first().ok_or("missing command")?;
+    parse(command, options, None)
+}
+
+pub fn parse_flow_step(
+    command: &str,
+    options: &[String],
+    platform: Platform,
+) -> Result<HostCommand, ParseFailure> {
+    parse(command, options, Some(platform))
+}
+
+fn parse(
+    command: &str,
+    options: &[String],
+    flow_platform: Option<Platform>,
+) -> Result<HostCommand, ParseFailure> {
+    let action = Action::from_command(command);
+    if action.is_none()
+        && !matches!(
+            command,
+            "get_device_info" | "screenshot" | "get_ui_hierarchy"
+        )
+    {
+        return Err(format!("no such command {command}").into());
+    }
+    let mut platform = flow_platform;
     let mut json = false;
     let mut output = None;
+    let mut bundle_id = None;
     let mut options = options.iter().map(String::as_str);
+    let mut positional = Vec::new();
+    let mut steps = 20;
+    let mut button_label = None;
+    let mut swipe = None;
+    let mut end_options = false;
     while let Some(argument) = options.next() {
+        if end_options {
+            positional.push(argument);
+            continue;
+        }
+        if argument == "--" && action.is_some() {
+            end_options = true;
+            continue;
+        }
         let (option, inline) = argument
             .split_once('=')
             .map_or((argument, None), |(option, value)| (option, Some(value)));
+        if flow_platform.is_some() && matches!(option, "--platform" | "-p" | "--json") {
+            return Err(format!("Flow steps cannot specify {option}").into());
+        }
         match option {
             "-p" | "--platform" => {
                 let value = inline
@@ -40,12 +107,14 @@ pub fn parse_read_command(arguments: &[String]) -> Result<ReadCommand, String> {
                     _ => {
                         return Err(format!(
                             "invalid value for {option}: invalid choice: {value}. (choose from android, ios)"
-                        ));
+                        ).into());
                     }
                 });
             }
-            "--json" if !screenshot && inline.is_none() => json = true,
-            "--output" if screenshot => {
+            "--json" if (command == "get_device_info" || action.is_some()) && inline.is_none() => {
+                json = true
+            }
+            "--output" if command == "screenshot" => {
                 let value = inline
                     .or_else(|| options.next())
                     .ok_or("option --output requires a value")?;
@@ -54,37 +123,215 @@ pub fn parse_read_command(arguments: &[String]) -> Result<ReadCommand, String> {
                 }
                 output = Some(value.to_owned());
             }
-            option if option.starts_with('-') => return Err(format!("no such option {option}")),
-            _ => return Err(format!("unexpected argument {argument}")),
+            "--bundle-id"
+                if command == "get_ui_hierarchy" || action.is_some_and(Action::app_scoped) =>
+            {
+                let value = inline
+                    .or_else(|| options.next())
+                    .ok_or("option --bundle-id requires a value")?;
+                bundle_id = Some(value.to_owned());
+            }
+            "--steps" if matches!(action, Some(Action::Swipe)) => {
+                let value = inline
+                    .or_else(|| options.next())
+                    .ok_or("option --steps requires a value")?;
+                steps = value.parse::<i32>().map_err(|_| {
+                    format!("invalid value for --steps: {value} is not a valid integer")
+                })?;
+            }
+            "--distance" | "--speed" if matches!(action, Some(Action::SwipeDirection)) => {
+                let (distance, speed) = swipe.get_or_insert(("medium", "normal"));
+                let value = inline
+                    .or_else(|| options.next())
+                    .ok_or_else(|| format!("option {option} requires a value"))?;
+                if option == "--distance" {
+                    *distance = choice(option, value, &DISTANCES)?;
+                } else {
+                    *speed = choice(option, value, &SPEEDS)?;
+                }
+            }
+            "--button-label" if matches!(action, Some(Action::HandleAlert)) => {
+                button_label = Some(
+                    inline
+                        .or_else(|| options.next())
+                        .ok_or("option --button-label requires a value")?,
+                );
+            }
+            _ if action.is_some()
+                && (!argument.starts_with('-') || argument.parse::<i32>().is_ok()) =>
+            {
+                positional.push(argument);
+            }
+            option if option.starts_with('-') => {
+                return Err(format!("no such option {option}").into());
+            }
+            _ => return Err(format!("unexpected argument {argument}").into()),
         }
     }
     let platform = platform.ok_or("missing option --platform")?;
-    Ok(if screenshot {
-        ReadCommand::Screenshot { platform, output }
-    } else {
-        ReadCommand::DeviceInfo { platform, json }
+    if let Some(action) = action {
+        if let Some(message) = action.platform_error(platform) {
+            return Err(ParseFailure {
+                code: 5,
+                message: message.into(),
+            });
+        }
+        let mut params = action_params(action, &positional, steps, bundle_id, button_label)?;
+        if matches!(action, Action::SwipeDirection) {
+            let (distance, speed) = swipe.unwrap_or(("medium", "normal"));
+            params["distance"] = json!(distance);
+            params["speed"] = json!(speed);
+        }
+        return Ok(HostCommand::Action {
+            platform,
+            action,
+            params,
+            json,
+        });
+    }
+    Ok(match command {
+        "screenshot" => HostCommand::Screenshot { platform, output },
+        "get_ui_hierarchy" => {
+            if let Some(id) = &bundle_id {
+                if matches!(platform, Platform::Android) {
+                    return Err("--bundle-id is only supported on iOS".into());
+                }
+                if id.trim().is_empty() {
+                    return Err("--bundle-id must not be blank".into());
+                }
+            }
+            HostCommand::Hierarchy {
+                platform,
+                bundle_id,
+            }
+        }
+        _ => HostCommand::DeviceInfo { platform, json },
     })
 }
 
-impl ReadCommand {
+fn choice<'a>(name: &str, value: &'a str, choices: &[&str]) -> Result<&'a str, String> {
+    if choices.contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "invalid value for {name}: invalid choice: {value}. (choose from {})",
+            choices.join(", ")
+        ))
+    }
+}
+
+fn action_params(
+    action: Action,
+    args: &[&str],
+    steps: i32,
+    bundle_id: Option<String>,
+    button_label: Option<&str>,
+) -> Result<Value, String> {
+    let required = match action {
+        Action::PressKey => &["key"][..],
+        Action::SwipeDirection => &["direction"][..],
+        Action::HandleAlert => &["action"][..],
+        _ => action.coordinates(),
+    };
+    if let Some(name) = required.get(args.len()) {
+        return Err(format!("missing argument {}", name.to_ascii_lowercase()));
+    }
+    if let Some(extra) = args.get(required.len()) {
+        return Err(format!("unexpected argument {extra}"));
+    }
+    let mut params = Map::new();
+    for (&name, &value) in action.coordinates().iter().zip(args) {
+        let coordinate = value.parse::<i32>().map_err(|_| {
+            format!(
+                "invalid value for {}: {value} is not a valid integer",
+                name.to_ascii_lowercase()
+            )
+        })?;
+        params.insert(name.into(), json!(coordinate));
+    }
+    match action {
+        Action::Swipe => {
+            if steps <= 0 {
+                return Err("--steps must be positive".into());
+            }
+            params.insert("steps".into(), json!(steps));
+        }
+        Action::PressKey => {
+            let key = args[0];
+            return if !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_digit()) {
+                let code = key
+                    .parse()
+                    .map_err(|_| "Key code must be a nonnegative 32-bit integer")?;
+                key_params(Some(code), None)
+            } else {
+                key_params(None, Some(key.into()))
+            };
+        }
+        Action::SwipeDirection => {
+            params.insert(
+                "direction".into(),
+                json!(choice("direction", args[0], &DIRECTIONS)?),
+            );
+        }
+        Action::HandleAlert => {
+            let value = args[0];
+            if !matches!(value, "accept" | "dismiss") {
+                return Err(format!(
+                    "invalid value for action: invalid choice: {value}. (choose from accept, dismiss)"
+                ));
+            }
+            params.insert("action".into(), json!(alert_action(value)?));
+        }
+        _ => (),
+    }
+    if let Some(bundle) = bundle_id {
+        if bundle.trim().is_empty() {
+            return Err("--bundle-id must not be blank".into());
+        }
+        params.insert("bundleId".into(), json!(bundle));
+    }
+    if let Some(button) = button_label {
+        if button.trim().is_empty() {
+            return Err("--button-label must not be blank".into());
+        }
+        params.insert("buttonLabel".into(), json!(button));
+    }
+    Ok(Value::Object(params))
+}
+
+impl HostCommand {
     pub fn platform(&self) -> Platform {
         match self {
-            Self::DeviceInfo { platform, .. } | Self::Screenshot { platform, .. } => *platform,
+            Self::Action { platform, .. }
+            | Self::DeviceInfo { platform, .. }
+            | Self::Screenshot { platform, .. }
+            | Self::Hierarchy { platform, .. } => *platform,
         }
+    }
+
+    pub fn is_action(&self) -> bool {
+        matches!(self, Self::Action { .. })
     }
 
     pub fn request(&self) -> serde_json::Value {
         use crate::read_operations::ReadOperation;
         match self {
+            Self::Action { action, params, .. } => action.request(params.clone()),
             Self::DeviceInfo { .. } => ReadOperation::DeviceInfo.request(),
             Self::Screenshot { .. } => ReadOperation::Screenshot.request(),
+            Self::Hierarchy { bundle_id, .. } => {
+                ReadOperation::Hierarchy(bundle_id.as_deref()).request()
+            }
         }
     }
 
     pub fn render(self, response: &[u8], cwd: &std::path::Path) -> anyhow::Result<String> {
         use crate::read_operations::{RpcOutcome, device_info, save_screenshot};
         match self {
-            Self::DeviceInfo { json: false, .. } => Ok(String::from_utf8_lossy(response).into()),
+            Self::Action { json: true, .. } => render_action_json(response),
+            Self::Action { json: false, .. }
+            | Self::DeviceInfo { json: false, .. }
+            | Self::Hierarchy { .. } => Ok(String::from_utf8_lossy(response).into()),
             Self::DeviceInfo {
                 platform,
                 json: true,
@@ -141,8 +388,9 @@ fn default_screenshot_name(platform: Platform) -> anyhow::Result<String> {
     Ok(format!("screenshots/{platform}_screenshot_{timestamp}.png"))
 }
 
-pub fn read_help(arguments: &[String]) -> Option<String> {
+pub fn command_help(arguments: &[String]) -> Option<String> {
     let (command, options) = arguments.split_first()?;
+    let action = Action::from_command(command);
     let mut options = options.iter().map(String::as_str);
     loop {
         match options.next()? {
@@ -153,8 +401,40 @@ pub fn read_help(arguments: &[String]) -> Option<String> {
             "--output" if command == "screenshot" => {
                 options.next();
             }
+            "--" if action.is_some() => return None,
+            "--distance" | "--speed" if matches!(action, Some(Action::SwipeDirection)) => {
+                options.next();
+            }
+            "--steps" if matches!(action, Some(Action::Swipe)) => {
+                options.next();
+            }
+            "--button-label" if matches!(action, Some(Action::HandleAlert)) => {
+                options.next();
+            }
+            "--bundle-id"
+                if command == "get_ui_hierarchy" || action.is_some_and(Action::app_scoped) =>
+            {
+                options.next();
+            }
             _ => (),
         }
+    }
+    if let Some(action) = action {
+        return Some(action_help(command, action));
+    }
+    if command == "get_ui_hierarchy" {
+        return Some(
+            concat!(
+                "Usage: visiontest get_ui_hierarchy [<options>]\n\n",
+                "  Get full UI hierarchy XML\n\n",
+                "iOS app scope:\n",
+                "  --bundle-id=<text>  Target app bundle ID on iOS; omit only for Springboard\n\n",
+                "Options:\n",
+                "  -p, --platform=(android|ios)  Target platform: android or ios\n",
+                "  -h, --help                    Show this message and exit\n",
+            )
+            .into(),
+        );
     }
     let (description, option) = match command.as_str() {
         "get_device_info" => (
@@ -170,4 +450,67 @@ pub fn read_help(arguments: &[String]) -> Option<String> {
     Some(format!(
         "Usage: visiontest {command} [<options>]\n\n  {description}\n\nOptions:\n  -p, --platform=(android|ios)  Target platform: android or ios\n  {option}\n  -h, --help                    Show this message and exit\n"
     ))
+}
+
+fn action_help(command: &str, action: Action) -> String {
+    if matches!(action, Action::SwipeDirection) {
+        return concat!(
+            "Usage: visiontest swipe_direction [<options>] <direction>\n\n",
+            "  Swipe in a direction\n\nOptions:\n",
+            "  --json                          Output one unwrapped JSON result object\n",
+            "  -p, --platform=(android|ios)    Target platform: android or ios\n",
+            "  --distance=(short|medium|long)  Swipe distance\n",
+            "  --speed=(slow|normal|fast)      Swipe speed\n",
+            "  -h, --help                      Show this message and exit\n",
+            "\nArguments:\n  <direction>  Swipe direction: up, down, left, right\n",
+        )
+        .into();
+    }
+    let (positionals, description, arguments) = match action {
+        Action::SwipeDirection => unreachable!(),
+        Action::Tap => (
+            " <x> <y>",
+            "Tap at screen coordinates",
+            "\nArguments:\n  <x>  X coordinate\n  <y>  Y coordinate\n",
+        ),
+        Action::Swipe => (
+            " <startx> <starty> <endx> <endy>",
+            "Swipe between screen coordinates",
+            "",
+        ),
+        Action::Home => ("", "Press the home button", ""),
+        Action::Back => ("", "Press the back button (Android only)", ""),
+        Action::ClearText => ("", "Clear the focused editable field (Android only)", ""),
+        Action::PressKey => (
+            " <key>",
+            "Press an Android key code or named action",
+            "\nArguments:\n  <key>  Unsigned key code or enter, tab, backspace, delete, escape\n",
+        ),
+        Action::DismissKeyboard => ("", "Dismiss the visible software keyboard (iOS only)", ""),
+        Action::HandleAlert => (
+            " <action>",
+            "Accept or dismiss an alert (iOS only)",
+            "\nArguments:\n  <action>  Alert action\n",
+        ),
+    };
+    let platform = if action.platform_error(Platform::Ios).is_some() {
+        "Target platform (android only)"
+    } else {
+        "Target platform: android or ios"
+    };
+    let scope = if action.app_scoped() {
+        "iOS app scope:\n  --bundle-id=<text>  Target app bundle ID on iOS; omit only for Springboard\n\n"
+    } else {
+        ""
+    };
+    let extra_option = match action {
+        Action::Swipe => "  --steps=<int>                 Positive swipe steps (default 20)\n",
+        Action::HandleAlert => {
+            "  --button-label=<text>         Exact label of the alert button to tap\n"
+        }
+        _ => "",
+    };
+    format!(
+        "Usage: visiontest {command} [<options>]{positionals}\n\n  {description}\n\n{scope}Options:\n  --json                        Output one unwrapped JSON result object\n  -p, --platform=(android|ios)  {platform}\n{extra_option}  -h, --help                    Show this message and exit\n{arguments}"
+    )
 }

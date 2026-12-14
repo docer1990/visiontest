@@ -1,27 +1,39 @@
+use crate::protocol::{FRAME, read_stdin};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
+use visiontest::actions::action_response;
+use visiontest::host_cli::HostCommand;
 use visiontest::host_http::{HostHttp, HttpError};
-use visiontest::read_operations::{Platform, RpcOutcome, parse_automation_response};
+use visiontest::host_operations::send_rpc;
+use visiontest::read_operations::{Platform, RpcOutcome};
 
-const COMMAND: &str = "tap_by_coordinates";
 const STEP_BUDGET: Duration = Duration::from_secs(35);
 const FLOW_BUDGET: Duration = Duration::from_secs(120);
 const HEALTH_BUDGET: Duration = Duration::from_secs(5);
-const RPC_BUDGET: Duration = Duration::from_secs(30);
 
-#[derive(Debug, PartialEq, Eq)]
-struct Tap {
-    x: i32,
-    y: i32,
+struct Step {
+    name: String,
+    command: HostCommand,
 }
 
-struct Flow {
-    platform: Platform,
+enum Input {
+    Inline(Vec<Step>),
+    File(String),
+    Stdin,
+}
+
+pub struct Flow {
+    pub platform: Platform,
     json: bool,
-    steps: Vec<Tap>,
+    input: Input,
+    step_budget: Duration,
+    flow_budget: Duration,
 }
 
 struct Failure {
@@ -60,31 +72,81 @@ impl Failure {
     }
 }
 
-pub fn run(args: &[String], cancelled: &AtomicBool) -> Result<u8> {
-    let flow = match parse(args) {
-        Ok(flow) => flow,
-        Err(error) => {
-            writeln!(io::stderr().lock(), "{error:#}")?;
-            return Ok(2);
-        }
-    };
-    let http = HostHttp::for_platform(flow.platform)?;
-    let (report, failure) = execute(&flow, &http, cancelled);
-    let mut stdout = io::stdout().lock();
-    if flow.json {
-        writeln!(stdout, "{report}")?;
-    } else {
-        write_text(&mut stdout, &report, failure.as_ref())?;
+impl Flow {
+    pub fn prepare(&mut self, cwd: &Path, read: &mut dyn FnMut() -> Result<Vec<u8>>) -> Result<()> {
+        let bytes = match &self.input {
+            Input::Inline(_) => return Ok(()),
+            Input::File(file) => read_flow_file(cwd, file)
+                .with_context(|| format!("Cannot read flow file: {file}"))?,
+            Input::Stdin => read()?,
+        };
+        let text = std::str::from_utf8(&bytes).context("Flow input must be UTF-8")?;
+        self.input = Input::Inline(prepare_steps(self.platform, [text])?);
+        Ok(())
     }
-    if let Some(failure) = failure {
-        writeln!(io::stderr().lock(), "{}", failure.message)?;
-        Ok(failure.code)
-    } else {
-        Ok(0)
+
+    pub fn run(self, cancelled: &AtomicBool) -> (u8, String, String) {
+        let http = match HostHttp::for_platform(self.platform) {
+            Ok(http) => http,
+            Err(error) => return (1, String::new(), error.to_string()),
+        };
+        let (report, failure) = execute(&self, &http, cancelled);
+        let stdout = if self.json {
+            format!("{report}\n")
+        } else {
+            let mut output = Vec::new();
+            write_text(&mut output, &report, failure.as_ref())
+                .expect("writing to a vector succeeds");
+            String::from_utf8(output).expect("flow report is UTF-8")
+        };
+        match failure {
+            Some(failure) => (failure.code, stdout, failure.message),
+            None => (0, stdout, String::new()),
+        }
     }
 }
 
-fn parse(args: &[String]) -> Result<Flow> {
+fn read_flow_file(cwd: &Path, file: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(cwd.join(file))?
+        .take((FRAME + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= FRAME, "Flow file exceeds 8 MiB");
+    Ok(bytes)
+}
+
+pub fn run_standalone(args: &[String], cancelled: &AtomicBool) -> Result<u8> {
+    let (code, stdout, stderr) = match parse(args) {
+        Ok(mut flow) => match flow.prepare(&std::env::current_dir()?, &mut || {
+            read_standalone_input(cancelled)
+        }) {
+            Ok(()) => flow.run(cancelled),
+            Err(error) => (2, String::new(), error.to_string()),
+        },
+        Err(error) => (2, String::new(), error.to_string()),
+    };
+    io::stdout().lock().write_all(stdout.as_bytes())?;
+    if !stderr.is_empty() {
+        writeln!(io::stderr().lock(), "{stderr}")?;
+    }
+    Ok(code)
+}
+
+fn read_standalone_input(cancelled: &AtomicBool) -> Result<Vec<u8>> {
+    let receiver = read_stdin()?;
+    let deadline = Instant::now() + Duration::from_secs(3600);
+    loop {
+        ensure!(!cancelled.load(Ordering::Relaxed), "Flow input cancelled");
+        ensure!(Instant::now() < deadline, "Timed out reading flow stdin");
+        match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(bytes) => return bytes,
+            Err(RecvTimeoutError::Timeout) => (),
+            Err(RecvTimeoutError::Disconnected) => bail!("Cannot read flow stdin"),
+        }
+    }
+}
+
+pub fn parse(args: &[String]) -> Result<Flow> {
     let args = if args.first().is_some_and(|arg| arg == "--standalone") {
         &args[1..]
     } else {
@@ -97,7 +159,11 @@ fn parse(args: &[String]) -> Result<Flow> {
     let mut options = args[1..].iter().map(String::as_str);
     let mut platform = None;
     let mut json = false;
-    let mut steps = Vec::new();
+    let mut lines = Vec::new();
+    let mut file = None;
+    let mut stdin = false;
+    let mut step_budget = STEP_BUDGET;
+    let mut flow_budget = FLOW_BUDGET;
     while let Some(argument) = options.next() {
         let (option, inline) = argument
             .split_once('=')
@@ -120,43 +186,92 @@ fn parse(args: &[String]) -> Result<Flow> {
                 let value = inline
                     .or_else(|| options.next())
                     .context("option --step requires a value")?;
-                for line in value
-                    .split(['\r', '\n'])
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                {
-                    let step = parse_step(line).with_context(|| {
-                        format!("Invalid flow step {}: {line}", steps.len() + 1)
-                    })?;
-                    steps.push(step);
-                }
+                lines.push(value);
+            }
+            "--stdin" if inline.is_none() => stdin = true,
+            "--file" => {
+                let value = inline
+                    .or_else(|| options.next())
+                    .context("option --file requires a value")?;
+                file = Some(value);
+            }
+            "--step-timeout" | "--timeout" => {
+                let value = inline
+                    .or_else(|| options.next())
+                    .with_context(|| format!("option {option} requires a value"))?;
+                let millis = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| (1..=3_600_000).contains(value))
+                    .with_context(|| format!("{option} must be between 1 and 3600000"))?;
+                let budget = if option == "--step-timeout" {
+                    &mut step_budget
+                } else {
+                    &mut flow_budget
+                };
+                *budget = Duration::from_millis(millis);
             }
             flag if flag.starts_with('-') => bail!("no such option {flag}"),
             _ => bail!("unexpected argument {argument}"),
         }
     }
     let platform = platform.context("missing option --platform")?;
-    ensure!(!steps.is_empty(), "Flow must contain at least one step");
+    ensure!(
+        [!lines.is_empty(), file.is_some(), stdin]
+            .into_iter()
+            .filter(|source| *source)
+            .count()
+            == 1,
+        "Specify exactly one flow input source: --step, --file, or --stdin"
+    );
+    let input = if let Some(file) = file {
+        ensure!(!file.trim().is_empty(), "Flow file path must not be blank");
+        Input::File(file.to_owned())
+    } else if stdin {
+        Input::Stdin
+    } else {
+        Input::Inline(prepare_steps(platform, lines)?)
+    };
     Ok(Flow {
         platform,
         json,
-        steps,
+        input,
+        step_budget,
+        flow_budget,
     })
 }
 
-fn parse_step(line: &str) -> Result<Tap> {
+fn prepare_steps<'a>(
+    platform: Platform,
+    lines: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<Step>> {
+    let steps = lines
+        .into_iter()
+        .flat_map(|line| line.split(['\r', '\n']))
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .enumerate()
+        .map(|(index, line)| {
+            parse_step(platform, line)
+                .with_context(|| format!("Invalid flow step {}: {line}", index + 1))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(!steps.is_empty(), "Flow must contain at least one step");
+    Ok(steps)
+}
+
+fn parse_step(platform: Platform, line: &str) -> Result<Step> {
     let words = tokenize(line)?;
-    let words: Vec<_> = words.iter().map(String::as_str).collect();
-    let (x, y) = match words.as_slice() {
-        [COMMAND, x, y] | [COMMAND, "--", x, y] => (*x, *y),
-        [COMMAND, ..] => bail!("tap_by_coordinates requires an X and a Y coordinate"),
-        _ => bail!("Only tap_by_coordinates is available in experimental standalone Rust flows"),
-    };
-    Ok(Tap {
-        x: x.parse()
-            .context("X coordinate must be a signed 32-bit integer")?,
-        y: y.parse()
-            .context("Y coordinate must be a signed 32-bit integer")?,
+    let (name, args) = words.split_first().context("missing flow step command")?;
+    let command = visiontest::host_cli::parse_flow_step(name, args, platform)
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    ensure!(
+        command.is_action(),
+        "Unsupported experimental Rust flow step: {name}"
+    );
+    Ok(Step {
+        name: name.clone(),
+        command,
     })
 }
 
@@ -186,21 +301,24 @@ fn tokenize(line: &str) -> Result<Vec<String>> {
 }
 
 fn execute(flow: &Flow, http: &HostHttp, cancelled: &AtomicBool) -> (Value, Option<Failure>) {
+    let Input::Inline(prepared) = &flow.input else {
+        unreachable!("flow inputs must be prepared")
+    };
     let mut failure = None;
     let mut failed_step = None;
     let mut skipped = Vec::new();
-    let mut steps = Vec::with_capacity(flow.steps.len());
-    let deadline = Instant::now() + FLOW_BUDGET;
-    for (index, tap) in flow.steps.iter().enumerate() {
+    let mut steps = Vec::with_capacity(prepared.len());
+    let deadline = Instant::now() + flow.flow_budget;
+    for (index, step) in prepared.iter().enumerate() {
         let id = format!("step-{}", index + 1);
         let (status, certainty, result, error) = if failure.is_some() {
             skipped.push(id.clone());
             ("skipped", "not_executed", Value::Null, Value::Null)
         } else {
-            match perform_tap(
-                tap,
+            match perform_step(
+                &step.command,
                 http,
-                deadline.min(Instant::now() + STEP_BUDGET),
+                deadline.min(Instant::now() + flow.step_budget),
                 cancelled,
             ) {
                 Ok(result) => ("succeeded", "confirmed", result, Value::Null),
@@ -218,7 +336,7 @@ fn execute(flow: &Flow, http: &HostHttp, cancelled: &AtomicBool) -> (Value, Opti
             }
         };
         steps.push(json!({
-            "id": id, "command": COMMAND, "status": status, "certainty": certainty,
+            "id": id, "command": step.name, "status": status, "certainty": certainty,
             "result": result, "error": error
         }));
     }
@@ -239,8 +357,8 @@ fn execute(flow: &Flow, http: &HostHttp, cancelled: &AtomicBool) -> (Value, Opti
     )
 }
 
-fn perform_tap(
-    tap: &Tap,
+fn perform_step(
+    command: &HostCommand,
     http: &HostHttp,
     deadline: Instant,
     cancelled: &AtomicBool,
@@ -269,17 +387,8 @@ fn perform_tap(
             "Automation server is not running. Run 'start_automation_server' first.",
         ));
     }
-    let request = json!({
-        "jsonrpc": "2.0", "id": 1, "method": "ui.tapByCoordinates",
-        "params": {"x": tap.x, "y": tap.y}
-    });
-    let raw = http
-        .post_json(
-            request.to_string().as_bytes(),
-            deadline.min(Instant::now() + RPC_BUDGET),
-            cancelled,
-        )
-        .map_err(Failure::from_http)?;
+    let raw =
+        send_rpc(http, &command.request(), deadline, cancelled).map_err(Failure::from_http)?;
     classify_response(&raw)
 }
 
@@ -289,7 +398,7 @@ fn classify_response(raw: &[u8]) -> Result<Value, Failure> {
         failure.uncertain = true;
         failure
     };
-    match parse_automation_response(raw).map_err(|error| malformed(error.to_string()))? {
+    match action_response(raw).map_err(|error| malformed(error.to_string()))? {
         RpcOutcome::Error(error) => {
             let message = error["message"].as_str().unwrap_or("Operation failed");
             let mut failure = Failure::new(1, "RpcError", message);
@@ -297,13 +406,7 @@ fn classify_response(raw: &[u8]) -> Result<Value, Failure> {
             Err(failure)
         }
         RpcOutcome::Result(result) => {
-            let success = result["success"]
-                .as_bool()
-                .ok_or_else(|| malformed("Automation result.success must be a boolean".into()))?;
-            if !result.get("error").is_none_or(Value::is_string) {
-                return Err(malformed("Automation result.error must be a string".into()));
-            }
-            if success {
+            if result["success"] == true {
                 return Ok(result);
             }
             let message = result["error"].as_str().unwrap_or("Operation failed");
@@ -375,7 +478,13 @@ mod tests {
             "--json",
         ]);
         let flow = parse(&options).unwrap();
-        assert_eq!(flow.steps, vec![Tap { x: -1, y: 0 }]);
+        let Input::Inline(steps) = flow.input else {
+            panic!("expected inline input")
+        };
+        assert_eq!(
+            steps[0].command.request()["params"],
+            json!({"x": -1, "y": 0})
+        );
     }
 
     #[test]

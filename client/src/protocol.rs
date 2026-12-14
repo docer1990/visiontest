@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub const CONTROL: Duration = Duration::from_secs(15);
 pub const VERSION: u64 = 1;
-const FRAME: usize = 8 * 1024 * 1024;
+pub(crate) const FRAME: usize = 8 * 1024 * 1024;
 pub(crate) const CHUNK: usize = 64 * 1024;
 pub(crate) const OUTPUT: usize = 64 * 1024 * 1024;
 
@@ -261,7 +261,7 @@ impl Drop for StartupProgress {
     }
 }
 
-fn read_stdin() -> Result<mpsc::Receiver<Result<Vec<u8>>>> {
+pub(crate) fn read_stdin() -> Result<mpsc::Receiver<Result<Vec<u8>>>> {
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("visiontest-stdin".into())

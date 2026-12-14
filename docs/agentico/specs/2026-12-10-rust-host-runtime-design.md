@@ -25,8 +25,12 @@ defines the shipped tool set. These are the comparison inventories for the port.
 | `get_device_info` | Android and iOS, raw text and structured JSON, daemon and standalone | Wire fixtures and real-target JSON comparison |
 | `screenshot` | Android and iOS, default or explicit host output path, daemon and standalone | Wire fixtures, atomic writes, real-target PNG |
 | `android_get_device_info`, `ios_get_device_info`, `android_screenshot`, `ios_screenshot` | MCP stdio with Kotlin tool schemas and cancellation | Real-target stdio, wire fixtures, and request cancellation tests |
+| `get_ui_hierarchy`, `ios_get_ui_hierarchy` | CLI daemon and standalone on Android and iOS, plus both MCP tools. Uses the native server response as text. The CLI accepts `--bundle-id` on iOS, and the iOS MCP tool accepts `bundleId`. | Java-free wire smoke covers all entry points, app scoping, and validation before dispatch |
 | `daemon start`, `daemon status`, `daemon stop` | Shared local protocol and POSIX lease | Registry, queue, disconnect and control tests |
 | `init` | Offline embedded skill for Claude, OpenCode, and Codex | Kotlin CLI and generated file comparison |
-| `flow` | Standalone ordered coordinate taps with preflight and uncertain dispatch reporting | Controlled disconnect after the first POST |
+| `tap_by_coordinates`, `swipe`, `swipe_direction`, `press_home` | Android and iOS, CLI text and JSON, MCP, and flows | Wire fixtures verify arguments, structured output, and a single dispatch |
+| `press_back`, `clear_text`, `press_key` | Android, CLI text and JSON, MCP, and flows | Wire fixtures verify platform rejection, key validation, and returned failures |
+| `dismiss_keyboard`, `handle_alert` | iOS, CLI text and JSON, MCP, and flows | Wire fixtures verify app scoping and alert parameters |
+| `flow` | Daemon and standalone execution of the ported actions, with `--step`, `--file`, and `--stdin`, per-step and total deadlines, and text or JSON reports | Wire fixtures verify demand-driven stdin, full preflight, and a controlled disconnect after the first POST |
 | Remaining device CLI commands and MCP tools | Kotlin distribution | Port and verify against the contract inventories above |
 | Installer and release | Kotlin distribution | Java-free install and upgrade checks remain open |

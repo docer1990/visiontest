@@ -1,12 +1,13 @@
-use visiontest::host_cli::{ReadCommand, parse_read_command};
+use visiontest::host_cli::{HostCommand, parse_command};
 
-fn parse(arguments: &[&str]) -> Result<ReadCommand, String> {
-    parse_read_command(
+fn parse(arguments: &[&str]) -> Result<HostCommand, String> {
+    parse_command(
         &arguments
             .iter()
             .map(|arg| (*arg).into())
             .collect::<Vec<_>>(),
     )
+    .map_err(|error| error.message)
 }
 
 #[test]
@@ -38,10 +39,10 @@ fn command_options_are_validated_before_preparing_backend_work() {
 fn command_preparation_carries_platform_and_presentation_options() {
     assert!(matches!(
         parse(&["get_device_info", "--platform=android", "--json"]),
-        Ok(ReadCommand::DeviceInfo { json: true, .. })
+        Ok(HostCommand::DeviceInfo { json: true, .. })
     ));
     match parse(&["screenshot", "-p", "ios", "--output=./file name.png"]).unwrap() {
-        ReadCommand::Screenshot { output, .. } => {
+        HostCommand::Screenshot { output, .. } => {
             assert_eq!(output.as_deref(), Some("./file name.png"))
         }
         other => panic!("unexpected command: {other:?}"),
@@ -79,7 +80,9 @@ fn screenshot_destination_is_normalized_against_caller_directory() {
 #[test]
 fn help_flags_are_recognized_only_outside_option_values() {
     let help = |args: &[&str]| {
-        visiontest::host_cli::read_help(&args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>())
+        visiontest::host_cli::command_help(
+            &args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>(),
+        )
     };
     assert!(help(&["screenshot", "-p", "ios", "--output", "--help"]).is_none());
     assert!(help(&["get_device_info", "--platform", "-h"]).is_none());

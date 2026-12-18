@@ -210,6 +210,11 @@ fn print_lifecycle(action: &[String], response: Option<Value>) -> Result<()> {
                     "Daemon running (PID {}, compatible={}).",
                     status["pid"], status["compatible"]
                 );
+                if status["fenced"] == true {
+                    println!(
+                        "Platform fenced. Restart the native backend and daemon before further actions."
+                    );
+                }
             } else {
                 println!("Daemon stopped.");
             }
@@ -351,6 +356,10 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
     if arguments.first().is_some_and(|command| command == "init") {
         return host_init::run(&arguments, &env::current_dir()?, version);
     }
+    if host_flow::help_requested(&arguments) {
+        println!("{}", host_flow::HELP);
+        return Ok(0);
+    }
     let interrupted = install_signal_handlers(arguments != ["--internal-rust-daemon-host"])?;
     if matches!(arguments.as_slice(), [mode, command, ..] if mode == "--standalone" && command == "flow")
     {
@@ -484,8 +493,8 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
     }
     if arguments.first().is_some_and(|arg| arg == "flow") {
         if let Err(error) = host_flow::parse(&arguments) {
-            eprintln!("{error}");
-            return Ok(2);
+            eprintln!("{error:#}");
+            return Ok(host_flow::preflight_code(&error));
         }
     } else if let Err(error) = visiontest::host_cli::parse_command(&arguments) {
         eprintln!("{}", error.message);

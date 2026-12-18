@@ -2,7 +2,7 @@ use crate::host_flow;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use visiontest::host_cli::{HostCommand, parse_command};
 use visiontest::host_operations::{OperationFailure, execute_operation};
@@ -12,9 +12,10 @@ use visiontest::target_admission::{AdmissionError, admit_target};
 pub fn execute(
     request: &Value,
     cancelled: &AtomicBool,
+    fences: &crate::host_daemon::Fences,
     read_input: &mut dyn FnMut() -> anyhow::Result<Vec<u8>>,
 ) -> (u8, String, String) {
-    match dispatch(request, cancelled, read_input) {
+    match dispatch(request, cancelled, fences, read_input) {
         Ok(result) => result,
         Err(error) => (error.code, String::new(), error.message),
     }
@@ -23,6 +24,7 @@ pub fn execute(
 fn dispatch(
     request: &Value,
     cancelled: &AtomicBool,
+    fences: &crate::host_daemon::Fences,
     read_input: &mut dyn FnMut() -> anyhow::Result<Vec<u8>>,
 ) -> Result<(u8, String, String), OperationFailure> {
     enum Prepared {
@@ -62,8 +64,8 @@ fn dispatch(
     }
     let prepared = if args.first().is_some_and(|arg| arg == "flow") {
         let usage = |error: anyhow::Error| OperationFailure {
-            code: 2,
-            message: error.to_string(),
+            code: host_flow::preflight_code(&error),
+            message: format!("{error:#}"),
             http_status: None,
             uncertain: false,
         };
@@ -82,34 +84,64 @@ fn dispatch(
         Prepared::Command(command) => command.platform(),
         Prepared::Flow(flow) => flow.platform,
     };
-    admit_target(platform, cwd, &environment, &routing, |program, args| {
-        let output = run_inventory(
-            program,
-            args,
-            cwd,
-            &environment,
-            Instant::now() + Duration::from_secs(5),
-            cancelled,
-        )
-        .map_err(|error| AdmissionError::Rejected(error.to_string()))?;
-        if !output.status.success() {
-            return Err(AdmissionError::Rejected(format!(
-                "Daemon target inventory failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).into())
-    })
-    .map_err(|error| OperationFailure {
-        code: error.exit_code(),
-        http_status: None,
-        uncertain: false,
-        message: error.to_string(),
-    })?;
+    let fence = fences.platform(platform);
+    let deadline = match &prepared {
+        Prepared::Flow(flow) => Some(flow.deadline()),
+        Prepared::Command(_) => None,
+    };
+    let mutation = match &prepared {
+        Prepared::Flow(_) => true,
+        Prepared::Command(command) => command.is_action(),
+    };
+    let admission = if mutation && fence.load(Ordering::Acquire) {
+        Err(OperationFailure {
+            message: "Platform fenced after an uncertain action. Restart the native backend and daemon before further actions.".into(),
+            ..invalid()
+        })
+    } else {
+        admit_target(platform, cwd, &environment, &routing, |program, args| {
+            let output = run_inventory(
+                program,
+                args,
+                cwd,
+                &environment,
+                deadline.map_or_else(
+                    || Instant::now() + Duration::from_secs(5),
+                    |end| end.min(Instant::now() + Duration::from_secs(5)),
+                ),
+                cancelled,
+            )
+            .map_err(|error| AdmissionError::Rejected(error.to_string()))?;
+            if !output.status.success() {
+                return Err(AdmissionError::Rejected(format!(
+                    "Daemon target inventory failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).into())
+        })
+        .map_err(|error| OperationFailure {
+            code: error.exit_code(),
+            http_status: None,
+            uncertain: false,
+            message: error.to_string(),
+        })
+        .map(|_| ())
+    };
     Ok(match prepared {
-        Prepared::Flow(flow) => flow.run(cancelled),
+        Prepared::Flow(flow) => flow.run(
+            cancelled,
+            deadline.expect("flow deadline"),
+            admission,
+            || fence.store(true, Ordering::Release),
+        ),
         Prepared::Command(command) => {
-            let mut stdout = run_operation(command, cwd, cancelled)?;
+            admission?;
+            let mut stdout = run_operation(command, cwd, cancelled).inspect_err(|error| {
+                if error.uncertain {
+                    fence.store(true, Ordering::Release);
+                }
+            })?;
             stdout.push('\n');
             (0, stdout, String::new())
         }

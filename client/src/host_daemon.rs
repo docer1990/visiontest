@@ -21,8 +21,32 @@ const REQUEST_AGE: Duration = Duration::from_secs(7200);
 const MAX_QUEUE: usize = 32;
 const MAX_CONNECTIONS: usize = 64;
 
+#[derive(Default)]
+pub struct Fences {
+    android: AtomicBool,
+    ios: AtomicBool,
+}
+
+impl Fences {
+    pub fn platform(&self, platform: visiontest::read_operations::Platform) -> &AtomicBool {
+        use visiontest::read_operations::Platform;
+        match platform {
+            Platform::Android => &self.android,
+            Platform::Ios => &self.ios,
+        }
+    }
+    fn any(&self) -> bool {
+        self.android.load(Ordering::Acquire) || self.ios.load(Ordering::Acquire)
+    }
+}
+
 type ReadInput<'a> = dyn FnMut() -> Result<Vec<u8>> + 'a;
-type Execute<'a> = dyn for<'input> Fn(&Value, &AtomicBool, &'input mut ReadInput<'input>) -> (u8, String, String)
+type Execute<'a> = dyn for<'input> Fn(
+        &Value,
+        &AtomicBool,
+        &Fences,
+        &'input mut ReadInput<'input>,
+    ) -> (u8, String, String)
     + Sync
     + 'a;
 
@@ -56,6 +80,7 @@ struct Host<'a> {
     version: &'a str,
     build: &'a str,
     state: Mutex<State>,
+    fences: Fences,
     closed: AtomicBool,
 }
 
@@ -67,6 +92,7 @@ pub fn serve(
     execute: impl for<'input> Fn(
         &Value,
         &AtomicBool,
+        &Fences,
         &'input mut ReadInput<'input>,
     ) -> (u8, String, String)
     + Sync,
@@ -85,6 +111,7 @@ pub fn serve(
             stop_at: None,
             last_activity: Instant::now(),
         }),
+        fences: Fences::default(),
         closed: AtomicBool::new(false),
     };
 
@@ -183,7 +210,7 @@ impl Host<'_> {
                         "running": state.stop_at.is_none(),
                         "pid": std::process::id(), "compatible": compatible,
                         "initializationCount": 0, "reuseCount": 0,
-                        "active": state.active.is_some(), "queued": state.queued.len(), "fenced": false,
+                        "active": state.active.is_some(), "queued": state.queued.len(), "fenced": self.fences.any(),
                     }})
                 };
                 connection.send(&status)
@@ -371,26 +398,32 @@ impl Host<'_> {
             );
         }
         let (code, stdout, stderr) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute(&request.message, &request.cancelled, &mut || {
-                let (sender, receiver) = mpsc::channel();
-                *request.input.lock().unwrap() = Some(sender);
-                connection.send(&json!({"kind": "stdin-request", "requestId": request.id()}))?;
-                let deadline = Instant::now() + Duration::from_secs(3600);
-                loop {
-                    ensure!(
-                        !request.cancelled.load(Ordering::Relaxed),
-                        "Daemon input cancelled"
-                    );
-                    ensure!(Instant::now() < deadline, "Timed out reading daemon stdin");
-                    match receiver.recv_timeout(POLL) {
-                        Ok(input) => return Ok(input),
-                        Err(mpsc::RecvTimeoutError::Timeout) => (),
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            bail!("Cannot read daemon stdin")
+            execute(
+                &request.message,
+                &request.cancelled,
+                &self.fences,
+                &mut || {
+                    let (sender, receiver) = mpsc::channel();
+                    *request.input.lock().unwrap() = Some(sender);
+                    connection
+                        .send(&json!({"kind": "stdin-request", "requestId": request.id()}))?;
+                    let deadline = Instant::now() + Duration::from_secs(3600);
+                    loop {
+                        ensure!(
+                            !request.cancelled.load(Ordering::Relaxed),
+                            "Daemon input cancelled"
+                        );
+                        ensure!(Instant::now() < deadline, "Timed out reading daemon stdin");
+                        match receiver.recv_timeout(POLL) {
+                            Ok(input) => return Ok(input),
+                            Err(mpsc::RecvTimeoutError::Timeout) => (),
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                bail!("Cannot read daemon stdin")
+                            }
                         }
                     }
-                }
-            })
+                },
+            )
         }))
         .unwrap_or_else(|_| (1, String::new(), "Daemon execution failed".into()));
         respond(&connection, request.id(), code, &stdout, &stderr)
@@ -500,6 +533,7 @@ mod tests {
                 stop_at: None,
                 last_activity: Instant::now(),
             }),
+            fences: Fences::default(),
             closed: AtomicBool::new(false),
         }
     }
@@ -551,7 +585,7 @@ mod tests {
         let host = test_host(&build);
         let (entered, observed) = mpsc::channel();
         let (cancelled, confirmation) = mpsc::channel();
-        let execute = |_: &Value, flag: &AtomicBool, _: &mut ReadInput<'_>| {
+        let execute = |_: &Value, flag: &AtomicBool, _: &Fences, _: &mut ReadInput<'_>| {
             entered.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
             while !flag.load(Ordering::Relaxed) && Instant::now() < deadline {

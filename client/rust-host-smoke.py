@@ -110,6 +110,11 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
                 check=False,
             )
 
+        for mode in ((), ("--standalone",)):
+            help_result = cli(*mode, "flow", "--help")
+            assert help_result.returncode == 0 and b"--timeout" in help_result.stdout, help_result
+            assert cli(*mode, "flow", "-p", "ios", "--step", "--help").returncode == 2
+            assert cli(*mode, "flow", "-p", "ios", "--step", "press_back").returncode == 5
         invalid = cli("get_device_info")
         assert invalid.returncode == 2, invalid
         assert not (root / "daemon").exists()
@@ -265,8 +270,17 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         before = len(android.actions)
         result = cli("press_back", "-p", "android", "--json")
         assert result.returncode == 1 and not result.stdout, result
+        assert b"uncertain" in result.stderr, result
+        assert json.loads(cli("daemon", "status", "--json").stdout)["fenced"]
+        assert b"fenced" in cli("press_back", "-p", "android").stderr
         assert android.actions[before:] == [("device.pressBack", {})]
+        assert b"uncertain" in cli("--standalone", "press_back", "-p", "android").stderr
 
+        malformed = subprocess.run(
+            [binary, "serve"], input=payload.splitlines(keepends=True)[0], env=env, cwd=root,
+            capture_output=True, timeout=20,
+        )
+        assert b"action outcome is uncertain" in malformed.stdout, malformed
         (root / "actions.flow").write_text("# A flow with two actions\npress_home\nswipe_direction down\n")
         for options, input_data in [
             (("--file", "actions.flow"), None),
@@ -291,8 +305,26 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
                     invalid_flow.kill()
         assert len(ios.actions) == before
         invalid_flow = cli("flow", "-p", "ios", "--stdin", input_data=b"press_home\npress_back\n")
-        assert invalid_flow.returncode != 0 and len(ios.actions) == before, invalid_flow
+        assert invalid_flow.returncode == 5 and len(ios.actions) == before, invalid_flow
 
+        os.mkfifo(root / "pipe")
+        flow_args = ("flow", "-p", "ios", "--json")
+        assert cli(*flow_args, "--file", "pipe").returncode == 2
+        oversized = cli(*flow_args, "--stdin", input_data=b"x" * (8388608 + 1))
+        assert oversized.returncode == 2 and b"uncertain" not in oversized.stderr, oversized
+        assert cli(*flow_args, "--stdin", input_data=b"press_home\n" * 4097).returncode == 2
+        inventory = bin_dir / "xcrun"
+        original = inventory.read_text()
+        inventory.write_text("#!/bin/sh\n/bin/sleep 0.3\n" + original)
+        expired = cli(*flow_args, "--timeout", "50", "--step", "press_home")
+        assert expired.returncode == 1 and json.loads(expired.stdout)["skippedSteps"] == ["step-1"], expired
+        inventory.write_text("""#!/bin/sh
+echo '{"devices":{}}'
+""")
+        missing = cli(*flow_args, "--step", "press_home")
+        assert missing.returncode == 4 and json.loads(missing.stdout)["exitCode"] == 4, missing
+        inventory.write_text(original)
+        assert len(ios.actions) == before
         ios.action_reply = None
         for mode in ((), ("--standalone",)):
             before = len(ios.actions)
@@ -308,7 +340,10 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             ], report
             assert ios.actions[before:] == [("ui.tapByCoordinates", {"x": 100, "y": 200})], ios.actions
         before = len(ios.actions)
-        interrupted = cli("press_home", "-p", "ios", "--json")
+        blocked = cli("press_home", "-p", "ios")
+        assert b"fenced" in blocked.stderr and len(ios.actions) == before, blocked
+        assert cli("get_device_info", "-p", "ios").returncode == 0
+        interrupted = cli("--standalone", "press_home", "-p", "ios", "--json")
         assert interrupted.returncode == 1 and b"action outcome is uncertain" in interrupted.stderr, interrupted
         assert ios.actions[before:] == [("device.pressHome", {})], ios.actions
 

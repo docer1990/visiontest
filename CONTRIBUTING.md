@@ -24,13 +24,21 @@ dispatch and MCP stdio for Android and iOS wire fixtures without Java.
 
 For manual development, set `VISIONTEST_EXPERIMENTAL_RUST_HOST=1` and set
 `VISIONTEST_DAEMON_DIR` to an isolated absolute path. Start the native automation
-server separately. This mode exposes `get_device_info`, `screenshot`, daemon
-controls, `init`, and the four corresponding MCP tools. The two read commands
-also support `--standalone`. The installed runtime still
-uses the bundled JAR by default.
-The smoke test also runs a standalone flow with two coordinate taps. The
-fixture disconnects after receiving the first tap, and the test checks that the
-report marks it as uncertain and that the second tap is skipped.
+server separately. Run `visiontest --help` for the ported commands
+and `visiontest flow --help` for input and timeout options. The installed
+runtime still uses the bundled JAR by default.
+
+The experimental host accepts up to 4,096 actions per flow. Use `--file` for
+regular files and `--stdin` for pipes. Both inputs have an 8 MiB limit. Target
+discovery counts towards `--timeout`. The report reserves space for diagnostics
+and marks results that exceed the shared 48 MiB result budget as omitted.
+
+If an action loses its reply or receives an invalid response, inspect the UI
+before retrying. The daemon blocks further actions on that platform while
+allowing reads. Check `visiontest daemon status --json` for `fenced`. Restart
+the native backend and stop the daemon with `visiontest daemon stop` before
+issuing another action.
+
 With a paired executable, pass the path to its JAR as a second argument to
 also verify that the experimental client rejects execution against a live
 Kotlin daemon and can still use its lifecycle controls.

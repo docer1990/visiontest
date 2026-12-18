@@ -73,6 +73,10 @@ impl<'a> Connection<'a> {
             if let Ok(cancel) = encode(&json!({"kind": "cancel", "requestId": id})) {
                 let _ = self.write(&cancel, Instant::now() + Duration::from_millis(150), false);
             }
+            if error.is::<LocalInputError>() {
+                eprintln!("{error:#}");
+                return Ok(2);
+            }
             bail!(
                 "{error:#}; dispatch outcome is uncertain, do not replay; cancellation does not confirm native stop"
             );
@@ -85,7 +89,7 @@ impl<'a> Connection<'a> {
         let mut progress = show_progress.then(StartupProgress::new);
         let mut total = 0;
         let mut requested = false;
-        let mut input: Option<(mpsc::Receiver<_>, Instant)> = None;
+        let mut input: Option<(mpsc::Receiver<Result<Vec<u8>>>, Instant)> = None;
         loop {
             let frame = self.receive(deadline, || {
                 if let Some(progress) = &mut progress {
@@ -94,14 +98,20 @@ impl<'a> Connection<'a> {
                 let Some((receiver, expiry)) = &input else {
                     return Ok(());
                 };
-                ensure!(Instant::now() < *expiry, "Timed out reading daemon stdin");
+                if Instant::now() >= *expiry {
+                    return Err(
+                        anyhow::anyhow!("Timed out reading daemon stdin").context(LocalInputError)
+                    );
+                }
                 match receiver.try_recv() {
                     Ok(bytes) => {
-                        self.send_input(id, bytes?, deadline)?;
+                        self.send_input(id, bytes.context(LocalInputError)?, deadline)?;
                         input = None;
                     }
                     Err(TryRecvError::Empty) => (),
-                    Err(TryRecvError::Disconnected) => bail!("Cannot read daemon stdin"),
+                    Err(TryRecvError::Disconnected) => {
+                        return Err(anyhow::anyhow!("Reader disconnected").context(LocalInputError));
+                    }
                 }
                 Ok(())
             })?;
@@ -140,7 +150,10 @@ impl<'a> Connection<'a> {
                 Some("stdin-request") => {
                     ensure!(!requested, "Repeated daemon stdin request");
                     requested = true;
-                    input = Some((read_stdin()?, Instant::now() + Duration::from_secs(3600)));
+                    input = Some((
+                        read_stdin().context(LocalInputError)?,
+                        Instant::now() + Duration::from_secs(3600),
+                    ));
                 }
                 _ => bail!("Unexpected daemon execution response"),
             }
@@ -278,6 +291,14 @@ pub(crate) fn read_stdin() -> Result<mpsc::Receiver<Result<Vec<u8>>>> {
             let _ = sender.send(result);
         })?;
     Ok(receiver)
+}
+
+#[derive(Debug)]
+struct LocalInputError;
+impl std::fmt::Display for LocalInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cannot read daemon stdin")
+    }
 }
 
 fn retryable(error: &io::Error) -> bool {

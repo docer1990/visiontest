@@ -67,9 +67,19 @@ pub fn execute_operation(
             uncertain,
         }
     })?;
-    command
-        .render(&raw, cwd)
-        .map_err(|error| failure(error.to_string()))
+    let action = command.is_action();
+    command.render(&raw, cwd).map_err(|error| {
+        if action {
+            OperationFailure {
+                uncertain: true,
+                ..failure(format!(
+                    "{error}; action outcome is uncertain, do not replay"
+                ))
+            }
+        } else {
+            failure(error.to_string())
+        }
+    })
 }
 
 pub fn send_rpc(

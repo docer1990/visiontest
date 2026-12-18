@@ -32,6 +32,13 @@ pub struct ParseFailure {
     pub message: String,
 }
 
+impl std::fmt::Display for ParseFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ParseFailure {}
+
 impl From<String> for ParseFailure {
     fn from(message: String) -> Self {
         Self { code: 2, message }
@@ -329,9 +336,13 @@ impl HostCommand {
         use crate::read_operations::{RpcOutcome, device_info, save_screenshot};
         match self {
             Self::Action { json: true, .. } => render_action_json(response),
-            Self::Action { json: false, .. }
-            | Self::DeviceInfo { json: false, .. }
-            | Self::Hierarchy { .. } => Ok(String::from_utf8_lossy(response).into()),
+            Self::Action { json: false, .. } => {
+                crate::actions::action_response(response)?;
+                Ok(String::from_utf8_lossy(response).into())
+            }
+            Self::DeviceInfo { json: false, .. } | Self::Hierarchy { .. } => {
+                Ok(String::from_utf8_lossy(response).into())
+            }
             Self::DeviceInfo {
                 platform,
                 json: true,

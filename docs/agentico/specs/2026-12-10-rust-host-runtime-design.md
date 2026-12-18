@@ -34,3 +34,19 @@ defines the shipped tool set. These are the comparison inventories for the port.
 | `flow` | Daemon and standalone execution of the ported actions, with `--step`, `--file`, and `--stdin`, per-step and total deadlines, and text or JSON reports | Wire fixtures verify demand-driven stdin, full preflight, and a controlled disconnect after the first POST |
 | Remaining device CLI commands and MCP tools | Kotlin distribution | Port and verify against the contract inventories above |
 | Installer and release | Kotlin distribution | Java-free install and upgrade checks remain open |
+
+## Experimental host flow and dispatch safeguards
+
+- Both CLI modes handle `flow --help` locally. Preflight rejects more than
+  4,096 actions, non-regular files and file or stdin input over 8 MiB with
+  exit 2. Unsupported platform steps retain exit 5. A local stdin failure
+  cancels the pending request without claiming that an action may have run.
+- The total flow deadline begins after preparation and includes target discovery.
+  Admission failure produces a report with all steps skipped and the original
+  exit code. Serialized step results share 48 MiB. Results that do not fit
+  receive an omission marker so the 64 MiB response can retain diagnostics.
+- A lost or malformed action reply indicates an uncertain outcome in CLI text,
+  JSON and MCP. Valid RPC errors and operation failures remain confirmed.
+  Before releasing the execution slot, the daemon fences the affected platform
+  for both commands and flows. Reads and other platforms remain available.
+  Status exposes `fenced`. Recovery requires restarting the backend and daemon.

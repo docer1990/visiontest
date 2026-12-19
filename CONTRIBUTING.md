@@ -40,6 +40,10 @@ after the usual idle timeout. Check `visiontest daemon status --json` for `fence
 the native backend and stop the daemon with `visiontest daemon stop` before
 issuing another action.
 
+If the daemon receives an action reply that exceeds its 64 MiB output limit
+including the final newline, the CLI exits with code 1 and warns against
+replaying the action. Inspect the UI to check the effect.
+
 The experimental MCP server also blocks further actions on the affected
 platform for the rest of the session if an action has an uncertain outcome,
 including cancellation after dispatch. Reads and the other platform remain

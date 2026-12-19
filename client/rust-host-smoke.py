@@ -23,8 +23,8 @@ class Backend(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def send_json(self, payload):
-        body = json.dumps(payload).encode()
+    def send_json(self, payload, *, pad_to=0):
+        body = json.dumps(payload).encode().ljust(pad_to)
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -50,7 +50,10 @@ class Backend(http.server.BaseHTTPRequestHandler):
             if self.server.action_reply is None:
                 self.close_connection = True
                 return
-            self.send_json({"jsonrpc": "2.0", "id": request["id"], **self.server.action_reply})
+            self.send_json(
+                {"jsonrpc": "2.0", "id": request["id"], **self.server.action_reply},
+                pad_to=self.server.action_reply_size,
+            )
             return
         if request["method"] == "device.getInfo":
             result = {
@@ -137,6 +140,7 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             servers[port] = server
             server.hierarchy_requests = []
             server.actions = []
+            server.action_reply_size = 0
             server.action_reply = {"result": {"success": True, "extra": "preserved"}}
             server.fail_posts = False
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -260,6 +264,16 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             ("ui.swipeByDirection", {"direction": "up", "distance": "medium", "speed": "fast"}),
             ("ui.handleAlert", {"action": "accept", "buttonLabel": "Continue"}),
         ]
+
+        # A valid raw reply can fit HTTP exactly but leave no room for the CLI newline.
+        before = len(android.actions)
+        android.action_reply_size = 64 * 1024 * 1024
+        large = cli("press_back", "-p", "android")
+        android.action_reply_size = 0
+        assert large.returncode == 1 and not large.stdout, large.returncode
+        assert b"reply received" in large.stderr and b"do not replay" in large.stderr, large.stderr
+        assert android.actions[before:] == [("device.pressBack", {})]
+        assert not json.loads(cli("daemon", "status", "--json").stdout)["fenced"]
 
         android.action_reply = {"result": {"success": False, "error": "returned failure"}}
         result = cli("press_back", "-p", "android", "--json")

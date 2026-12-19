@@ -137,13 +137,12 @@ fn dispatch(
         ),
         Prepared::Command(command) => {
             admission?;
-            let mut stdout = run_operation(command, cwd, cancelled).inspect_err(|error| {
+            let stdout = run_operation(command, cwd, cancelled).inspect_err(|error| {
                 if error.uncertain {
                     fence.store(true, Ordering::Release);
                 }
             })?;
-            stdout.push('\n');
-            (0, stdout, String::new())
+            command_output(stdout, mutation, crate::protocol::OUTPUT)
         }
     })
 }
@@ -166,4 +165,38 @@ pub fn run_operation(
         }
         error
     })
+}
+
+// The daemon adds a final newline when needed. A confirmed action must not
+// fall through to the generic output-limit error or trigger a platform fence.
+fn command_output(stdout: String, action: bool, limit: usize) -> (u8, String, String) {
+    if action && crate::host_daemon::output_size(&stdout) > limit {
+        return (
+            1,
+            String::new(),
+            "Action reply received but could not be printed within the daemon output limit. Please do not replay the action to recover the output.".into(),
+        );
+    }
+    (0, stdout, String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_output_counts_only_a_missing_newline_and_uses_bytes() {
+        for text in ["abc", "abc\n"] {
+            assert_eq!(
+                command_output(text.into(), true, 4),
+                (0, text.into(), String::new())
+            );
+        }
+        for text in ["abcd", "éé", "abcd\n"] {
+            let (code, stdout, stderr) = command_output(text.into(), true, 4);
+            assert_eq!(code, 1);
+            assert!(stdout.is_empty());
+            assert!(stderr.contains("do not replay"));
+        }
+    }
 }

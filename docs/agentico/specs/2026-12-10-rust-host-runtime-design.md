@@ -65,3 +65,7 @@ defines the shipped tool set. These are the comparison inventories for the port.
 - MCP tap and swipe schemas declare integer coordinates. Swipe steps default
   to 20 and must be positive. Reject zero and negative steps before dispatch.
   Directional swipes advertise direction, distance and speed choices.
+- The daemon counts the final newline toward its 64 MiB output limit. If a
+  validated action reply cannot fit, return exit 1 with empty stdout and a
+  warning that the reply was received and the action must not be replayed.
+  This output failure alone does not fence the platform.

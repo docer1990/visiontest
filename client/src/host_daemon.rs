@@ -489,6 +489,16 @@ fn validate_request(message: &Value) -> Result<()> {
     Ok(())
 }
 
+fn newline_needed(output: &str) -> bool {
+    !output.is_empty() && !output.ends_with('\n')
+}
+
+pub(crate) fn output_size(output: &str) -> usize {
+    output
+        .len()
+        .saturating_add(usize::from(newline_needed(output)))
+}
+
 fn respond(
     connection: &Connection<'_>,
     id: &str,
@@ -496,11 +506,7 @@ fn respond(
     stdout: &str,
     stderr: &str,
 ) -> Result<()> {
-    let newline_needed = |output: &str| !output.is_empty() && !output.ends_with('\n');
-    let total = stdout
-        .len()
-        .saturating_add(stderr.len())
-        .saturating_add(usize::from(newline_needed(stdout)) + usize::from(newline_needed(stderr)));
+    let total = output_size(stdout).saturating_add(output_size(stderr));
     let (code, stdout, stderr) = if total > OUTPUT {
         (1, "", "Daemon output limit exceeded\n")
     } else {

@@ -1,3 +1,4 @@
+use crate::host_daemon::Fences;
 use anyhow::Result;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -92,6 +93,7 @@ fn serve_stream(
     let (queue, jobs) = sync_channel::<Job>(MAX_QUEUED_CALLS);
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
+            let fences = Fences::default();
             for job in jobs {
                 let Job {
                     id,
@@ -102,7 +104,7 @@ fn serve_stream(
                     if cancelled.load(Ordering::Acquire) || interrupted.load(Ordering::Acquire) {
                         None
                     } else {
-                        Some(call.run(&mut execute, &cancelled))
+                        Some(call.run(&mut execute, &cancelled, &fences))
                     };
                 let send = {
                     let mut pending = pending.lock().unwrap();
@@ -304,6 +306,7 @@ impl PreparedCall {
         self,
         execute: &mut impl FnMut(HostCommand, Instant, &AtomicBool) -> Result<String, OperationFailure>,
         cancelled: &AtomicBool,
+        fences: &Fences,
     ) -> Value {
         let timeout = || {
             format!(
@@ -311,10 +314,19 @@ impl PreparedCall {
                 self.name, self.timeout_ms
             )
         };
-        let text = if Instant::now() >= self.deadline {
+        let fence = fences.platform(self.command.platform());
+        let action = self.command.is_action();
+        let text = if action && fence.load(Ordering::Acquire) {
+            "Platform fenced after an uncertain action. Inspect the UI and restart the native backend and MCP session before further actions.".into()
+        } else if Instant::now() >= self.deadline {
             timeout()
         } else {
-            match execute(self.command, self.deadline, cancelled) {
+            // Record dispatch uncertainty even when the worker suppresses a cancelled reply.
+            let result = execute(self.command, self.deadline, cancelled);
+            if action && result.as_ref().is_err_and(|error| error.uncertain) {
+                fence.store(true, Ordering::Release);
+            }
+            match result {
                 Ok(text) => text,
                 Err(error) if !error.uncertain && Instant::now() >= self.deadline => timeout(),
                 Err(error) => match error.http_status {
@@ -455,7 +467,11 @@ fn action_arguments(action: Action, arguments: Option<&Value>) -> Result<Value, 
     }
     match action {
         Action::Swipe => {
-            params.insert("steps".into(), json!(integer("steps")?.unwrap_or(20)));
+            let steps = integer("steps")?.unwrap_or(20);
+            if steps <= 0 {
+                return Err("steps must be positive".into());
+            }
+            params.insert("steps".into(), json!(steps));
         }
         Action::SwipeDirection => {
             let direction = string("direction")?.ok_or("Missing required parameter 'direction'")?;
@@ -524,7 +540,7 @@ fn action_schema(action: Action) -> Value {
     }
     match action {
         Action::Swipe => {
-            schema["properties"]["steps"] = json!({"type":"integer","default":20});
+            schema["properties"]["steps"] = json!({"type":"integer","minimum":1,"default":20});
         }
         Action::SwipeDirection => {
             schema["required"] = json!(["direction"]);
@@ -1104,6 +1120,93 @@ mod tests {
             panic!("oversized frame must not query a device")
         });
         assert_eq!(output[0]["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn swipe_requires_positive_steps_before_dispatch() {
+        for platform in ["ios", "android"] {
+            for steps in [-1, 0] {
+                let call = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{
+                    "name":format!("{platform}_swipe"), "arguments":{
+                        "startX":0,"startY":0,"endX":10,"endY":20,"steps":steps
+                    }
+                }});
+                let replies = run(&call.to_string(), |_, _| panic!("invalid swipe dispatched"));
+                assert!(
+                    replies[0]["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("steps must be positive")
+                );
+            }
+        }
+        assert_eq!(
+            action_schema(Action::Swipe)["properties"]["steps"]["minimum"],
+            1
+        );
+    }
+
+    #[test]
+    fn cancelled_uncertain_action_fences_only_its_platform() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let first = Cursor::new(concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ios_press_home"}}"#,
+            "\n",
+        ));
+        let next = Cursor::new(concat!(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ios_press_home"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ios_get_device_info"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"android_press_home"}}"#,
+            "\n",
+        ));
+        let input = BufReader::new(first.chain(WaitForStart(Some(started_rx), next)));
+        let mut output = Vec::new();
+        let mut calls = Vec::new();
+        serve_stream(
+            input,
+            &mut output,
+            "test",
+            &AtomicBool::new(false),
+            |command, deadline, cancelled| {
+                calls.push(command.request()["method"].clone());
+                if calls.len() == 1 {
+                    started_tx.send(()).unwrap();
+                    while !cancelled.load(Ordering::Acquire) {
+                        assert!(Instant::now() < deadline);
+                        thread::yield_now();
+                    }
+                    return Err(OperationFailure {
+                        code: 1,
+                        http_status: None,
+                        uncertain: true,
+                        message: "interrupted".into(),
+                    });
+                }
+                Ok("ok".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            ["device.pressHome", "device.getInfo", "device.pressHome"]
+        );
+        let replies: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["id"], 2);
+        assert!(
+            replies[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("fenced")
+        );
     }
 
     #[test]

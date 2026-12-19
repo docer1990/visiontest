@@ -132,6 +132,10 @@ pub fn action_response(raw: &[u8]) -> Result<RpcOutcome> {
         encoded == ACTION_ID.to_string() || encoded == format!("{ACTION_ID}.0"),
         "Mismatched JSON-RPC action ID"
     );
+    ensure!(
+        body.contains_key("result") != body.contains_key("error"),
+        "JSON-RPC action response must contain exactly one of result or error"
+    );
     let outcome = parse_outcome(body)?;
     if let RpcOutcome::Result(value) = &outcome {
         ensure!(

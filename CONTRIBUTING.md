@@ -40,6 +40,12 @@ after the usual idle timeout. Check `visiontest daemon status --json` for `fence
 the native backend and stop the daemon with `visiontest daemon stop` before
 issuing another action.
 
+The experimental MCP server also blocks further actions on the affected
+platform for the rest of the session if an action has an uncertain outcome,
+including cancellation after dispatch. Reads and the other platform remain
+available. Inspect the UI and restart the native backend and MCP session
+before resuming actions. MCP swipes require positive steps and default to 20.
+
 Ctrl-C while the daemon is still waiting for flow input cancels the request
 locally. After the client sends the end of input, an interruption can leave
 the outcome uncertain. Check the device before retrying.

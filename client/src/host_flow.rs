@@ -654,6 +654,8 @@ mod tests {
     #[test]
     fn regression_only_matching_action_replies_confirm_dispatch() {
         for raw in [
+            r#"{"jsonrpc":"2.0","id":1,"result":{"success":true},"error":null}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":null,"error":{"code":-1,"message":"bad"}}"#,
             r#"{"jsonrpc":"1.0","id":1,"result":{"success":true}}"#,
             r#"{"jsonrpc":"2.0","id":2,"result":{"success":true}}"#,
             r#"{"jsonrpc":"2.0","id":"1","error":{"code":-1,"message":"bad"}}"#,

@@ -277,11 +277,16 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         assert android.actions[before:] == [("device.pressBack", {})]
         assert b"uncertain" in cli("--standalone", "press_back", "-p", "android").stderr
 
+        android.action_reply = {"result": {"success": True}, "error": None}
+        before = len(android.actions)
+        tap = json.loads(payload.splitlines()[0])
+        repeated = "".join(json.dumps(dict(tap, id=i)) + "\n" for i in (1, 2)).encode()
         malformed = subprocess.run(
-            [binary, "serve"], input=payload.splitlines(keepends=True)[0], env=env, cwd=root,
+            [binary, "serve"], input=repeated, env=env, cwd=root,
             capture_output=True, timeout=20,
         )
         assert b"action outcome is uncertain" in malformed.stdout, malformed
+        assert b"fenced" in malformed.stdout and len(android.actions) == before + 1, malformed
         (root / "actions.flow").write_text("# A flow with two actions\npress_home\nswipe_direction down\n")
         for options, input_data in [
             (("--file", "actions.flow"), None),

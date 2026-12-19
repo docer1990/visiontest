@@ -51,10 +51,16 @@ defines the shipped tool set. These are the comparison inventories for the port.
   for both commands and flows. Reads and other platforms remain available.
   Status exposes `fenced`. Recovery requires restarting the backend and daemon.
 - Only JSON-RPC 2.0 action replies with the matching numeric request ID
-  confirm a result or RPC error. Android may echo ID 1 as 1.0. HTTP error
+  and exactly one of `result` or `error` confirm an outcome. A null field
+  still counts as present. Android may echo ID 1 as 1.0. HTTP error
   details are bounded before appending the no-replay warning.
 - Idle shutdown is disabled while either platform is fenced. Explicit stop
   remains available. Interrupting pending stdin before its EOF frame cancels
   locally. Once EOF is sent, interruption retains the uncertainty warning.
-- MCP tap and swipe schemas declare integer coordinates and swipe steps.
+- An uncertain MCP action fences that platform for the remaining session,
+  even when cancellation suppresses the reply. Reads and actions on the
+  other platform remain available. Cancellation before dispatch does not
+  fence the platform.
+- MCP tap and swipe schemas declare integer coordinates. Swipe steps default
+  to 20 and must be positive. Reject zero and negative steps before dispatch.
   Directional swipes advertise direction, distance and speed choices.

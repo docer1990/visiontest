@@ -20,6 +20,15 @@ MUTATIONS = {
 
 
 class Backend(http.server.BaseHTTPRequestHandler):
+    def hold_response(self, phase):
+        hold = self.server.hold
+        if hold is None or hold[0] != phase:
+            return False
+        _, entered, release = hold
+        entered.set()
+        release.wait(timeout=10)
+        return True
+
     def log_message(self, *_):
         pass
 
@@ -32,6 +41,8 @@ class Backend(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert self.path == "/health"
+        if self.hold_response("health"):
+            return
         self.send_json({"status": "ok"})
 
     def do_POST(self):
@@ -47,14 +58,19 @@ class Backend(http.server.BaseHTTPRequestHandler):
         method = request["method"]
         if method in MUTATIONS:
             self.server.actions.append((method, request["params"]))
-            if self.server.action_reply is None:
+            if self.hold_response("action"):
+                return
+            reply = self.server.action_reply
+            if isinstance(reply, list):
+                reply = reply.pop(0)
+            if reply is None:
                 self.close_connection = True
                 return
-            if isinstance(self.server.action_reply, bytes):
-                self.send_json(self.server.action_reply)
+            if isinstance(reply, bytes):
+                self.send_json(reply)
                 return
             self.send_json(
-                {"jsonrpc": "2.0", "id": request["id"], **self.server.action_reply},
+                {"jsonrpc": "2.0", "id": request["id"], **reply},
                 pad_to=self.server.action_reply_size,
             )
             return
@@ -87,6 +103,34 @@ def fixture_executable(path, body):
     path.chmod(0o700)
 
 
+def check_step_timeouts(cli, ios):
+    flow = ("flow", "-p", "ios", "--json", "--step-timeout", "500",
+            "--step", "press_home", "--step", "tap_by_coordinates 100 200")
+    before = len(ios.actions)
+    for phase, first in [("health", ("failed", "confirmed")), ("action", ("uncertain", "unknown"))]:
+        entered, release = threading.Event(), threading.Event()
+        ios.hold = (phase, entered, release)
+        try:
+            result = cli(*flow)
+            assert entered.is_set() and result.returncode == 1, (phase, result)
+            report = json.loads(result.stdout)
+            assert report["error"]["type"] == "TimeoutException", report
+            assert [(step["status"], step["certainty"]) for step in report["steps"]] == [
+                first, ("skipped", "not_executed"),
+            ], report
+        finally:
+            ios.hold = None
+            release.set()
+        fenced = json.loads(cli("daemon", "status", "--json").stdout)["fenced"]
+        if phase == "health":
+            assert not fenced and len(ios.actions) == before, (fenced, ios.actions)
+        else:
+            assert fenced and b"do not replay" in result.stderr, result
+            blocked = cli("press_home", "-p", "ios")
+            assert b"fenced" in blocked.stderr, blocked
+            assert ios.actions[before:] == [("device.pressHome", {})], ios.actions
+
+
 def smoke(binary):
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="vt-rust-", dir="/tmp")))
@@ -110,9 +154,9 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             "VISIONTEST_DAEMON_DIR": str(root / "daemon"),
         }
 
-        def cli(*args, input_data=None):
+        def cli(*args, input_data=None, environment=env):
             return subprocess.run(
-                [binary, *args], env=env, cwd=root, capture_output=True, timeout=20,
+                [binary, *args], env=environment, cwd=root, capture_output=True, timeout=20,
                 **({"stdin": subprocess.DEVNULL} if input_data is None else {"input": input_data}),
                 check=False,
             )
@@ -152,6 +196,7 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             servers[port] = server
             server.hierarchy_requests = []
             server.actions = []
+            server.hold = None
             server.action_reply_size = 0
             server.action_reply = {"result": {"success": True, "extra": "preserved"}}
             server.fail_posts = False
@@ -225,6 +270,15 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
 
         android = servers[9008]
         ios = servers[9009]
+        timeout_env = dict(env, VISIONTEST_DAEMON_DIR=str(root / "timeout-daemon"))
+
+        def timeout_cli(*args):
+            return cli(*args, environment=timeout_env)
+
+        try:
+            check_step_timeouts(timeout_cli, ios)
+        finally:
+            timeout_cli("daemon", "stop")
         actions = [
             ("android", "tap_by_coordinates", ("-4", "20"), "ui.tapByCoordinates", {"x": -4, "y": 20}),
             ("android", "swipe", ("1", "2", "3", "4"), "ui.swipe",
@@ -293,6 +347,19 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             assert broken.returncode == 1 and b"do not replay" in broken.stderr, broken
             assert b"panicked" not in broken.stderr and b"uncertain" not in broken.stderr, broken
             assert android.actions[before:] == [("device.pressHome", {})]
+        success = {"result": {"success": True}}
+        failure = {"result": {"success": False, "error": "returned failure"}}
+        rpc_error = {"error": {"code": -32000, "message": "returned RPC error"}}
+        for replies, message in [
+            ([failure], b"returned failure"), ([rpc_error], b"returned RPC error"),
+            ([success, failure], b"returned failure"), ([success, None], b"outcome is uncertain"),
+        ]:
+            android.action_reply = replies.copy()
+            before = len(android.actions)
+            broken = closed_stdout("flow", "-p", "android", "--step", "press_home", "--step", "press_home", "--json")
+            assert broken.returncode == 1 and message in broken.stderr, broken
+            assert b"reply received" in broken.stderr and b"do not replay" in broken.stderr, broken
+            assert len(android.actions) == before + len(replies)
         android.action_reply = {"result": {"success": False, "error": "returned failure"}}
         result = cli("press_back", "-p", "android", "--json")
         assert result.returncode == 0 and json.loads(result.stdout)["success"] is False, result
@@ -392,6 +459,9 @@ echo '{"devices":{}}'
         inventory.write_text(original)
         assert len(ios.actions) == before
         for reply in (
+            b'{"jsonrpc":"2.0","id":1,"result":{"success":false,"success":true}}',
+            b'{"jsonrpc":"2.0","id":1,"result":{"success":true,"error":"a","error":"b"}}',
+            b'{"jsonrpc":"2.0","id":1,"error":{"code":-1,"code":-2,"message":"bad"}}',
             b'{"jsonrpc":"2.0","id":2,"id":1,"result":{"success":true}}',
             b'{"jsonrpc":"2.0","id":1,"result":{"success":false},"result":{"success":true}}',
         ):

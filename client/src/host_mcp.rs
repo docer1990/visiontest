@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use visiontest::actions::{
-    Action, DIRECTIONS, DISTANCES, KEY_ACTIONS, SPEEDS, alert_action, key_params,
+    Action, DIRECTIONS, DISTANCES, KEY_ACTIONS, SPEEDS, alert_action, has_reserved_number_key,
+    key_params,
 };
 use visiontest::host_cli::HostCommand;
 use visiontest::host_operations::{OperationFailure, execute_operation};
@@ -164,6 +165,12 @@ fn read_messages(
                 Value::Null,
                 -32700,
                 "MCP message exceeds line limit",
+            )))
+        } else if has_reserved_number_key(&line) {
+            Some(Dispatch::Reply(failure(
+                Value::Null,
+                -32600,
+                "Invalid Request",
             )))
         } else {
             match serde_json::from_slice::<Value>(&line) {
@@ -1120,6 +1127,30 @@ mod tests {
             panic!("oversized frame must not query a device")
         });
         assert_eq!(output[0]["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn private_number_objects_cannot_dispatch_taps() {
+        let replies = run(
+            r#"{"jsonrpc":"2.0","id":1234567890123456789012345,"method":"tools/call","params":{"name":"android_tap_by_coordinates","arguments":{"x":{"\u0024serde_json::private::Number":"1"},"y":2}}}"#,
+            |_, _| panic!("object coordinate dispatched"),
+        );
+        assert_eq!(replies[0]["error"]["code"], -32600);
+        assert!(replies[0]["id"].is_null());
+    }
+
+    #[test]
+    fn private_number_text_is_allowed_in_string_values() {
+        let replies = run(
+            concat!(
+                r#"{"jsonrpc":"2.0","id":"$serde_json::private::Number","method":"ping"}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":1234567890123456789012345,"method":"ping"}"#,
+            ),
+            |_, _| panic!("ping dispatched"),
+        );
+        assert_eq!(replies[0]["id"], "$serde_json::private::Number");
+        assert_eq!(replies[1]["id"].to_string(), "1234567890123456789012345");
     }
 
     #[test]

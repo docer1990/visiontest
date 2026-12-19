@@ -27,7 +27,10 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("Daemon communication failed: {error:#}");
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Daemon communication failed: {error:#}"
+            );
             ExitCode::FAILURE
         }
     }
@@ -357,6 +360,16 @@ fn write_standalone_output(output: &str, confirmed_action: bool) -> Result<()> {
     )
 }
 
+fn standalone_output_code(output: &str, confirmed_action: bool) -> u8 {
+    match write_standalone_output(output, confirmed_action) {
+        Ok(()) => 0,
+        Err(error) => {
+            let _ = writeln!(io::stderr().lock(), "{error:#}");
+            1
+        }
+    }
+}
+
 fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
     use sha2::{Digest, Sha256};
     let version = if VERSION.trim().is_empty() {
@@ -368,8 +381,10 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
         return host_init::run(&arguments, &env::current_dir()?, version);
     }
     if host_flow::help_requested(&arguments) {
-        println!("{}", host_flow::HELP);
-        return Ok(0);
+        return Ok(standalone_output_code(
+            &format!("{}\n", host_flow::HELP),
+            false,
+        ));
     }
     let interrupted = install_signal_handlers(arguments != ["--internal-rust-daemon-host"])?;
     if matches!(arguments.as_slice(), [mode, command, ..] if mode == "--standalone" && command == "flow")
@@ -403,13 +418,12 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
         && mode == "--standalone"
     {
         if let Some(help) = visiontest::host_cli::command_help(commands) {
-            print!("{help}");
-            return Ok(0);
+            return Ok(standalone_output_code(&help, false));
         }
         let command = match visiontest::host_cli::parse_command(commands) {
             Ok(command) => command,
             Err(error) => {
-                eprintln!("{}", error.message);
+                let _ = writeln!(io::stderr().lock(), "{}", error.message);
                 return Ok(error.code);
             }
         };
@@ -419,15 +433,10 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
             match host_dispatch::run_operation(command, &cwd, &interrupted) {
                 Ok(mut output) => {
                     output.push('\n');
-                    if let Err(error) = write_standalone_output(&output, action) {
-                        writeln!(io::stderr().lock(), "{error:#}")?;
-                        1
-                    } else {
-                        0
-                    }
+                    standalone_output_code(&output, action)
                 }
                 Err(error) => {
-                    eprintln!("{}", error.message);
+                    let _ = writeln!(io::stderr().lock(), "{}", error.message);
                     error.code
                 }
             },

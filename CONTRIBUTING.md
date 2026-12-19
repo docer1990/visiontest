@@ -47,7 +47,8 @@ If the daemon receives an action reply that exceeds its 64 MiB output limit
 including the final newline, the CLI exits with code 1 and warns against
 replaying the action. Inspect the UI to check the effect. In standalone
 mode a closed output pipe also yields exit 1. Check stderr for the action
-diagnostic before deciding what to do next.
+diagnostic before deciding what to do next. Even a failed flow can have
+completed earlier actions. Avoid repeating the flow to recover lost output.
 
 The experimental MCP server also blocks further actions on the affected
 platform for the rest of the session if an action has an uncertain outcome,

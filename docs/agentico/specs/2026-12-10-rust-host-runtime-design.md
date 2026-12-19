@@ -54,6 +54,11 @@ defines the shipped tool set. These are the comparison inventories for the port.
   and exactly one of `result` or `error` confirm an outcome. A null field
   still counts as present. Duplicate top-level `jsonrpc`, `id`, `result`
   or `error` fields invalidate the reply even when their values agree.
+  Apply the same rule to `success` and `error` in the action result and to
+  `code`, `message` and `data` in the RPC error object.
+  Reject the reserved `$serde_json::private::Number` object key in native
+  action replies and MCP requests to prevent objects from being treated
+  as numeric IDs or coordinates. The same text is allowed as a string value.
   Android may echo ID 1 as 1.0. HTTP error
   details are bounded before appending the no-replay warning.
 - Idle shutdown is disabled while either platform is fenced. Explicit stop
@@ -78,3 +83,4 @@ defines the shipped tool set. These are the comparison inventories for the port.
 - Standalone output failures exit 1 without a panic. Preserve flow diagnostics
   on stderr, including uncertainty warnings. If an action reply was received
   but could not be printed, warn against replaying it to recover the output.
+  This includes confirmed failures and earlier steps of unsuccessful flows.

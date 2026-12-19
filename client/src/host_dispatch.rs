@@ -129,12 +129,15 @@ fn dispatch(
         .map(|_| ())
     };
     Ok(match prepared {
-        Prepared::Flow(flow) => flow.run(
-            cancelled,
-            deadline.expect("flow deadline"),
-            admission,
-            || fence.store(true, Ordering::Release),
-        ),
+        Prepared::Flow(flow) => {
+            flow.run(
+                cancelled,
+                deadline.expect("flow deadline"),
+                admission,
+                || fence.store(true, Ordering::Release),
+            )
+            .streams
+        }
         Prepared::Command(command) => {
             admission?;
             let stdout = run_operation(command, cwd, cancelled).inspect_err(|error| {

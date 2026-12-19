@@ -1,6 +1,6 @@
 use crate::read_operations::{Platform, RpcOutcome, parse_outcome};
 use anyhow::{Context, Result, ensure};
-use serde::de::{Deserializer, MapAccess, Visitor};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value, json};
 
 const ACTION_ID: u64 = 1;
@@ -117,7 +117,20 @@ pub fn render_action_json(raw: &[u8]) -> Result<String> {
 }
 
 // Inspect envelope keys before a JSON map can overwrite earlier values.
-struct ActionEnvelope;
+#[derive(Clone, Copy)]
+enum ActionEnvelope {
+    Root,
+    Result,
+    Error,
+}
+
+impl<'de> DeserializeSeed<'de> for ActionEnvelope {
+    type Value = Map<String, Value>;
+
+    fn deserialize<D: Deserializer<'de>>(self, decoder: D) -> Result<Self::Value, D::Error> {
+        decoder.deserialize_map(self)
+    }
+}
 
 impl<'de> Visitor<'de> for ActionEnvelope {
     type Value = Map<String, Value>;
@@ -129,23 +142,51 @@ impl<'de> Visitor<'de> for ActionEnvelope {
     fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
         let mut body = Map::new();
         while let Some(key) = fields.next_key::<String>()? {
-            if matches!(key.as_str(), "jsonrpc" | "id" | "result" | "error")
-                && body.contains_key(&key)
-            {
+            let outcome_field = match self {
+                Self::Root => matches!(key.as_str(), "jsonrpc" | "id" | "result" | "error"),
+                Self::Result => matches!(key.as_str(), "success" | "error"),
+                Self::Error => matches!(key.as_str(), "code" | "message" | "data"),
+            };
+            if outcome_field && body.contains_key(&key) {
                 return Err(serde::de::Error::custom(format!(
                     "Duplicate JSON-RPC field {key}"
                 )));
             }
-            body.insert(key, fields.next_value()?);
+            let value = match (self, key.as_str()) {
+                (Self::Root, "result") => Value::Object(fields.next_value_seed(Self::Result)?),
+                (Self::Root, "error") => Value::Object(fields.next_value_seed(Self::Error)?),
+                _ => fields.next_value()?,
+            };
+            body.insert(key, value);
         }
         Ok(body)
     }
 }
 
+// With arbitrary_precision, serde_json interprets an object with this key as a number.
+// Decode strings before Value loses the distinction, including Unicode-escaped keys.
+pub fn has_reserved_number_key(mut raw: &[u8]) -> bool {
+    if !raw.contains(&b'$') && !raw.contains(&b'\\') {
+        return false;
+    }
+    while let Some(start) = raw.iter().position(|&byte| byte == b'"') {
+        let mut strings = serde_json::Deserializer::from_slice(&raw[start..]).into_iter::<String>();
+        let Some(Ok(token)) = strings.next() else {
+            return false; // The JSON parser will reject the malformed string.
+        };
+        raw = &raw[start + strings.byte_offset()..];
+        if token == "$serde_json::private::Number" && raw.trim_ascii_start().starts_with(b":") {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn action_response(raw: &[u8]) -> Result<RpcOutcome> {
+    ensure!(!has_reserved_number_key(raw), "Reserved JSON number key");
     let mut decoder = serde_json::Deserializer::from_slice(raw);
     let body = decoder
-        .deserialize_map(ActionEnvelope)
+        .deserialize_map(ActionEnvelope::Root)
         .context("Malformed automation response")?;
     decoder.end().context("Malformed automation response")?;
     ensure!(
@@ -178,4 +219,19 @@ pub fn action_response(raw: &[u8]) -> Result<RpcOutcome> {
         );
     }
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_number_objects_cannot_confirm_actions() {
+        for raw in [
+            r#"{"jsonrpc":"2.0","id":{"$serde_json::private::Number":"1"},"result":{"success":true}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":{"$serde_json::private::Number":"2"},"message":"bad"}}"#,
+        ] {
+            assert!(action_response(raw.as_bytes()).is_err(), "{raw}");
+        }
+    }
 }

@@ -109,6 +109,11 @@ impl Failure {
     }
 }
 
+pub struct FlowOutput {
+    pub streams: (u8, String, String),
+    received_reply: bool,
+}
+
 impl Flow {
     pub fn requires_stdin(&self) -> bool {
         matches!(self.input, Input::Stdin)
@@ -144,7 +149,7 @@ impl Flow {
         deadline: Instant,
         admission: Result<(), visiontest::host_operations::OperationFailure>,
         on_uncertain: impl FnOnce(),
-    ) -> (u8, String, String) {
+    ) -> FlowOutput {
         let backend = admission
             .map_err(|e| Failure::new(e.code, "AdmissionError", e.message))
             .and_then(|()| {
@@ -161,7 +166,7 @@ impl Flow {
                 HostHttp::for_platform(self.platform)
                     .map_err(|e| Failure::new(1, "IOException", e.to_string()))
             });
-        let (report, failure) = execute(&self, backend, cancelled, deadline);
+        let (report, failure, received_reply) = execute(&self, backend, cancelled, deadline);
         if failure.as_ref().is_some_and(|f| f.uncertain) {
             on_uncertain();
         }
@@ -173,9 +178,13 @@ impl Flow {
                 .expect("writing to a vector succeeds");
             String::from_utf8(output).expect("flow report is UTF-8")
         };
-        match failure {
+        let streams = match failure {
             Some(failure) => (failure.code, stdout, failure.message),
             None => (0, stdout, String::new()),
+        };
+        FlowOutput {
+            streams,
+            received_reply,
         }
     }
 }
@@ -251,24 +260,27 @@ fn read_flow_file(path: &Path) -> Result<Vec<u8>> {
 }
 
 pub fn run_standalone(args: &[String], cancelled: &AtomicBool) -> Result<u8> {
+    let mut received_reply = false;
     let (code, stdout, stderr) = match parse(args) {
         Ok(mut flow) => match flow.prepare(&std::env::current_dir()?, cancelled, &mut || {
             read_standalone_input(cancelled)
         }) {
             Ok(()) => {
                 let deadline = flow.deadline();
-                flow.run(cancelled, deadline, Ok(()), || {})
+                let output = flow.run(cancelled, deadline, Ok(()), || {});
+                received_reply = output.received_reply;
+                output.streams
             }
             Err(error) => (preflight_code(&error), String::new(), format!("{error:#}")),
         },
         Err(error) => (preflight_code(&error), String::new(), format!("{error:#}")),
     };
-    let written = crate::write_standalone_output(&stdout, code == 0);
+    let written = crate::write_standalone_output(&stdout, received_reply);
     if !stderr.is_empty() {
-        writeln!(io::stderr().lock(), "{stderr}")?;
+        let _ = writeln!(io::stderr().lock(), "{stderr}");
     }
     if let Err(error) = written {
-        writeln!(io::stderr().lock(), "{error:#}")?;
+        let _ = writeln!(io::stderr().lock(), "{error:#}");
         return Ok(1);
     }
     Ok(code)
@@ -390,7 +402,7 @@ fn prepare_steps<'a>(
     let steps = lines
         .into_iter()
         .flat_map(|line| line.split(['\r', '\n']))
-        .map(str::trim)
+        .map(str::trim_start)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .enumerate()
         .map(|(index, line)| {
@@ -447,7 +459,7 @@ fn execute(
     backend: Result<HostHttp, Failure>,
     cancelled: &AtomicBool,
     deadline: Instant,
-) -> (Value, Option<Failure>) {
+) -> (Value, Option<Failure>, bool) {
     let Input::Inline(prepared) = &flow.input else {
         unreachable!("flow inputs must be prepared")
     };
@@ -457,6 +469,7 @@ fn execute(
     };
     // Reserve room for step metadata, skipped IDs and duplicated error diagnostics.
     let mut remaining = crate::protocol::OUTPUT * 3 / 4;
+    let mut received_reply = false;
     let mut failed_step = None;
     let mut skipped = Vec::new();
     let mut steps = Vec::with_capacity(prepared.len());
@@ -497,6 +510,8 @@ fn execute(
                 }
             }
         };
+        // Only validated native replies carry a result, including RPC and operation failures.
+        received_reply |= !result.is_null();
         let result = bounded_result(result, &mut remaining);
         steps.push(json!({
             "id": id, "command": step.name, "status": status, "certainty": certainty,
@@ -517,6 +532,7 @@ fn execute(
             "error": failure.as_ref().map(Failure::error)
         }),
         failure,
+        received_reply,
     )
 }
 
@@ -665,6 +681,19 @@ mod tests {
     }
 
     #[test]
+    fn preflight_preserves_escaped_trailing_space_in_alert_label() {
+        let steps = prepare_steps(
+            Platform::Ios,
+            [r"  handle_alert accept --button-label Continue\ "],
+        )
+        .unwrap();
+        assert_eq!(
+            steps[0].command.request()["params"]["buttonLabel"],
+            "Continue "
+        );
+    }
+
+    #[test]
     fn preflight_checks_all_steps_and_signed_coordinates() {
         let options = words(&[
             "flow",
@@ -729,7 +758,8 @@ mod tests {
             "--json",
         ]))
         .unwrap();
-        let (report, failure) = execute(&flow, Ok(http), &AtomicBool::new(false), flow.deadline());
+        let (report, failure, received_reply) =
+            execute(&flow, Ok(http), &AtomicBool::new(false), flow.deadline());
         let listener = server.join().unwrap();
         listener.set_nonblocking(true).unwrap();
         assert!(
@@ -741,6 +771,7 @@ mod tests {
         assert_eq!(report["steps"][0]["certainty"], "unknown");
         assert_eq!(report["steps"][1]["status"], "skipped");
         assert_eq!(report["skippedSteps"], json!(["step-2"]));
+        assert!(!received_reply);
         assert!(failure.unwrap().uncertain);
         assert!(
             report["error"]["message"]
@@ -755,6 +786,9 @@ mod tests {
         for raw in [
             r#"{"jsonrpc":"2.0","id":1,"result":{"success":true},"error":null}"#,
             r#"{"jsonrpc":"2.0","id":1,"result":null,"error":{"code":-1,"message":"bad"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"success":false,"success":true}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"success":true,"error":null,"error":"bad"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"a","message":"b"}}"#,
             r#"{"jsonrpc":"2.0","id":2,"id":1,"result":{"success":true}}"#,
             r#"{"jsonrpc":"2.0","id":1,"result":{"success":false},"result":{"success":true}}"#,
             r#"{"jsonrpc":"1.0","jsonrpc":"2.0","id":1,"result":{"success":true}}"#,

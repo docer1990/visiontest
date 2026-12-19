@@ -84,3 +84,12 @@ defines the shipped tool set. These are the comparison inventories for the port.
   on stderr, including uncertainty warnings. If an action reply was received
   but could not be printed, warn against replaying it to recover the output.
   This includes confirmed failures and earlier steps of unsuccessful flows.
+- The Rust daemon reads and validates flow input before joining the device
+  queue. Up to eight flows may prepare concurrently, reported separately
+  as `preparing`. The queue deadline starts at admission to the queue.
+  Target discovery and all steps of each prepared flow remain serialized.
+- After local stdout failure, drain and validate the daemon stream through
+  completion and forward stderr. Preserve nonzero exit codes or return 1
+  on otherwise successful completion. The Rust completion frame carries
+  `receivedActionReply` so clients can warn against replay after confirmed
+  replies without claiming uncertainty on an admission rejection.

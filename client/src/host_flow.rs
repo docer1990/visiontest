@@ -1,3 +1,4 @@
+use crate::host_dispatch::ExecutionOutput;
 use crate::protocol::{FRAME, read_stdin};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -109,11 +110,6 @@ impl Failure {
     }
 }
 
-pub struct FlowOutput {
-    pub streams: (u8, String, String),
-    received_reply: bool,
-}
-
 impl Flow {
     pub fn requires_stdin(&self) -> bool {
         matches!(self.input, Input::Stdin)
@@ -149,7 +145,7 @@ impl Flow {
         deadline: Instant,
         admission: Result<(), visiontest::host_operations::OperationFailure>,
         on_uncertain: impl FnOnce(),
-    ) -> FlowOutput {
+    ) -> ExecutionOutput {
         let backend = admission
             .map_err(|e| Failure::new(e.code, "AdmissionError", e.message))
             .and_then(|()| {
@@ -182,7 +178,7 @@ impl Flow {
             Some(failure) => (failure.code, stdout, failure.message),
             None => (0, stdout, String::new()),
         };
-        FlowOutput {
+        ExecutionOutput {
             streams,
             received_reply,
         }

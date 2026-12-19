@@ -9,29 +9,28 @@ use visiontest::host_operations::{OperationFailure, execute_operation};
 use visiontest::host_process::run_inventory;
 use visiontest::target_admission::{AdmissionError, admit_target};
 
-pub fn execute(
-    request: &Value,
-    cancelled: &AtomicBool,
-    fences: &crate::host_daemon::Fences,
-    read_input: &mut dyn FnMut() -> anyhow::Result<Vec<u8>>,
-) -> (u8, String, String) {
-    match dispatch(request, cancelled, fences, read_input) {
-        Ok(result) => result,
-        Err(error) => (error.code, String::new(), error.message),
-    }
+pub struct ExecutionOutput {
+    pub streams: (u8, String, String),
+    pub received_reply: bool,
 }
 
-fn dispatch(
+enum Prepared {
+    Command(HostCommand),
+    Flow(host_flow::Flow),
+}
+
+pub struct Job {
+    prepared: Prepared,
+    cwd: std::path::PathBuf,
+    environment: BTreeMap<String, String>,
+    routing: BTreeMap<String, String>,
+}
+
+pub fn prepare(
     request: &Value,
     cancelled: &AtomicBool,
-    fences: &crate::host_daemon::Fences,
     read_input: &mut dyn FnMut() -> anyhow::Result<Vec<u8>>,
-) -> Result<(u8, String, String), OperationFailure> {
-    enum Prepared {
-        Command(HostCommand),
-        Flow(host_flow::Flow),
-    }
-
+) -> Result<Job, OperationFailure> {
     let invalid = || OperationFailure {
         code: 1,
         http_status: None,
@@ -80,6 +79,40 @@ fn dispatch(
             uncertain: false,
         })?)
     };
+    Ok(Job {
+        prepared,
+        cwd: cwd.to_owned(),
+        environment,
+        routing,
+    })
+}
+
+pub fn execute(
+    job: Job,
+    cancelled: &AtomicBool,
+    fences: &crate::host_daemon::Fences,
+) -> ExecutionOutput {
+    match dispatch(job, cancelled, fences) {
+        Ok(result) => result,
+        Err(error) => ExecutionOutput {
+            streams: (error.code, String::new(), error.message),
+            received_reply: false,
+        },
+    }
+}
+
+fn dispatch(
+    job: Job,
+    cancelled: &AtomicBool,
+    fences: &crate::host_daemon::Fences,
+) -> Result<ExecutionOutput, OperationFailure> {
+    let Job {
+        prepared,
+        cwd,
+        environment,
+        routing,
+    } = job;
+    let cwd = cwd.as_path();
     let platform = match &prepared {
         Prepared::Command(command) => command.platform(),
         Prepared::Flow(flow) => flow.platform,
@@ -96,7 +129,7 @@ fn dispatch(
     let admission = if mutation && fence.load(Ordering::Acquire) {
         Err(OperationFailure {
             message: "Platform fenced after an uncertain action. Restart the native backend and daemon before further actions.".into(),
-            ..invalid()
+            code: 1, http_status: None, uncertain: false,
         })
     } else {
         admit_target(platform, cwd, &environment, &routing, |program, args| {
@@ -129,15 +162,12 @@ fn dispatch(
         .map(|_| ())
     };
     Ok(match prepared {
-        Prepared::Flow(flow) => {
-            flow.run(
-                cancelled,
-                deadline.expect("flow deadline"),
-                admission,
-                || fence.store(true, Ordering::Release),
-            )
-            .streams
-        }
+        Prepared::Flow(flow) => flow.run(
+            cancelled,
+            deadline.expect("flow deadline"),
+            admission,
+            || fence.store(true, Ordering::Release),
+        ),
         Prepared::Command(command) => {
             admission?;
             let stdout = run_operation(command, cwd, cancelled).inspect_err(|error| {
@@ -145,7 +175,10 @@ fn dispatch(
                     fence.store(true, Ordering::Release);
                 }
             })?;
-            command_output(stdout, mutation, crate::protocol::OUTPUT)
+            ExecutionOutput {
+                streams: command_output(stdout, mutation, crate::protocol::OUTPUT),
+                received_reply: mutation,
+            }
         }
     })
 }

@@ -87,7 +87,7 @@ impl<'a> Connection<'a> {
                 let _ = self.write(&cancel, Instant::now() + Duration::from_millis(150), false);
             }
             if error.is::<LocalInputError>() {
-                eprintln!("{error:#}");
+                let _ = writeln!(io::stderr().lock(), "{error:#}");
                 return Ok(2);
             }
             if awaiting_eof {
@@ -109,6 +109,9 @@ impl<'a> Connection<'a> {
         let deadline = Instant::now() + Duration::from_secs(7200);
         let mut progress = show_progress.then(StartupProgress::new);
         let mut total = 0;
+        // A failed local sink does not mean we lost the daemon reply.
+        let mut stdout_error = None;
+        let mut stderr_error = None;
         let mut requested = false;
         let mut input: Option<(mpsc::Receiver<Result<Vec<u8>>>, Instant)> = None;
         loop {
@@ -153,14 +156,12 @@ impl<'a> Connection<'a> {
                         bytes.len() <= CHUNK && total <= OUTPUT,
                         "Daemon output limit exceeded"
                     );
-                    if stream == "stdout" {
+                    if stream == "stdout" && stdout_error.is_none() {
                         let mut out = io::stdout().lock();
-                        out.write_all(&bytes)?;
-                        out.flush()?;
-                    } else {
+                        stdout_error = out.write_all(&bytes).and_then(|()| out.flush()).err();
+                    } else if stream == "stderr" && stderr_error.is_none() {
                         let mut out = io::stderr().lock();
-                        out.write_all(&bytes)?;
-                        out.flush()?;
+                        stderr_error = out.write_all(&bytes).and_then(|()| out.flush()).err();
                     }
                 }
                 Some("completion") => {
@@ -168,6 +169,23 @@ impl<'a> Connection<'a> {
                         .as_u64()
                         .filter(|code| *code <= 5)
                         .context("Invalid daemon exit code")?;
+                    if let Some(error) = stdout_error {
+                        let warning = match frame["receivedActionReply"].as_bool() {
+                            Some(true) => {
+                                "Action reply received. Please do not replay the action to recover output."
+                            }
+                            Some(false) => "",
+                            None => "Check the device before retrying any action.",
+                        };
+                        let _ = writeln!(
+                            io::stderr().lock(),
+                            "Cannot write stdout: {error}. {warning}"
+                        );
+                        return Ok((code as u8).max(1));
+                    }
+                    if stderr_error.is_some() {
+                        return Ok((code as u8).max(1));
+                    }
                     return Ok(code as u8);
                 }
                 Some("stdin-request") => {

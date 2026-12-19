@@ -56,6 +56,14 @@ including cancellation after dispatch. Reads and the other platform remain
 available. Inspect the UI and restart the native backend and MCP session
 before resuming actions. MCP swipes require positive steps and default to 20.
 
+The Rust daemon prepares up to eight flows at once. A flow waiting for
+stdin leaves the device worker free. Check `daemon status --json` for the
+`preparing` count. The 30-second queue timer starts after validation.
+
+If stdout closes, the client still reads the daemon's final status and
+diagnostics. A successful command with lost output exits 1. A failed
+command keeps its original exit code. Check stderr before retrying.
+
 If you interrupt a flow or lose the daemon connection before the client
 finishes sending stdin, no steps can run. After the client sends the end of
 input, the outcome can be uncertain. Check the device before retrying.

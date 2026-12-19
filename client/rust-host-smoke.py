@@ -166,12 +166,12 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             assert help_result.returncode == 0 and b"--timeout" in help_result.stdout, help_result
             assert cli(*mode, "flow", "-p", "ios", "--step", "--help").returncode == 2
             assert cli(*mode, "flow", "-p", "ios", "--step", "press_back").returncode == 5
-        def closed_stdout(*args):
+        def closed_stdout(*args, standalone=True):
             reader, writer = os.pipe()
             os.close(reader)
             with os.fdopen(writer, "wb") as output:
                 return subprocess.run(
-                    [binary, "--standalone", *args], env=env, cwd=root,
+                    [binary, *(["--standalone"] if standalone else []), *args], env=env, cwd=root,
                     stdout=output, stderr=subprocess.PIPE, timeout=10,
                 )
 
@@ -420,9 +420,14 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         ) as waiting:
             deadline = time.monotonic() + 5
-            while not json.loads(cli("daemon", "status", "--json").stdout)["active"]:
+            while True:
+                state = json.loads(cli("daemon", "status", "--json").stdout)
+                if state.get("preparing") or state["active"]:
+                    break
                 assert time.monotonic() < deadline
-            time.sleep(0.15)
+            assert not state["active"] and state["queued"] == 0, state
+            assert cli("get_device_info", "-p", "ios", "--json").returncode == 0
+            assert waiting.poll() is None
             waiting.send_signal(signal.SIGINT)
             waiting.wait(timeout=5)
             message = waiting.stderr.read()
@@ -440,6 +445,9 @@ echo '{"devices":{}}'
 """)
         missing = cli(*flow_args, "--step", "press_home")
         assert missing.returncode == 4 and json.loads(missing.stdout)["exitCode"] == 4, missing
+        rejected = closed_stdout(*flow_args, "--step", "press_home", standalone=False)
+        assert rejected.returncode == 4 and b"none available" in rejected.stderr, rejected
+        assert b"uncertain" not in rejected.stderr and b"do not replay" not in rejected.stderr, rejected
         # Once the daemon starts discovery it has received EOF.
         inventory.write_text("#!/bin/sh\n: > admitted\n/bin/sleep 3\n" + original)
         with subprocess.Popen(
@@ -458,6 +466,14 @@ echo '{"devices":{}}'
             assert submitted.returncode != 0 and b"do not replay" in message, message
         inventory.write_text(original)
         assert len(ios.actions) == before
+        confirmed = closed_stdout(*flow_args, "--step", "press_home", standalone=False)
+        assert confirmed.returncode == 1 and b"do not replay" in confirmed.stderr, confirmed
+        assert b"uncertain" not in confirmed.stderr and len(ios.actions) == before + 1, confirmed
+        ios.action_reply = [success, failure]
+        partial = closed_stdout(*flow_args, "--step", "press_home", "--step", "press_home", standalone=False)
+        assert partial.returncode == 1 and b"returned failure" in partial.stderr, partial
+        assert b"do not replay" in partial.stderr and b"uncertain" not in partial.stderr, partial
+        assert len(ios.actions) == before + 3
         for reply in (
             b'{"jsonrpc":"2.0","id":1,"result":{"success":false,"success":true}}',
             b'{"jsonrpc":"2.0","id":1,"result":{"success":true,"error":"a","error":"b"}}',

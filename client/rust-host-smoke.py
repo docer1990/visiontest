@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -310,6 +311,18 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         os.mkfifo(root / "pipe")
         flow_args = ("flow", "-p", "ios", "--json")
         assert cli(*flow_args, "--file", "pipe").returncode == 2
+        with subprocess.Popen(
+            [binary, *flow_args, "--stdin"], env=env, cwd=root, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as waiting:
+            deadline = time.monotonic() + 5
+            while not json.loads(cli("daemon", "status", "--json").stdout)["active"]:
+                assert time.monotonic() < deadline
+            time.sleep(0.15)
+            waiting.send_signal(signal.SIGINT)
+            waiting.wait(timeout=5)
+            message = waiting.stderr.read()
+            assert waiting.returncode != 0 and b"Interrupted" in message and b"uncertain" not in message, message
         oversized = cli(*flow_args, "--stdin", input_data=b"x" * (8388608 + 1))
         assert oversized.returncode == 2 and b"uncertain" not in oversized.stderr, oversized
         assert cli(*flow_args, "--stdin", input_data=b"press_home\n" * 4097).returncode == 2
@@ -323,10 +336,26 @@ echo '{"devices":{}}'
 """)
         missing = cli(*flow_args, "--step", "press_home")
         assert missing.returncode == 4 and json.loads(missing.stdout)["exitCode"] == 4, missing
+        # Once the daemon starts discovery it has received EOF.
+        inventory.write_text("#!/bin/sh\n: > admitted\n/bin/sleep 3\n" + original)
+        with subprocess.Popen(
+            [binary, *flow_args, "--stdin"], env=env, cwd=root, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as submitted:
+            submitted.stdin.write(b"press_home\n")
+            submitted.stdin.close()
+            deadline = time.monotonic() + 5
+            while not (root / "admitted").exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            submitted.send_signal(signal.SIGINT)
+            submitted.wait(timeout=5)
+            message = submitted.stderr.read()
+            assert submitted.returncode != 0 and b"do not replay" in message, message
         inventory.write_text(original)
         assert len(ios.actions) == before
-        ios.action_reply = None
         for mode in ((), ("--standalone",)):
+            ios.action_reply = None if mode else {"id": 2, "result": {"success": True}}
             before = len(ios.actions)
             flow = (*mode, "flow", "-p", "ios", "--step", "tap_by_coordinates 100 200")
             invalid_flow = cli(*flow, "--step", "tap_by_coordinates invalid 400", "--json")

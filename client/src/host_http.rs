@@ -63,11 +63,17 @@ impl fmt::Display for HttpError {
             Self::Transport { source, .. } => {
                 write!(formatter, "Automation HTTP transport failed: {source}")
             }
-            Self::Status { code, body } => write!(
-                formatter,
-                "HTTP error: {code} - {}",
-                String::from_utf8_lossy(body)
-            ),
+            Self::Status { code, body } => {
+                // Bound bytes before lossy decoding, then cap the expanded UTF-8 detail.
+                const LIMIT: usize = 4096;
+                let detail = String::from_utf8_lossy(&body[..body.len().min(LIMIT)]);
+                let end = detail.floor_char_boundary(LIMIT);
+                write!(formatter, "HTTP error: {code} - {}", &detail[..end])?;
+                if body.len() > LIMIT || end < detail.len() {
+                    formatter.write_str("…")?;
+                }
+                Ok(())
+            }
             Self::Deadline { .. } => formatter.write_str("Automation HTTP deadline exceeded"),
             Self::Cancelled { .. } => formatter.write_str("Automation HTTP request cancelled"),
             Self::BodyTooLarge => formatter.write_str("Automation HTTP response exceeds 64 MiB"),

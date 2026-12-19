@@ -50,3 +50,11 @@ defines the shipped tool set. These are the comparison inventories for the port.
   Before releasing the execution slot, the daemon fences the affected platform
   for both commands and flows. Reads and other platforms remain available.
   Status exposes `fenced`. Recovery requires restarting the backend and daemon.
+- Only JSON-RPC 2.0 action replies with the matching numeric request ID
+  confirm a result or RPC error. Android may echo ID 1 as 1.0. HTTP error
+  details are bounded before appending the no-replay warning.
+- Idle shutdown is disabled while either platform is fenced. Explicit stop
+  remains available. Interrupting pending stdin before its EOF frame cancels
+  locally. Once EOF is sent, interruption retains the uncertainty warning.
+- MCP tap and swipe schemas declare integer coordinates and swipe steps.
+  Directional swipes advertise direction, distance and speed choices.

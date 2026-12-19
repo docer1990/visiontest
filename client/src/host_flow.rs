@@ -652,17 +652,50 @@ mod tests {
     }
 
     #[test]
+    fn regression_only_matching_action_replies_confirm_dispatch() {
+        for raw in [
+            r#"{"jsonrpc":"1.0","id":1,"result":{"success":true}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"success":true}}"#,
+            r#"{"jsonrpc":"2.0","id":"1","error":{"code":-1,"message":"bad"}}"#,
+            r#"{"jsonrpc":"2.0","id":1.00000000000000001,"result":{"success":true}}"#,
+            r#"{"result":{"success":true}}"#,
+        ] {
+            assert!(
+                classify_response(raw.as_bytes())
+                    .err()
+                    .is_some_and(|f| f.uncertain),
+                "{raw}"
+            );
+        }
+        assert!(
+            classify_response(br#"{"jsonrpc":"2.0","id":1.0,"result":{"success":true}}"#).is_ok()
+        );
+    }
+
+    #[test]
+    fn regression_http_diagnostic_is_bounded() {
+        let error = HttpError::Status {
+            code: 503,
+            body: vec![0xff; 65536],
+        };
+        assert!(error.to_string().len() < 8192);
+    }
+
+    #[test]
     fn confirmed_errors_and_malformed_action_responses_remain_distinct() {
         for (raw, expected) in [
             (
-                r#"{"result":{"success":false,"error":"outside viewport"}}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":{"success":false,"error":"outside viewport"}}"#,
                 false,
             ),
             (
-                r#"{"error":{"code":-32000,"message":"outside viewport"}}"#,
+                r#"{"jsonrpc":"2.0","id":1.0,"error":{"code":-32000,"message":"outside viewport"}}"#,
                 false,
             ),
-            (r#"{"result":{"success":"false"}}"#, true),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"result":{"success":"false"}}"#,
+                true,
+            ),
         ] {
             let result = classify_response(raw.as_bytes()).err().unwrap();
             assert_eq!(result.uncertain, expected, "{raw}");

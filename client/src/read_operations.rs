@@ -45,8 +45,10 @@ pub fn device_info(platform: Platform, response: &[u8]) -> Result<RpcOutcome> {
 }
 
 pub fn parse_automation_response(response: &[u8]) -> Result<RpcOutcome> {
-    let mut body: Map<String, Value> =
-        serde_json::from_slice(response).context("Malformed automation response")?;
+    parse_outcome(serde_json::from_slice(response).context("Malformed automation response")?)
+}
+
+pub(crate) fn parse_outcome(mut body: Map<String, Value>) -> Result<RpcOutcome> {
     if let Some(error) = body.remove("error").filter(|error| !error.is_null()) {
         ensure!(
             !body.contains_key("result")

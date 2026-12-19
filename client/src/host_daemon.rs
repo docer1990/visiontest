@@ -163,7 +163,7 @@ impl Host<'_> {
             request.cancel();
         }
         let idle = state.active.is_none() && state.queued.is_empty();
-        if idle && now.duration_since(state.last_activity) >= IDLE {
+        if idle && !self.fences.any() && now.duration_since(state.last_activity) >= IDLE {
             state.stop_at.get_or_insert(now);
         }
         interrupted
@@ -522,6 +522,19 @@ fn respond(
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn regression_idle_shutdown_preserves_fences_until_explicit_stop() {
+        let host = test_host("test");
+        host.state.lock().unwrap().last_activity = Instant::now() - IDLE;
+        host.fences.ios.store(true, Ordering::Release);
+        assert!(!host.should_close(false));
+        host.state.lock().unwrap().stop_at = Some(Instant::now());
+        assert!(host.should_close(false));
+        let fresh = test_host("test");
+        fresh.state.lock().unwrap().last_activity = Instant::now() - IDLE;
+        assert!(fresh.should_close(false));
+    }
 
     fn test_host(build: &str) -> Host<'_> {
         Host {

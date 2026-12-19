@@ -9,7 +9,9 @@ use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use visiontest::actions::{Action, DIRECTIONS, KEY_ACTIONS, alert_action, key_params};
+use visiontest::actions::{
+    Action, DIRECTIONS, DISTANCES, KEY_ACTIONS, SPEEDS, alert_action, key_params,
+};
 use visiontest::host_cli::HostCommand;
 use visiontest::host_operations::{OperationFailure, execute_operation};
 use visiontest::read_operations::Platform;
@@ -513,12 +515,25 @@ fn action_schema(action: Action) -> Value {
     let mut schema = json!({"properties": {}, "type":"object"});
     if !action.coordinates().is_empty() {
         schema["required"] = json!(action.coordinates());
+        for &name in action.coordinates() {
+            schema["properties"][name] = json!({"type":"integer"});
+        }
     }
     if action.app_scoped() {
         schema["properties"]["bundleId"] = json!({"type": "string"});
     }
     match action {
-        Action::SwipeDirection => schema["required"] = json!(["direction"]),
+        Action::Swipe => {
+            schema["properties"]["steps"] = json!({"type":"integer","default":20});
+        }
+        Action::SwipeDirection => {
+            schema["required"] = json!(["direction"]);
+            schema["properties"]["direction"] = json!({"type":"string","enum":DIRECTIONS});
+            schema["properties"]["distance"] =
+                json!({"type":"string","enum":DISTANCES,"default":"medium"});
+            schema["properties"]["speed"] =
+                json!({"type":"string","enum":SPEEDS,"default":"normal"});
+        }
         Action::PressKey => {
             schema["properties"]["action"] = json!({"type":"string", "enum":KEY_ACTIONS});
             schema["properties"]["keyCode"] =
@@ -888,6 +903,36 @@ const TOOLS: [Tool; 19] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regression_action_schemas_describe_required_inputs_and_options() {
+        for action in [Action::Tap, Action::Swipe, Action::SwipeDirection] {
+            let schema = action_schema(action);
+            for name in schema["required"].as_array().unwrap() {
+                let key = name.as_str().unwrap();
+                assert_eq!(
+                    schema["properties"][key]["type"],
+                    if key == "direction" {
+                        "string"
+                    } else {
+                        "integer"
+                    }
+                );
+            }
+        }
+        assert_eq!(
+            action_schema(Action::Swipe)["properties"]["steps"]["type"],
+            "integer"
+        );
+        let schema = action_schema(Action::SwipeDirection);
+        for (key, values) in [
+            ("direction", json!(DIRECTIONS)),
+            ("distance", json!(DISTANCES)),
+            ("speed", json!(SPEEDS)),
+        ] {
+            assert_eq!(schema["properties"][key]["enum"], values);
+        }
+    }
     use std::io::Cursor;
 
     fn run(

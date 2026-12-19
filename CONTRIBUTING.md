@@ -35,9 +35,14 @@ and marks results that exceed the shared 48 MiB result budget as omitted.
 
 If an action loses its reply or receives an invalid response, inspect the UI
 before retrying. The daemon blocks further actions on that platform while
-allowing reads. Check `visiontest daemon status --json` for `fenced`. Restart
+allowing reads. The daemon stays running while any platform is fenced, even
+after the usual idle timeout. Check `visiontest daemon status --json` for `fenced`. Restart
 the native backend and stop the daemon with `visiontest daemon stop` before
 issuing another action.
+
+Ctrl-C while the daemon is still waiting for flow input cancels the request
+locally. After the client sends the end of input, an interruption can leave
+the outcome uncertain. Check the device before retrying.
 
 With a paired executable, pass the path to its JAR as a second argument to
 also verify that the experimental client rejects execution against a live

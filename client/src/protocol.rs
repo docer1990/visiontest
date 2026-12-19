@@ -73,6 +73,10 @@ impl<'a> Connection<'a> {
             if let Ok(cancel) = encode(&json!({"kind": "cancel", "requestId": id})) {
                 let _ = self.write(&cancel, Instant::now() + Duration::from_millis(150), false);
             }
+            if error.is::<InputCancelled>() {
+                eprintln!("{error}");
+                return Ok(1);
+            }
             if error.is::<LocalInputError>() {
                 eprintln!("{error:#}");
                 return Ok(2);
@@ -91,30 +95,40 @@ impl<'a> Connection<'a> {
         let mut requested = false;
         let mut input: Option<(mpsc::Receiver<Result<Vec<u8>>>, Instant)> = None;
         loop {
-            let frame = self.receive(deadline, || {
-                if let Some(progress) = &mut progress {
-                    progress.tick();
-                }
-                let Some((receiver, expiry)) = &input else {
-                    return Ok(());
-                };
-                if Instant::now() >= *expiry {
-                    return Err(
-                        anyhow::anyhow!("Timed out reading daemon stdin").context(LocalInputError)
-                    );
-                }
-                match receiver.try_recv() {
-                    Ok(bytes) => {
-                        self.send_input(id, bytes.context(LocalInputError)?, deadline)?;
-                        input = None;
+            let frame = self
+                .receive(deadline, || {
+                    if let Some(progress) = &mut progress {
+                        progress.tick();
                     }
-                    Err(TryRecvError::Empty) => (),
-                    Err(TryRecvError::Disconnected) => {
-                        return Err(anyhow::anyhow!("Reader disconnected").context(LocalInputError));
+                    let Some((receiver, expiry)) = &input else {
+                        return Ok(());
+                    };
+                    if Instant::now() >= *expiry {
+                        return Err(anyhow::anyhow!("Timed out reading daemon stdin")
+                            .context(LocalInputError));
                     }
-                }
-                Ok(())
-            })?;
+                    match receiver.try_recv() {
+                        Ok(bytes) => {
+                            self.send_input(id, bytes.context(LocalInputError)?, deadline)?;
+                            input = None;
+                        }
+                        Err(TryRecvError::Empty) => (),
+                        Err(TryRecvError::Disconnected) => {
+                            return Err(
+                                anyhow::anyhow!("Reader disconnected").context(LocalInputError)
+                            );
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(|error| {
+                    // Input is cleared only after the complete EOF frame has been written.
+                    if input.is_some() && self.interrupted.load(Ordering::Relaxed) {
+                        error.context(InputCancelled)
+                    } else {
+                        error
+                    }
+                })?;
             ensure!(
                 frame["requestId"] == id,
                 "Daemon response request identity mismatch"
@@ -291,6 +305,14 @@ pub(crate) fn read_stdin() -> Result<mpsc::Receiver<Result<Vec<u8>>>> {
             let _ = sender.send(result);
         })?;
     Ok(receiver)
+}
+
+#[derive(Debug)]
+struct InputCancelled;
+impl std::fmt::Display for InputCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Interrupted while reading daemon stdin")
+    }
 }
 
 #[derive(Debug)]

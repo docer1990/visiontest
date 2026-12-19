@@ -1,6 +1,8 @@
-use crate::read_operations::{Platform, RpcOutcome, parse_automation_response};
-use anyhow::{Result, ensure};
-use serde_json::{Value, json};
+use crate::read_operations::{Platform, RpcOutcome, parse_outcome};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Map, Value, json};
+
+const ACTION_ID: u64 = 1;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
@@ -58,7 +60,7 @@ impl Action {
             Self::DismissKeyboard => "ui.dismissKeyboard",
             Self::HandleAlert => "ui.handleAlert",
         };
-        json!({"jsonrpc": "2.0", "method": method, "params": params, "id": 1})
+        json!({"jsonrpc": "2.0", "method": method, "params": params, "id": ACTION_ID})
     }
 
     pub fn coordinates(self) -> &'static [&'static str] {
@@ -114,7 +116,23 @@ pub fn render_action_json(raw: &[u8]) -> Result<String> {
 }
 
 pub fn action_response(raw: &[u8]) -> Result<RpcOutcome> {
-    let outcome = parse_automation_response(raw)?;
+    let body: Map<String, Value> =
+        serde_json::from_slice(raw).context("Malformed automation response")?;
+    ensure!(
+        body.get("jsonrpc") == Some(&json!("2.0")),
+        "Invalid JSON-RPC version"
+    );
+    // Android may echo the integer as 1.0. Avoid rounding unrelated IDs through f64.
+    let id = body
+        .get("id")
+        .and_then(Value::as_number)
+        .context("Missing or invalid JSON-RPC action ID")?;
+    let encoded = id.to_string();
+    ensure!(
+        encoded == ACTION_ID.to_string() || encoded == format!("{ACTION_ID}.0"),
+        "Mismatched JSON-RPC action ID"
+    );
+    let outcome = parse_outcome(body)?;
     if let RpcOutcome::Result(value) = &outcome {
         ensure!(
             value["success"].is_boolean(),

@@ -70,7 +70,7 @@ fn dispatch(
             uncertain: false,
         };
         let mut flow = host_flow::parse(&args).map_err(usage)?;
-        flow.prepare(cwd, read_input).map_err(usage)?;
+        flow.prepare(cwd, cancelled, read_input).map_err(usage)?;
         Prepared::Flow(flow)
     } else {
         Prepared::Command(parse_command(&args).map_err(|error| OperationFailure {

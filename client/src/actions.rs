@@ -1,5 +1,6 @@
 use crate::read_operations::{Platform, RpcOutcome, parse_outcome};
 use anyhow::{Context, Result, ensure};
+use serde::de::{Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value, json};
 
 const ACTION_ID: u64 = 1;
@@ -115,9 +116,38 @@ pub fn render_action_json(raw: &[u8]) -> Result<String> {
     Ok(output.to_string())
 }
 
+// Inspect envelope keys before a JSON map can overwrite earlier values.
+struct ActionEnvelope;
+
+impl<'de> Visitor<'de> for ActionEnvelope {
+    type Value = Map<String, Value>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON-RPC action response")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
+        let mut body = Map::new();
+        while let Some(key) = fields.next_key::<String>()? {
+            if matches!(key.as_str(), "jsonrpc" | "id" | "result" | "error")
+                && body.contains_key(&key)
+            {
+                return Err(serde::de::Error::custom(format!(
+                    "Duplicate JSON-RPC field {key}"
+                )));
+            }
+            body.insert(key, fields.next_value()?);
+        }
+        Ok(body)
+    }
+}
+
 pub fn action_response(raw: &[u8]) -> Result<RpcOutcome> {
-    let body: Map<String, Value> =
-        serde_json::from_slice(raw).context("Malformed automation response")?;
+    let mut decoder = serde_json::Deserializer::from_slice(raw);
+    let body = decoder
+        .deserialize_map(ActionEnvelope)
+        .context("Malformed automation response")?;
+    decoder.end().context("Malformed automation response")?;
     ensure!(
         body.get("jsonrpc") == Some(&json!("2.0")),
         "Invalid JSON-RPC version"

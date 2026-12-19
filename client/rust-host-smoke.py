@@ -24,7 +24,7 @@ class Backend(http.server.BaseHTTPRequestHandler):
         pass
 
     def send_json(self, payload, *, pad_to=0):
-        body = json.dumps(payload).encode().ljust(pad_to)
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode().ljust(pad_to)
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -49,6 +49,9 @@ class Backend(http.server.BaseHTTPRequestHandler):
             self.server.actions.append((method, request["params"]))
             if self.server.action_reply is None:
                 self.close_connection = True
+                return
+            if isinstance(self.server.action_reply, bytes):
+                self.send_json(self.server.action_reply)
                 return
             self.send_json(
                 {"jsonrpc": "2.0", "id": request["id"], **self.server.action_reply},
@@ -119,6 +122,15 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             assert help_result.returncode == 0 and b"--timeout" in help_result.stdout, help_result
             assert cli(*mode, "flow", "-p", "ios", "--step", "--help").returncode == 2
             assert cli(*mode, "flow", "-p", "ios", "--step", "press_back").returncode == 5
+        def closed_stdout(*args):
+            reader, writer = os.pipe()
+            os.close(reader)
+            with os.fdopen(writer, "wb") as output:
+                return subprocess.run(
+                    [binary, "--standalone", *args], env=env, cwd=root,
+                    stdout=output, stderr=subprocess.PIPE, timeout=10,
+                )
+
         invalid = cli("get_device_info")
         assert invalid.returncode == 2, invalid
         assert not (root / "daemon").exists()
@@ -275,6 +287,12 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         assert android.actions[before:] == [("device.pressBack", {})]
         assert not json.loads(cli("daemon", "status", "--json").stdout)["fenced"]
 
+        for args in [("press_home",), ("flow", "--step", "press_home")]:
+            before = len(android.actions)
+            broken = closed_stdout(*args, "-p", "android", "--json")
+            assert broken.returncode == 1 and b"do not replay" in broken.stderr, broken
+            assert b"panicked" not in broken.stderr and b"uncertain" not in broken.stderr, broken
+            assert android.actions[before:] == [("device.pressHome", {})]
         android.action_reply = {"result": {"success": False, "error": "returned failure"}}
         result = cli("press_back", "-p", "android", "--json")
         assert result.returncode == 0 and json.loads(result.stdout)["success"] is False, result
@@ -373,6 +391,16 @@ echo '{"devices":{}}'
             assert submitted.returncode != 0 and b"do not replay" in message, message
         inventory.write_text(original)
         assert len(ios.actions) == before
+        for reply in (
+            b'{"jsonrpc":"2.0","id":2,"id":1,"result":{"success":true}}',
+            b'{"jsonrpc":"2.0","id":1,"result":{"success":false},"result":{"success":true}}',
+        ):
+            ios.action_reply = reply
+            before = len(ios.actions)
+            duplicate = cli("--standalone", *flow_args, "--step", "press_home", "--step", "press_home")
+            assert duplicate.returncode == 1 and b"do not replay" in duplicate.stderr, duplicate
+            assert [step["status"] for step in json.loads(duplicate.stdout)["steps"]] == ["uncertain", "skipped"]
+            assert ios.actions[before:] == [("device.pressHome", {})]
         for mode in ((), ("--standalone",)):
             ios.action_reply = None if mode else {"id": 2, "result": {"success": True}}
             before = len(ios.actions)
@@ -394,6 +422,11 @@ echo '{"devices":{}}'
         interrupted = cli("--standalone", "press_home", "-p", "ios", "--json")
         assert interrupted.returncode == 1 and b"action outcome is uncertain" in interrupted.stderr, interrupted
         assert ios.actions[before:] == [("device.pressHome", {})], ios.actions
+
+        before = len(ios.actions)
+        broken = closed_stdout("flow", "-p", "ios", "--step", "press_home", "--step", "press_home", "--json")
+        assert broken.returncode == 1 and b"action outcome is uncertain, do not replay" in broken.stderr, broken
+        assert ios.actions[before:] == [("device.pressHome", {})]
 
         status = cli("daemon", "status", "--json")
         assert status.returncode == 0 and json.loads(status.stdout)["running"], status

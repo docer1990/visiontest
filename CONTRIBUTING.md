@@ -29,8 +29,11 @@ and `visiontest flow --help` for input and timeout options. The installed
 runtime still uses the bundled JAR by default.
 
 The experimental host accepts up to 4,096 actions per flow. Use `--file` for
-regular files and `--stdin` for pipes. Both inputs have an 8 MiB limit. Target
-discovery counts towards `--timeout`. The report reserves space for diagnostics
+regular files and `--stdin` for pipes. Both inputs have an 8 MiB limit.
+The host waits up to five seconds for a file before failing preflight.
+A stalled filesystem read may continue in the background. If both reader
+slots are occupied, use `--stdin` or retry after the filesystem recovers.
+Target discovery counts towards `--timeout`. The report reserves space for diagnostics
 and marks results that exceed the shared 48 MiB result budget as omitted.
 
 If an action loses its reply or receives an invalid response, inspect the UI
@@ -42,7 +45,9 @@ issuing another action.
 
 If the daemon receives an action reply that exceeds its 64 MiB output limit
 including the final newline, the CLI exits with code 1 and warns against
-replaying the action. Inspect the UI to check the effect.
+replaying the action. Inspect the UI to check the effect. In standalone
+mode a closed output pipe also yields exit 1. Check stderr for the action
+diagnostic before deciding what to do next.
 
 The experimental MCP server also blocks further actions on the affected
 platform for the rest of the session if an action has an uncertain outcome,

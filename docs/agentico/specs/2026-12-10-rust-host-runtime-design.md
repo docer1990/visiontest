@@ -52,7 +52,9 @@ defines the shipped tool set. These are the comparison inventories for the port.
   Status exposes `fenced`. Recovery requires restarting the backend and daemon.
 - Only JSON-RPC 2.0 action replies with the matching numeric request ID
   and exactly one of `result` or `error` confirm an outcome. A null field
-  still counts as present. Android may echo ID 1 as 1.0. HTTP error
+  still counts as present. Duplicate top-level `jsonrpc`, `id`, `result`
+  or `error` fields invalidate the reply even when their values agree.
+  Android may echo ID 1 as 1.0. HTTP error
   details are bounded before appending the no-replay warning.
 - Idle shutdown is disabled while either platform is fenced. Explicit stop
   remains available. For a Rust host stdin flow, interruption or
@@ -69,3 +71,10 @@ defines the shipped tool set. These are the comparison inventories for the port.
   validated action reply cannot fit, return exit 1 with empty stdout and a
   warning that the reply was received and the action must not be replayed.
   This output failure alone does not fence the platform.
+- File input runs outside the execution worker. Both modes bound the wait
+  for opening and reading a file to five seconds and honor cancellation.
+  At most two readers per process may be outstanding. A timeout or busy
+  reader pool fails preflight before target discovery. Late data is discarded.
+- Standalone output failures exit 1 without a panic. Preserve flow diagnostics
+  on stderr, including uncertainty warnings. If an action reply was received
+  but could not be printed, warn against replaying it to recover the output.

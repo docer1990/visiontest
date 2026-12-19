@@ -11,7 +11,7 @@ use protocol::{Connection, valid_build};
 use runtime::Runtime;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -346,6 +346,17 @@ fn execution_request(arguments: Vec<String>) -> Result<Value> {
     }))
 }
 
+fn write_standalone_output(output: &str, confirmed_action: bool) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(output.as_bytes()).and_then(|()| stdout.flush()).context(
+        if confirmed_action {
+            "Action reply received but stdout failed. Please do not replay the action to recover the output"
+        } else {
+            "Cannot write standalone output"
+        }
+    )
+}
+
 fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
     use sha2::{Digest, Sha256};
     let version = if VERSION.trim().is_empty() {
@@ -403,11 +414,17 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
             }
         };
         let cwd = env::current_dir()?;
+        let action = command.is_action();
         return Ok(
             match host_dispatch::run_operation(command, &cwd, &interrupted) {
-                Ok(output) => {
-                    println!("{output}");
-                    0
+                Ok(mut output) => {
+                    output.push('\n');
+                    if let Err(error) = write_standalone_output(&output, action) {
+                        writeln!(io::stderr().lock(), "{error:#}")?;
+                        1
+                    } else {
+                        0
+                    }
                 }
                 Err(error) => {
                     eprintln!("{}", error.message);

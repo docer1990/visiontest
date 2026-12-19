@@ -5,7 +5,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 use visiontest::actions::action_response;
@@ -16,6 +16,7 @@ use visiontest::read_operations::{Platform, RpcOutcome};
 
 const STEP_BUDGET: Duration = Duration::from_secs(35);
 const FLOW_BUDGET: Duration = Duration::from_secs(120);
+const FILE_READ_BUDGET: Duration = Duration::from_secs(5);
 const HEALTH_BUDGET: Duration = Duration::from_secs(5);
 
 const MAX_STEPS: usize = 4096;
@@ -113,11 +114,19 @@ impl Flow {
         matches!(self.input, Input::Stdin)
     }
 
-    pub fn prepare(&mut self, cwd: &Path, read: &mut dyn FnMut() -> Result<Vec<u8>>) -> Result<()> {
+    pub fn prepare(
+        &mut self,
+        cwd: &Path,
+        cancelled: &AtomicBool,
+        read: &mut dyn FnMut() -> Result<Vec<u8>>,
+    ) -> Result<()> {
         let bytes = match &self.input {
             Input::Inline(_) => return Ok(()),
-            Input::File(file) => read_flow_file(cwd, file)
-                .with_context(|| format!("Cannot read flow file: {file}"))?,
+            Input::File(file) => {
+                let path = cwd.join(file);
+                load_file(cancelled, FILE_READ_BUDGET, move || read_flow_file(&path))
+                    .with_context(|| format!("Cannot read flow file: {file}"))?
+            }
             Input::Stdin => read()?,
         };
         let text = std::str::from_utf8(&bytes).context("Flow input must be UTF-8")?;
@@ -171,12 +180,67 @@ impl Flow {
     }
 }
 
-fn read_flow_file(cwd: &Path, file: &str) -> Result<Vec<u8>> {
+fn load_file(
+    cancelled: &AtomicBool,
+    timeout: Duration,
+    read: impl FnOnce() -> Result<Vec<u8>> + Send + 'static,
+) -> Result<Vec<u8>> {
+    // A blocked filesystem syscall may outlive its request. Bound detached
+    // readers and never join them on the daemon worker or during shutdown.
+    static READERS: AtomicUsize = AtomicUsize::new(0);
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            READERS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    ensure!(
+        !cancelled.load(Ordering::Acquire),
+        "Flow file read cancelled"
+    );
+    let active = READERS.fetch_add(1, Ordering::Relaxed);
+    let slot = Slot;
+    ensure!(
+        active < 2,
+        "Flow file readers busy. Use --stdin or retry later"
+    );
+    let deadline = Instant::now() + timeout;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("visiontest-flow-file".into())
+        .spawn(move || {
+            let result = read();
+            drop(slot);
+            let _ = sender.send(result);
+        })?;
+    loop {
+        ensure!(
+            !cancelled.load(Ordering::Acquire),
+            "Flow file read cancelled"
+        );
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "Timed out reading flow file");
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(bytes) => {
+                ensure!(
+                    !cancelled.load(Ordering::Acquire),
+                    "Flow file read cancelled"
+                );
+                ensure!(Instant::now() < deadline, "Timed out reading flow file");
+                return bytes;
+            }
+            Err(RecvTimeoutError::Timeout) => (),
+            Err(RecvTimeoutError::Disconnected) => bail!("Flow file reader stopped"),
+        }
+    }
+}
+
+fn read_flow_file(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let input = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(cwd.join(file))?;
+        .open(path)?;
     ensure!(
         input.metadata()?.is_file(),
         "Expected a regular flow file; use --stdin for streams"
@@ -188,7 +252,7 @@ fn read_flow_file(cwd: &Path, file: &str) -> Result<Vec<u8>> {
 
 pub fn run_standalone(args: &[String], cancelled: &AtomicBool) -> Result<u8> {
     let (code, stdout, stderr) = match parse(args) {
-        Ok(mut flow) => match flow.prepare(&std::env::current_dir()?, &mut || {
+        Ok(mut flow) => match flow.prepare(&std::env::current_dir()?, cancelled, &mut || {
             read_standalone_input(cancelled)
         }) {
             Ok(()) => {
@@ -199,9 +263,13 @@ pub fn run_standalone(args: &[String], cancelled: &AtomicBool) -> Result<u8> {
         },
         Err(error) => (preflight_code(&error), String::new(), format!("{error:#}")),
     };
-    io::stdout().lock().write_all(stdout.as_bytes())?;
+    let written = crate::write_standalone_output(&stdout, code == 0);
     if !stderr.is_empty() {
         writeln!(io::stderr().lock(), "{stderr}")?;
+    }
+    if let Err(error) = written {
+        writeln!(io::stderr().lock(), "{error:#}")?;
+        return Ok(1);
     }
     Ok(code)
 }
@@ -562,6 +630,33 @@ mod tests {
     }
 
     #[test]
+    fn stalled_file_does_not_hold_worker_after_timeout_or_cancellation() {
+        for cancel in [false, true] {
+            let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+            let signal = cancelled.clone();
+            let (release, stalled) = std::sync::mpsc::channel::<()>();
+            let timeout = if cancel {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(50)
+            };
+            let started = Instant::now();
+            let result = load_file(&cancelled, timeout, move || {
+                signal.store(cancel, Ordering::Release);
+                let _ = stalled.recv_timeout(Duration::from_secs(2));
+                Ok(vec![])
+            });
+            drop(release);
+            assert!(started.elapsed() < Duration::from_secs(1));
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.contains(if cancel { "cancelled" } else { "Timed out" }),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
     fn report_budget_preserves_space_for_diagnostics() {
         let mut budget = 5;
         assert_eq!(bounded_result(json!("abc"), &mut budget), json!("abc"));
@@ -660,6 +755,10 @@ mod tests {
         for raw in [
             r#"{"jsonrpc":"2.0","id":1,"result":{"success":true},"error":null}"#,
             r#"{"jsonrpc":"2.0","id":1,"result":null,"error":{"code":-1,"message":"bad"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"id":1,"result":{"success":true}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"success":false},"result":{"success":true}}"#,
+            r#"{"jsonrpc":"1.0","jsonrpc":"2.0","id":1,"result":{"success":true}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":null,"error":{"code":-1,"message":"bad"}}"#,
             r#"{"jsonrpc":"1.0","id":1,"result":{"success":true}}"#,
             r#"{"jsonrpc":"2.0","id":2,"result":{"success":true}}"#,
             r#"{"jsonrpc":"2.0","id":"1","error":{"code":-1,"message":"bad"}}"#,

@@ -378,9 +378,7 @@ impl Host<'_> {
                 thread::sleep(POLL);
                 continue;
             };
-            if !request.cancelled.load(Ordering::Relaxed) {
-                let _ = self.execute(&request, job, execute);
-            }
+            let _ = self.execute(&request, job, execute);
             let _ = request.socket.shutdown(Shutdown::Both);
             let mut state = self.state.lock().unwrap();
             state.active = None;
@@ -389,6 +387,10 @@ impl Host<'_> {
     }
 
     fn execute(&self, request: &Request, job: Job, execute: &Execute<'_>) -> Result<()> {
+        // The control handler may still be waiting to process a queued cancel or EOF.
+        if request.cancelled.load(Ordering::Relaxed) || control_pending(&request.socket)? {
+            return Ok(());
+        }
         let connection = Connection::new(request.socket.try_clone()?, &request.cancelled)?;
         if request.accepted.elapsed() >= QUEUE_AGE {
             return respond(
@@ -649,6 +651,43 @@ mod tests {
             assert!(host.should_close(false));
             Ok(())
         })
+    }
+
+    #[test]
+    fn queued_action_checks_socket_before_control_handler_runs() -> Result<()> {
+        let host = test_host("test");
+        for disconnect in [false, true] {
+            let (client, socket) = UnixStream::pair()?;
+            let mut message = request(json!({}));
+            message["arguments"] = json!(["press_home", "-p", "ios"]);
+            let job = host_dispatch::prepare(&message, &|| false, &mut || unreachable!())
+                .map_err(|error| anyhow::anyhow!(error.message))?;
+            let pending = Request {
+                id: "my-request".into(),
+                socket,
+                accepted: Instant::now(),
+                cancelled: AtomicBool::new(false),
+            };
+            let interrupted = AtomicBool::new(false);
+            let peer = Connection::new(client, &interrupted)?;
+            if disconnect {
+                drop(peer);
+            } else {
+                peer.send(&json!({"kind":"cancel","requestId":pending.id()}))?;
+            }
+            // The handler has not yet observed EOF or consumed the cancel frame.
+            let dispatched = AtomicBool::new(false);
+            let result = host.execute(&pending, job, &|_, _, _| {
+                dispatched.store(true, Ordering::Relaxed);
+                ExecutionOutput {
+                    streams: (0, String::new(), String::new()),
+                    received_reply: false,
+                }
+            });
+            assert!(!dispatched.load(Ordering::Relaxed));
+            result?;
+        }
+        Ok(())
     }
 
     #[test]

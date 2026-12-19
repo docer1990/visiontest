@@ -93,6 +93,10 @@ defines the shipped tool set. These are the comparison inventories for the port.
   slot even if the bounded filesystem reader is still running. After sending
   the complete stdin EOF frame the client starts a fresh two-hour response
   timeout. Missing and skipped results stay JSON null at any report size.
+  Each step accepts at most 64 tokens including the command. Reject the
+  next token during tokenization, counting quoted arguments as single tokens.
+  Before starting a queued job, check the control socket for cancellation
+  or disconnect even if the control handler has not yet signalled cancellation.
   Target discovery and all steps of each prepared flow remain serialized.
 - After local stdout failure, drain and validate the daemon stream through
   completion and forward stderr. Preserve nonzero exit codes or return 1

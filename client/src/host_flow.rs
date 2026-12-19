@@ -21,11 +21,12 @@ const FILE_READ_BUDGET: Duration = Duration::from_secs(5);
 const HEALTH_BUDGET: Duration = Duration::from_secs(5);
 
 const MAX_STEPS: usize = 4096;
+const MAX_STEP_TOKENS: usize = 64;
 pub const HELP: &str = "Usage: visiontest [--standalone] flow -p <android|ios> (--step COMMAND ... | --file PATH | --stdin) [--json]
   -p, --platform PLATFORM
   --step-timeout MS  Per step (default 35000)
   --timeout MS       Whole flow including target discovery (default 120000)
-  Up to 4096 actions. Use --file for regular files and --stdin for streams.";
+  Up to 4096 actions and 64 tokens per action. Use --file for regular files and --stdin for streams.";
 
 pub fn help_requested(args: &[String]) -> bool {
     let args = if args.first().is_some_and(|s| s == "--standalone") {
@@ -396,8 +397,12 @@ fn prepare_steps<'a>(
         .enumerate()
         .map(|(index, line)| {
             ensure!(index < MAX_STEPS, "Flow exceeds {MAX_STEPS} steps");
-            parse_step(platform, line)
-                .with_context(|| format!("Invalid flow step {}: {line}", index + 1))
+            parse_step(platform, line).with_context(|| {
+                // A rejected line can span the entire input. Keep diagnostics bounded.
+                let end = line.floor_char_boundary(256);
+                let suffix = if end < line.len() { "…" } else { "" };
+                format!("Invalid flow step {}: {}{suffix}", index + 1, &line[..end])
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     ensure!(!steps.is_empty(), "Flow must contain at least one step");
@@ -424,6 +429,12 @@ fn tokenize(line: &str) -> Result<Vec<String>> {
     let mut quote = None;
     let mut chars = line.chars();
     while let Some(ch) = chars.next() {
+        if token.is_none() && !ch.is_whitespace() {
+            ensure!(
+                tokens.len() < MAX_STEP_TOKENS,
+                "Flow step exceeds {MAX_STEP_TOKENS} tokens"
+            );
+        }
         match (quote, ch) {
             (state, '\\') if state != Some('\'') => {
                 let escaped = chars.next().context("Dangling escape in flow step")?;
@@ -665,6 +676,24 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn tokenizer_bounds_tokens_before_parsing_the_rest_of_a_step() {
+        let limit = "'' ".repeat(64);
+        assert_eq!(tokenize(&limit).unwrap().len(), 64);
+        for extra in ["x", "'' ", "a 'unterminated"] {
+            let error = tokenize(&format!("{limit}{extra}")).unwrap_err();
+            assert!(error.to_string().contains("64 tokens"), "{error}");
+        }
+        let oversized = "界 ".repeat(1024);
+        let Err(error) = prepare_steps(Platform::Ios, [oversized.as_str()]) else {
+            panic!("excessive tokens were accepted");
+        };
+        let diagnostic = format!("{error:#}");
+        assert!(diagnostic.len() < 512 && diagnostic.contains("…: Flow step exceeds 64 tokens"));
+        let label = "word ".repeat(100);
+        assert_eq!(tokenize(&format!("'{label}'")).unwrap(), [label]);
     }
 
     #[test]

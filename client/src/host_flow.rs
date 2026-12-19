@@ -118,7 +118,7 @@ impl Flow {
     pub fn prepare(
         &mut self,
         cwd: &Path,
-        cancelled: &AtomicBool,
+        cancelled: &dyn Fn() -> bool,
         read: &mut dyn FnMut() -> Result<Vec<u8>>,
     ) -> Result<()> {
         let bytes = match &self.input {
@@ -186,7 +186,7 @@ impl Flow {
 }
 
 fn load_file(
-    cancelled: &AtomicBool,
+    cancelled: &dyn Fn() -> bool,
     timeout: Duration,
     read: impl FnOnce() -> Result<Vec<u8>> + Send + 'static,
 ) -> Result<Vec<u8>> {
@@ -199,10 +199,7 @@ fn load_file(
             READERS.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    ensure!(
-        !cancelled.load(Ordering::Acquire),
-        "Flow file read cancelled"
-    );
+    ensure!(!cancelled(), "Flow file read cancelled");
     let active = READERS.fetch_add(1, Ordering::Relaxed);
     let slot = Slot;
     ensure!(
@@ -219,18 +216,12 @@ fn load_file(
             let _ = sender.send(result);
         })?;
     loop {
-        ensure!(
-            !cancelled.load(Ordering::Acquire),
-            "Flow file read cancelled"
-        );
+        ensure!(!cancelled(), "Flow file read cancelled");
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(!remaining.is_zero(), "Timed out reading flow file");
         match receiver.recv_timeout(remaining.min(Duration::from_millis(50))) {
             Ok(bytes) => {
-                ensure!(
-                    !cancelled.load(Ordering::Acquire),
-                    "Flow file read cancelled"
-                );
+                ensure!(!cancelled(), "Flow file read cancelled");
                 ensure!(Instant::now() < deadline, "Timed out reading flow file");
                 return bytes;
             }
@@ -258,9 +249,11 @@ fn read_flow_file(path: &Path) -> Result<Vec<u8>> {
 pub fn run_standalone(args: &[String], cancelled: &AtomicBool) -> Result<u8> {
     let mut received_reply = false;
     let (code, stdout, stderr) = match parse(args) {
-        Ok(mut flow) => match flow.prepare(&std::env::current_dir()?, cancelled, &mut || {
-            read_standalone_input(cancelled)
-        }) {
+        Ok(mut flow) => match flow.prepare(
+            &std::env::current_dir()?,
+            &|| cancelled.load(Ordering::Acquire),
+            &mut || read_standalone_input(cancelled),
+        ) {
             Ok(()) => {
                 let deadline = flow.deadline();
                 let output = flow.run(cancelled, deadline, Ok(()), || {});
@@ -533,6 +526,9 @@ fn execute(
 }
 
 fn bounded_result(result: Value, remaining: &mut usize) -> Value {
+    if result.is_null() {
+        return result;
+    }
     let size = result.to_string().len();
     if size > *remaining {
         json!({"omitted": "flow report size limit"})
@@ -644,8 +640,9 @@ mod tests {
     #[test]
     fn stalled_file_does_not_hold_worker_after_timeout_or_cancellation() {
         for cancel in [false, true] {
-            let cancelled = std::sync::Arc::new(AtomicBool::new(false));
-            let signal = cancelled.clone();
+            let closed = AtomicBool::new(false);
+            let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            let cancelled = || crate::host_daemon::file_cancelled(&closed, &server);
             let (release, stalled) = std::sync::mpsc::channel::<()>();
             let timeout = if cancel {
                 Duration::from_secs(5)
@@ -654,7 +651,9 @@ mod tests {
             };
             let started = Instant::now();
             let result = load_file(&cancelled, timeout, move || {
-                signal.store(cancel, Ordering::Release);
+                if cancel {
+                    drop(client);
+                }
                 let _ = stalled.recv_timeout(Duration::from_secs(2));
                 Ok(vec![])
             });
@@ -673,6 +672,7 @@ mod tests {
         let mut budget = 5;
         assert_eq!(bounded_result(json!("abc"), &mut budget), json!("abc"));
         assert_eq!(budget, 0);
+        assert_eq!(bounded_result(Value::Null, &mut budget), Value::Null);
         assert!(bounded_result(json!({"large":true}), &mut budget)["omitted"].is_string());
     }
 

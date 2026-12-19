@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
 pub const CONTROL: Duration = Duration::from_secs(15);
+const RESPONSE_BUDGET: Duration = Duration::from_secs(7200);
 pub const VERSION: u64 = 1;
 pub(crate) const FRAME: usize = 8 * 1024 * 1024;
 pub(crate) const CHUNK: usize = 64 * 1024;
@@ -106,7 +107,7 @@ impl<'a> Connection<'a> {
         show_progress: bool,
         awaiting_eof: &mut bool,
     ) -> Result<u8> {
-        let deadline = Instant::now() + Duration::from_secs(7200);
+        let mut deadline = Instant::now() + RESPONSE_BUDGET;
         let mut progress = show_progress.then(StartupProgress::new);
         let mut total = 0;
         // A failed local sink does not mean we lost the daemon reply.
@@ -115,7 +116,9 @@ impl<'a> Connection<'a> {
         let mut requested = false;
         let mut input: Option<(mpsc::Receiver<Result<Vec<u8>>>, Instant)> = None;
         loop {
-            let frame = self.receive(deadline, || {
+            // EOF can change the deadline while this same frame is being read.
+            let frame = self.receive_checked(|| {
+                ensure!(Instant::now() < deadline, "Daemon response timed out");
                 if let Some(progress) = &mut progress {
                     progress.tick();
                 }
@@ -129,7 +132,7 @@ impl<'a> Connection<'a> {
                 }
                 match receiver.try_recv() {
                     Ok(bytes) => {
-                        self.send_input(id, bytes.context(LocalInputError)?, deadline)?;
+                        self.send_input(id, bytes.context(LocalInputError)?, &mut deadline)?;
                         // A complete EOF frame permits dispatch even if the reply is lost.
                         *awaiting_eof = false;
                         input = None;
@@ -202,7 +205,7 @@ impl<'a> Connection<'a> {
         }
     }
 
-    fn send_input(&self, id: &str, bytes: Vec<u8>, deadline: Instant) -> Result<()> {
+    fn send_input(&self, id: &str, bytes: Vec<u8>, deadline: &mut Instant) -> Result<()> {
         let chunks = bytes
             .chunks(CHUNK)
             .map(|bytes| (bytes, false))
@@ -211,8 +214,9 @@ impl<'a> Connection<'a> {
             let frame = encode(&json!({
                 "kind": "input", "requestId": id, "data": STANDARD.encode(bytes), "eof": eof
             }))?;
-            self.write(&frame, deadline.min(Instant::now() + CONTROL), true)?;
+            self.write(&frame, (*deadline).min(Instant::now() + CONTROL), true)?;
         }
+        *deadline = Instant::now() + RESPONSE_BUDGET;
         Ok(())
     }
 
@@ -241,26 +245,27 @@ impl<'a> Connection<'a> {
         deadline: Instant,
         mut tick: impl FnMut() -> Result<()>,
     ) -> Result<Value> {
+        self.receive_checked(|| {
+            ensure!(Instant::now() < deadline, "Daemon response timed out");
+            tick()
+        })
+    }
+
+    fn receive_checked(&self, mut tick: impl FnMut() -> Result<()>) -> Result<Value> {
         let mut header = [0; 4];
-        self.read(&mut header, deadline, &mut tick)?;
+        self.read(&mut header, &mut tick)?;
         let size = u32::from_be_bytes(header) as usize;
         ensure!((1..=FRAME).contains(&size), "Invalid daemon frame size");
         let mut payload = vec![0; size];
-        self.read(&mut payload, deadline, &mut tick)?;
+        self.read(&mut payload, &mut tick)?;
         let value: Value = serde_json::from_slice(&payload).context("Invalid daemon JSON frame")?;
         ensure!(value.is_object(), "Daemon frame must be a JSON object");
         Ok(value)
     }
 
-    fn read(
-        &self,
-        mut bytes: &mut [u8],
-        deadline: Instant,
-        tick: &mut impl FnMut() -> Result<()>,
-    ) -> Result<()> {
+    fn read(&self, mut bytes: &mut [u8], tick: &mut impl FnMut() -> Result<()>) -> Result<()> {
         while !bytes.is_empty() {
             self.check_signal()?;
-            ensure!(Instant::now() < deadline, "Daemon response timed out");
             tick()?;
             match (&self.stream).read(bytes) {
                 Ok(0) => bail!("Daemon disconnected"),
@@ -450,6 +455,28 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("Interrupted"));
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn stdin_eof_starts_a_fresh_response_budget() {
+        let (client, host) = UnixStream::pair().unwrap();
+        let flag = AtomicBool::new(false);
+        let connection = Connection::new(client, &flag).unwrap();
+        let host = Connection::new(host, &flag).unwrap();
+        let start = Instant::now();
+        let mut deadline = start + CONTROL;
+        connection
+            .send_input("flow", vec![42], &mut deadline)
+            .unwrap();
+        assert_eq!(
+            host.receive(start + CONTROL, || Ok(())).unwrap()["eof"],
+            false
+        );
+        assert_eq!(
+            host.receive(start + CONTROL, || Ok(())).unwrap()["eof"],
+            true
+        );
+        assert!(deadline >= start + Duration::from_secs(7200));
     }
 
     #[test]

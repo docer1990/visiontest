@@ -71,7 +71,9 @@ defines the shipped tool set. These are the comparison inventories for the port.
   fence the platform.
 - MCP tap and swipe schemas declare integer coordinates. Swipe steps default
   to 20 and must be positive. Reject zero and negative steps before dispatch.
-  Directional swipes advertise direction, distance and speed choices.
+  Directional swipes advertise direction, distance and speed choices and
+  validate them case-insensitively before dispatch. The iOS hierarchy tool
+  advertises the optional string `bundleId` in its input schema.
 - The daemon counts the final newline toward its 64 MiB output limit. If a
   validated action reply cannot fit, return exit 1 with empty stdout and a
   warning that the reply was received and the action must not be replayed.
@@ -87,6 +89,10 @@ defines the shipped tool set. These are the comparison inventories for the port.
 - The Rust daemon reads and validates flow input before joining the device
   queue. Up to eight flows may prepare concurrently, reported separately
   as `preparing`. The queue deadline starts at admission to the queue.
+  During file preparation, cancellation or disconnect releases the request
+  slot even if the bounded filesystem reader is still running. After sending
+  the complete stdin EOF frame the client starts a fresh two-hour response
+  timeout. Missing and skipped results stay JSON null at any report size.
   Target discovery and all steps of each prepared flow remain serialized.
 - After local stdout failure, drain and validate the daemon stream through
   completion and forward stderr. Preserve nonzero exit codes or return 1

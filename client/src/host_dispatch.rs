@@ -28,7 +28,7 @@ pub struct Job {
 
 pub fn prepare(
     request: &Value,
-    cancelled: &AtomicBool,
+    cancelled: &dyn Fn() -> bool,
     read_input: &mut dyn FnMut() -> anyhow::Result<Vec<u8>>,
 ) -> Result<Job, OperationFailure> {
     let invalid = || OperationFailure {

@@ -489,14 +489,22 @@ fn action_arguments(action: Action, arguments: Option<&Value>) -> Result<Value, 
                 ));
             }
             params.insert("direction".into(), json!(direction));
-            params.insert(
-                "distance".into(),
-                json!(string("distance")?.unwrap_or_else(|| "medium".into())),
-            );
-            params.insert(
-                "speed".into(),
-                json!(string("speed")?.unwrap_or_else(|| "normal".into())),
-            );
+            for (key, choices, default) in [
+                ("distance", DISTANCES, "medium"),
+                ("speed", SPEEDS, "normal"),
+            ] {
+                let value = string(key)?.unwrap_or_else(|| default.into());
+                if !choices
+                    .iter()
+                    .any(|choice| choice.eq_ignore_ascii_case(&value))
+                {
+                    return Err(format!(
+                        "Invalid {key} '{value}'. Must be one of: {}",
+                        choices.join(", ")
+                    ));
+                }
+                params.insert(key.into(), json!(value));
+            }
         }
         Action::ClearText
             if arguments
@@ -608,6 +616,9 @@ impl Tool {
         };
         let schema = match self.operation {
             ToolOperation::Action(action) => action_schema(action),
+            ToolOperation::Hierarchy if matches!(self.platform, Platform::Ios) => {
+                json!({"type":"object","properties":{"bundleId":{"type":"string"}}})
+            }
             _ => json!({"properties": {}, "type":"object"}),
         };
         json!({
@@ -928,6 +939,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn directional_swipe_validates_options_before_dispatch() {
+        for key in ["distance", "speed"] {
+            let args = json!({"direction":"up", (key):"turbo"});
+            assert!(
+                action_arguments(Action::SwipeDirection, Some(&args))
+                    .unwrap_err()
+                    .contains(key)
+            );
+        }
+        let args = json!({"direction":"up","distance":"LoNG","speed":"FAST"});
+        assert_eq!(
+            action_arguments(Action::SwipeDirection, Some(&args)).unwrap(),
+            args
+        );
+    }
+
+    #[test]
     fn regression_action_schemas_describe_required_inputs_and_options() {
         for action in [Action::Tap, Action::Swipe, Action::SwipeDirection] {
             let schema = action_schema(action);
@@ -979,7 +1007,7 @@ mod tests {
     }
 
     #[test]
-    fn handshake_and_tool_discovery_match_kotlin_for_the_read_tools() {
+    fn handshake_and_tool_discovery_describe_read_tools() {
         let output = run(
             concat!(
                 r#"{"jsonrpc":"2.0","id":"initialize","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
@@ -1032,10 +1060,14 @@ mod tests {
                 "ios_swipe_direction",
             ]
         );
+        assert_eq!(
+            tools[5]["inputSchema"],
+            json!({"type":"object","properties":{"bundleId":{"type":"string"}}})
+        );
         assert!(
             tools
                 .iter()
-                .take(6)
+                .take(5)
                 .all(|tool| tool["inputSchema"] == json!({"properties": {}, "type":"object"}))
         );
     }

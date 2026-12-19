@@ -258,8 +258,11 @@ impl Host<'_> {
             }
             state.preparing += 1;
         }
-        let job =
-            host_dispatch::prepare(&message, &self.closed, &mut || read_input(connection, id));
+        let job = host_dispatch::prepare(
+            &message,
+            &|| file_cancelled(&self.closed, &stream),
+            &mut || read_input(connection, id),
+        );
         if flow {
             let mut state = self.state.lock().unwrap();
             state.preparing -= 1;
@@ -414,6 +417,10 @@ impl Host<'_> {
             output.received_reply,
         )
     }
+}
+
+pub(crate) fn file_cancelled(closed: &AtomicBool, stream: &UnixStream) -> bool {
+    closed.load(Ordering::Acquire) || control_pending(stream).unwrap_or(true)
 }
 
 fn control_pending(stream: &UnixStream) -> io::Result<bool> {

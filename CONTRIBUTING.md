@@ -24,13 +24,41 @@ dispatch and MCP stdio for Android and iOS wire fixtures without Java.
 
 For manual development, set `VISIONTEST_EXPERIMENTAL_RUST_HOST=1` and set
 `VISIONTEST_DAEMON_DIR` to an isolated absolute path. Start the native automation
-server separately. This mode exposes `get_device_info`, `screenshot`, daemon
-controls, `init`, and the four corresponding MCP tools. The two read commands
-also support `--standalone`. The installed runtime still
-uses the bundled JAR by default.
-The smoke test also runs a standalone flow with two coordinate taps. The
-fixture disconnects after receiving the first tap, and the test checks that the
-report marks it as uncertain and that the second tap is skipped.
+server separately. Run `visiontest --help` for the ported commands
+and `visiontest flow --help` for input and timeout options. The installed
+runtime still uses the bundled JAR by default.
+
+The experimental host accepts up to 4,096 actions per flow. Use `--file` for
+regular files and `--stdin` for pipes. Both inputs have an 8 MiB limit.
+The host waits up to five seconds for a file before failing preflight.
+A stalled filesystem read may continue in the background. If both reader
+slots are occupied, use `--stdin` or retry after the filesystem recovers.
+Target discovery counts towards `--timeout`. The report reserves space for diagnostics
+and marks results that exceed the shared 48 MiB result budget as omitted.
+
+If an action loses its reply or receives an invalid response, inspect the UI
+before retrying. The daemon blocks further actions on that platform while
+allowing reads. The daemon stays running while any platform is fenced, even
+after the usual idle timeout. Check `visiontest daemon status --json` for `fenced`. Restart
+the native backend and stop the daemon with `visiontest daemon stop` before
+issuing another action.
+
+If the daemon receives an action reply that exceeds its 64 MiB output limit
+including the final newline, the CLI exits with code 1 and warns against
+replaying the action. Inspect the UI to check the effect. In standalone
+mode a closed output pipe also yields exit 1. Check stderr for the action
+diagnostic before deciding what to do next.
+
+The experimental MCP server also blocks further actions on the affected
+platform for the rest of the session if an action has an uncertain outcome,
+including cancellation after dispatch. Reads and the other platform remain
+available. Inspect the UI and restart the native backend and MCP session
+before resuming actions. MCP swipes require positive steps and default to 20.
+
+If you interrupt a flow or lose the daemon connection before the client
+finishes sending stdin, no steps can run. After the client sends the end of
+input, the outcome can be uncertain. Check the device before retrying.
+
 With a paired executable, pass the path to its JAR as a second argument to
 also verify that the experimental client rejects execution against a live
 Kotlin daemon and can still use its lifecycle controls.

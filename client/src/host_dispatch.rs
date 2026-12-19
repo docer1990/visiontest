@@ -1,36 +1,45 @@
+use crate::host_flow;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use visiontest::host_cli::{ReadCommand, parse_read_command};
+use visiontest::host_cli::{HostCommand, parse_command};
+use visiontest::host_operations::{OperationFailure, execute_operation};
 use visiontest::host_process::run_inventory;
-use visiontest::host_reads::{ReadFailure, execute_read};
 use visiontest::target_admission::{AdmissionError, admit_target};
 
-pub fn execute(request: &Value, cancelled: &AtomicBool) -> (u8, String, String) {
-    match dispatch(request, cancelled) {
-        Ok(mut stdout) => {
-            stdout.push('\n');
-            (0, stdout, String::new())
-        }
+pub fn execute(
+    request: &Value,
+    cancelled: &AtomicBool,
+    fences: &crate::host_daemon::Fences,
+    read_input: &mut dyn FnMut() -> anyhow::Result<Vec<u8>>,
+) -> (u8, String, String) {
+    match dispatch(request, cancelled, fences, read_input) {
+        Ok(result) => result,
         Err(error) => (error.code, String::new(), error.message),
     }
 }
 
-fn dispatch(request: &Value, cancelled: &AtomicBool) -> Result<String, ReadFailure> {
-    let invalid = || ReadFailure {
+fn dispatch(
+    request: &Value,
+    cancelled: &AtomicBool,
+    fences: &crate::host_daemon::Fences,
+    read_input: &mut dyn FnMut() -> anyhow::Result<Vec<u8>>,
+) -> Result<(u8, String, String), OperationFailure> {
+    enum Prepared {
+        Command(HostCommand),
+        Flow(host_flow::Flow),
+    }
+
+    let invalid = || OperationFailure {
         code: 1,
         http_status: None,
+        uncertain: false,
         message: "Invalid daemon execution request".into(),
     };
     let args: Vec<String> =
         serde_json::from_value(request["arguments"].clone()).map_err(|_| invalid())?;
-    let command = parse_read_command(&args).map_err(|message| ReadFailure {
-        code: 2,
-        message,
-        http_status: None,
-    })?;
     let cwd = request["cwd"]
         .as_str()
         .map(Path::new)
@@ -53,18 +62,53 @@ fn dispatch(request: &Value, cancelled: &AtomicBool) -> Result<String, ReadFailu
     if routing.keys().any(|key| key != "ANDROID_ADB_SERVER_PORT") {
         return Err(invalid());
     }
-    admit_target(
-        command.platform(),
-        cwd,
-        &environment,
-        &routing,
-        |program, args| {
+    let prepared = if args.first().is_some_and(|arg| arg == "flow") {
+        let usage = |error: anyhow::Error| OperationFailure {
+            code: host_flow::preflight_code(&error),
+            message: format!("{error:#}"),
+            http_status: None,
+            uncertain: false,
+        };
+        let mut flow = host_flow::parse(&args).map_err(usage)?;
+        flow.prepare(cwd, cancelled, read_input).map_err(usage)?;
+        Prepared::Flow(flow)
+    } else {
+        Prepared::Command(parse_command(&args).map_err(|error| OperationFailure {
+            code: error.code,
+            message: error.message,
+            http_status: None,
+            uncertain: false,
+        })?)
+    };
+    let platform = match &prepared {
+        Prepared::Command(command) => command.platform(),
+        Prepared::Flow(flow) => flow.platform,
+    };
+    let fence = fences.platform(platform);
+    let deadline = match &prepared {
+        Prepared::Flow(flow) => Some(flow.deadline()),
+        Prepared::Command(_) => None,
+    };
+    let mutation = match &prepared {
+        Prepared::Flow(_) => true,
+        Prepared::Command(command) => command.is_action(),
+    };
+    let admission = if mutation && fence.load(Ordering::Acquire) {
+        Err(OperationFailure {
+            message: "Platform fenced after an uncertain action. Restart the native backend and daemon before further actions.".into(),
+            ..invalid()
+        })
+    } else {
+        admit_target(platform, cwd, &environment, &routing, |program, args| {
             let output = run_inventory(
                 program,
                 args,
                 cwd,
                 &environment,
-                Instant::now() + Duration::from_secs(5),
+                deadline.map_or_else(
+                    || Instant::now() + Duration::from_secs(5),
+                    |end| end.min(Instant::now() + Duration::from_secs(5)),
+                ),
                 cancelled,
             )
             .map_err(|error| AdmissionError::Rejected(error.to_string()))?;
@@ -75,22 +119,40 @@ fn dispatch(request: &Value, cancelled: &AtomicBool) -> Result<String, ReadFailu
                 )));
             }
             Ok(String::from_utf8_lossy(&output.stdout).into())
-        },
-    )
-    .map_err(|error| ReadFailure {
-        code: error.exit_code(),
-        http_status: None,
-        message: error.to_string(),
-    })?;
-    run_read(command, cwd, cancelled)
+        })
+        .map_err(|error| OperationFailure {
+            code: error.exit_code(),
+            http_status: None,
+            uncertain: false,
+            message: error.to_string(),
+        })
+        .map(|_| ())
+    };
+    Ok(match prepared {
+        Prepared::Flow(flow) => flow.run(
+            cancelled,
+            deadline.expect("flow deadline"),
+            admission,
+            || fence.store(true, Ordering::Release),
+        ),
+        Prepared::Command(command) => {
+            admission?;
+            let stdout = run_operation(command, cwd, cancelled).inspect_err(|error| {
+                if error.uncertain {
+                    fence.store(true, Ordering::Release);
+                }
+            })?;
+            command_output(stdout, mutation, crate::protocol::OUTPUT)
+        }
+    })
 }
 
-pub fn run_read(
-    command: ReadCommand,
+pub fn run_operation(
+    command: HostCommand,
     cwd: &Path,
     cancelled: &AtomicBool,
-) -> Result<String, ReadFailure> {
-    execute_read(
+) -> Result<String, OperationFailure> {
+    execute_operation(
         command,
         cwd,
         Instant::now() + Duration::from_secs(35),
@@ -103,4 +165,38 @@ pub fn run_read(
         }
         error
     })
+}
+
+// The daemon adds a final newline when needed. A confirmed action must not
+// fall through to the generic output-limit error or trigger a platform fence.
+fn command_output(stdout: String, action: bool, limit: usize) -> (u8, String, String) {
+    if action && crate::host_daemon::output_size(&stdout) > limit {
+        return (
+            1,
+            String::new(),
+            "Action reply received but could not be printed within the daemon output limit. Please do not replay the action to recover the output.".into(),
+        );
+    }
+    (0, stdout, String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_output_counts_only_a_missing_newline_and_uses_bytes() {
+        for text in ["abc", "abc\n"] {
+            assert_eq!(
+                command_output(text.into(), true, 4),
+                (0, text.into(), String::new())
+            );
+        }
+        for text in ["abcd", "éé", "abcd\n"] {
+            let (code, stdout, stderr) = command_output(text.into(), true, 4);
+            assert_eq!(code, 1);
+            assert!(stdout.is_empty());
+            assert!(stderr.contains("do not replay"));
+        }
+    }
 }

@@ -1,4 +1,4 @@
-use crate::protocol::{CHUNK, CONTROL, Connection, OUTPUT, VERSION, valid_build};
+use crate::protocol::{CHUNK, CONTROL, Connection, FRAME, OUTPUT, VERSION, valid_build};
 use crate::runtime::Runtime;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -9,7 +9,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,13 +21,41 @@ const REQUEST_AGE: Duration = Duration::from_secs(7200);
 const MAX_QUEUE: usize = 32;
 const MAX_CONNECTIONS: usize = 64;
 
-type Execute<'a> = dyn Fn(&Value, &AtomicBool) -> (u8, String, String) + Sync + 'a;
+#[derive(Default)]
+pub struct Fences {
+    android: AtomicBool,
+    ios: AtomicBool,
+}
+
+impl Fences {
+    pub fn platform(&self, platform: visiontest::read_operations::Platform) -> &AtomicBool {
+        use visiontest::read_operations::Platform;
+        match platform {
+            Platform::Android => &self.android,
+            Platform::Ios => &self.ios,
+        }
+    }
+    fn any(&self) -> bool {
+        self.android.load(Ordering::Acquire) || self.ios.load(Ordering::Acquire)
+    }
+}
+
+type ReadInput<'a> = dyn FnMut() -> Result<Vec<u8>> + 'a;
+type Execute<'a> = dyn for<'input> Fn(
+        &Value,
+        &AtomicBool,
+        &Fences,
+        &'input mut ReadInput<'input>,
+    ) -> (u8, String, String)
+    + Sync
+    + 'a;
 
 struct Request {
     message: Value,
     socket: UnixStream,
     accepted: Instant,
     cancelled: AtomicBool,
+    input: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
 }
 
 impl Request {
@@ -52,6 +80,7 @@ struct Host<'a> {
     version: &'a str,
     build: &'a str,
     state: Mutex<State>,
+    fences: Fences,
     closed: AtomicBool,
 }
 
@@ -60,7 +89,13 @@ pub fn serve(
     version: &str,
     build: &str,
     interrupted: &AtomicBool,
-    execute: impl Fn(&Value, &AtomicBool) -> (u8, String, String) + Sync,
+    execute: impl for<'input> Fn(
+        &Value,
+        &AtomicBool,
+        &Fences,
+        &'input mut ReadInput<'input>,
+    ) -> (u8, String, String)
+    + Sync,
 ) -> Result<()> {
     let Some(lease) = runtime.bind_host(version, build)? else {
         return Ok(());
@@ -76,6 +111,7 @@ pub fn serve(
             stop_at: None,
             last_activity: Instant::now(),
         }),
+        fences: Fences::default(),
         closed: AtomicBool::new(false),
     };
 
@@ -127,7 +163,7 @@ impl Host<'_> {
             request.cancel();
         }
         let idle = state.active.is_none() && state.queued.is_empty();
-        if idle && now.duration_since(state.last_activity) >= IDLE {
+        if idle && !self.fences.any() && now.duration_since(state.last_activity) >= IDLE {
             state.stop_at.get_or_insert(now);
         }
         interrupted
@@ -174,7 +210,7 @@ impl Host<'_> {
                         "running": state.stop_at.is_none(),
                         "pid": std::process::id(), "compatible": compatible,
                         "initializationCount": 0, "reuseCount": 0,
-                        "active": state.active.is_some(), "queued": state.queued.len(), "fenced": false,
+                        "active": state.active.is_some(), "queued": state.queued.len(), "fenced": self.fences.any(),
                     }})
                 };
                 connection.send(&status)
@@ -215,6 +251,7 @@ impl Host<'_> {
             socket: stream,
             accepted: Instant::now(),
             cancelled: AtomicBool::new(false),
+            input: Mutex::new(None),
         });
         let admitted = {
             let mut state = self.state.lock().unwrap();
@@ -239,13 +276,7 @@ impl Host<'_> {
             );
         }
         let mut expired = false;
-        let _ = connection.receive(request.accepted + REQUEST_AGE + QUEUE_AGE, || {
-            if request.accepted.elapsed() >= QUEUE_AGE && self.dequeue(&request) {
-                expired = true;
-                bail!("Daemon queue wait expired before execution");
-            }
-            Ok(())
-        });
+        let _ = self.receive_controls(connection, &request, &mut expired);
         if expired {
             respond(
                 connection,
@@ -255,10 +286,66 @@ impl Host<'_> {
                 "Daemon queue wait expired before execution",
             )?;
         }
-        // Every control, including malformed input, ends a read-only request.
+        // Losing the control socket cancels any in-flight operation.
         request.cancel();
         self.dequeue(&request);
         Ok(())
+    }
+
+    fn receive_controls(
+        &self,
+        connection: &Connection<'_>,
+        request: &Arc<Request>,
+        expired: &mut bool,
+    ) -> Result<()> {
+        let deadline = request.accepted + REQUEST_AGE + QUEUE_AGE;
+        let mut bytes = Vec::new();
+        loop {
+            let frame = connection.receive(deadline, || {
+                if request.accepted.elapsed() >= QUEUE_AGE && self.dequeue(request) {
+                    *expired = true;
+                    bail!("Daemon queue wait expired before execution");
+                }
+                Ok(())
+            })?;
+            ensure!(
+                frame["requestId"] == request.id(),
+                "Daemon control identity mismatch"
+            );
+            match frame["kind"].as_str() {
+                Some("cancel") => return Ok(()),
+                Some("input") => {
+                    let mut input = request.input.lock().unwrap();
+                    ensure!(input.is_some(), "Unsolicited daemon input");
+                    let data = frame["data"]
+                        .as_str()
+                        .context("Missing daemon input data")?;
+                    ensure!(
+                        data.len() <= CHUNK.div_ceil(3) * 4,
+                        "Daemon input chunk exceeds the limit"
+                    );
+                    let chunk = STANDARD
+                        .decode(data)
+                        .context("Invalid base64 daemon input")?;
+                    ensure!(
+                        chunk.len() <= CHUNK && bytes.len() + chunk.len() <= FRAME,
+                        "Daemon stdin exceeds 8 MiB"
+                    );
+                    bytes.extend(chunk);
+                    if frame["eof"]
+                        .as_bool()
+                        .context("Missing daemon input EOF flag")?
+                    {
+                        input
+                            .take()
+                            .unwrap()
+                            .send(std::mem::take(&mut bytes))
+                            .context("Daemon input was cancelled")?;
+                    }
+                }
+                _ => bail!("Unexpected daemon execution control"),
+            }
+        }
     }
 
     fn dequeue(&self, request: &Arc<Request>) -> bool {
@@ -311,7 +398,32 @@ impl Host<'_> {
             );
         }
         let (code, stdout, stderr) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute(&request.message, &request.cancelled)
+            execute(
+                &request.message,
+                &request.cancelled,
+                &self.fences,
+                &mut || {
+                    let (sender, receiver) = mpsc::channel();
+                    *request.input.lock().unwrap() = Some(sender);
+                    connection
+                        .send(&json!({"kind": "stdin-request", "requestId": request.id()}))?;
+                    let deadline = Instant::now() + Duration::from_secs(3600);
+                    loop {
+                        ensure!(
+                            !request.cancelled.load(Ordering::Relaxed),
+                            "Daemon input cancelled"
+                        );
+                        ensure!(Instant::now() < deadline, "Timed out reading daemon stdin");
+                        match receiver.recv_timeout(POLL) {
+                            Ok(input) => return Ok(input),
+                            Err(mpsc::RecvTimeoutError::Timeout) => (),
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                bail!("Cannot read daemon stdin")
+                            }
+                        }
+                    }
+                },
+            )
         }))
         .unwrap_or_else(|_| (1, String::new(), "Daemon execution failed".into()));
         respond(&connection, request.id(), code, &stdout, &stderr)
@@ -377,6 +489,16 @@ fn validate_request(message: &Value) -> Result<()> {
     Ok(())
 }
 
+fn newline_needed(output: &str) -> bool {
+    !output.is_empty() && !output.ends_with('\n')
+}
+
+pub(crate) fn output_size(output: &str) -> usize {
+    output
+        .len()
+        .saturating_add(usize::from(newline_needed(output)))
+}
+
 fn respond(
     connection: &Connection<'_>,
     id: &str,
@@ -384,11 +506,7 @@ fn respond(
     stdout: &str,
     stderr: &str,
 ) -> Result<()> {
-    let newline_needed = |output: &str| !output.is_empty() && !output.ends_with('\n');
-    let total = stdout
-        .len()
-        .saturating_add(stderr.len())
-        .saturating_add(usize::from(newline_needed(stdout)) + usize::from(newline_needed(stderr)));
+    let total = output_size(stdout).saturating_add(output_size(stderr));
     let (code, stdout, stderr) = if total > OUTPUT {
         (1, "", "Daemon output limit exceeded\n")
     } else {
@@ -411,6 +529,19 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    #[test]
+    fn regression_idle_shutdown_preserves_fences_until_explicit_stop() {
+        let host = test_host("test");
+        host.state.lock().unwrap().last_activity = Instant::now() - IDLE;
+        host.fences.ios.store(true, Ordering::Release);
+        assert!(!host.should_close(false));
+        host.state.lock().unwrap().stop_at = Some(Instant::now());
+        assert!(host.should_close(false));
+        let fresh = test_host("test");
+        fresh.state.lock().unwrap().last_activity = Instant::now() - IDLE;
+        assert!(fresh.should_close(false));
+    }
+
     fn test_host(build: &str) -> Host<'_> {
         Host {
             version: "test",
@@ -421,6 +552,7 @@ mod tests {
                 stop_at: None,
                 last_activity: Instant::now(),
             }),
+            fences: Fences::default(),
             closed: AtomicBool::new(false),
         }
     }
@@ -472,7 +604,7 @@ mod tests {
         let host = test_host(&build);
         let (entered, observed) = mpsc::channel();
         let (cancelled, confirmation) = mpsc::channel();
-        let execute = |_: &Value, flag: &AtomicBool| {
+        let execute = |_: &Value, flag: &AtomicBool, _: &Fences, _: &mut ReadInput<'_>| {
             entered.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
             while !flag.load(Ordering::Relaxed) && Instant::now() < deadline {

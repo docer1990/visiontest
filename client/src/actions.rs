@@ -1,0 +1,181 @@
+use crate::read_operations::{Platform, RpcOutcome, parse_outcome};
+use anyhow::{Context, Result, ensure};
+use serde::de::{Deserializer, MapAccess, Visitor};
+use serde_json::{Map, Value, json};
+
+const ACTION_ID: u64 = 1;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Action {
+    Tap,
+    Swipe,
+    SwipeDirection,
+    Home,
+    Back,
+    ClearText,
+    PressKey,
+    DismissKeyboard,
+    HandleAlert,
+}
+
+impl Action {
+    pub fn from_command(command: &str) -> Option<Self> {
+        Some(match command {
+            "tap_by_coordinates" => Self::Tap,
+            "swipe" => Self::Swipe,
+            "swipe_direction" => Self::SwipeDirection,
+            "press_home" => Self::Home,
+            "press_back" => Self::Back,
+            "clear_text" => Self::ClearText,
+            "press_key" => Self::PressKey,
+            "dismiss_keyboard" => Self::DismissKeyboard,
+            "handle_alert" => Self::HandleAlert,
+            _ => return None,
+        })
+    }
+
+    pub fn platform_error(self, platform: Platform) -> Option<&'static str> {
+        match (self, platform) {
+            (Self::Back, Platform::Ios) => Some("'press_back' is only supported on Android."),
+            (Self::ClearText, Platform::Ios) => Some("'clear_text' is only supported on Android."),
+            (Self::PressKey, Platform::Ios) => Some("'press_key' is only supported on Android."),
+            (Self::DismissKeyboard, Platform::Android) => {
+                Some("'dismiss_keyboard' is only supported on iOS.")
+            }
+            (Self::HandleAlert, Platform::Android) => {
+                Some("'handle_alert' is only supported on iOS.")
+            }
+            _ => None,
+        }
+    }
+
+    pub fn request(self, params: Value) -> Value {
+        let method = match self {
+            Self::Tap => "ui.tapByCoordinates",
+            Self::Swipe => "ui.swipe",
+            Self::SwipeDirection => "ui.swipeByDirection",
+            Self::Home => "device.pressHome",
+            Self::Back => "device.pressBack",
+            Self::ClearText => "ui.clearText",
+            Self::PressKey => "ui.pressKey",
+            Self::DismissKeyboard => "ui.dismissKeyboard",
+            Self::HandleAlert => "ui.handleAlert",
+        };
+        json!({"jsonrpc": "2.0", "method": method, "params": params, "id": ACTION_ID})
+    }
+
+    pub fn coordinates(self) -> &'static [&'static str] {
+        match self {
+            Self::Tap => &["x", "y"],
+            Self::Swipe => &["startX", "startY", "endX", "endY"],
+            _ => &[],
+        }
+    }
+
+    pub fn app_scoped(self) -> bool {
+        matches!(self, Self::DismissKeyboard | Self::HandleAlert)
+    }
+}
+
+pub const DIRECTIONS: [&str; 4] = ["up", "down", "left", "right"];
+pub const DISTANCES: [&str; 3] = ["short", "medium", "long"];
+pub const SPEEDS: [&str; 3] = ["slow", "normal", "fast"];
+
+pub const KEY_ACTIONS: [&str; 5] = ["enter", "tab", "backspace", "delete", "escape"];
+
+pub fn key_params(code: Option<i32>, action: Option<String>) -> Result<Value, String> {
+    match (code, action) {
+        (Some(code), None) if code >= 0 => Ok(json!({"keyCode": code})),
+        (Some(_), None) => Err("keyCode must be nonnegative".into()),
+        (None, Some(action)) => {
+            let action = action.to_lowercase();
+            if KEY_ACTIONS.contains(&action.as_str()) {
+                Ok(json!({"action": action}))
+            } else {
+                Err(format!("action must be one of: {}", KEY_ACTIONS.join(", ")))
+            }
+        }
+        _ => Err("Provide exactly one of keyCode or action".into()),
+    }
+}
+
+pub fn alert_action(action: &str) -> Result<String, String> {
+    let action = action.to_lowercase();
+    if matches!(action.as_str(), "accept" | "dismiss") {
+        Ok(action)
+    } else {
+        Err("action must be accept or dismiss".into())
+    }
+}
+
+pub fn render_action_json(raw: &[u8]) -> Result<String> {
+    let output = match action_response(raw)? {
+        RpcOutcome::Result(value) => value,
+        RpcOutcome::Error(error) => json!({"error": error}),
+    };
+    Ok(output.to_string())
+}
+
+// Inspect envelope keys before a JSON map can overwrite earlier values.
+struct ActionEnvelope;
+
+impl<'de> Visitor<'de> for ActionEnvelope {
+    type Value = Map<String, Value>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON-RPC action response")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
+        let mut body = Map::new();
+        while let Some(key) = fields.next_key::<String>()? {
+            if matches!(key.as_str(), "jsonrpc" | "id" | "result" | "error")
+                && body.contains_key(&key)
+            {
+                return Err(serde::de::Error::custom(format!(
+                    "Duplicate JSON-RPC field {key}"
+                )));
+            }
+            body.insert(key, fields.next_value()?);
+        }
+        Ok(body)
+    }
+}
+
+pub fn action_response(raw: &[u8]) -> Result<RpcOutcome> {
+    let mut decoder = serde_json::Deserializer::from_slice(raw);
+    let body = decoder
+        .deserialize_map(ActionEnvelope)
+        .context("Malformed automation response")?;
+    decoder.end().context("Malformed automation response")?;
+    ensure!(
+        body.get("jsonrpc") == Some(&json!("2.0")),
+        "Invalid JSON-RPC version"
+    );
+    // Android may echo the integer as 1.0. Avoid rounding unrelated IDs through f64.
+    let id = body
+        .get("id")
+        .and_then(Value::as_number)
+        .context("Missing or invalid JSON-RPC action ID")?;
+    let encoded = id.to_string();
+    ensure!(
+        encoded == ACTION_ID.to_string() || encoded == format!("{ACTION_ID}.0"),
+        "Mismatched JSON-RPC action ID"
+    );
+    ensure!(
+        body.contains_key("result") != body.contains_key("error"),
+        "JSON-RPC action response must contain exactly one of result or error"
+    );
+    let outcome = parse_outcome(body)?;
+    if let RpcOutcome::Result(value) = &outcome {
+        ensure!(
+            value["success"].is_boolean(),
+            "Automation result.success must be boolean"
+        );
+        ensure!(
+            value.get("error").is_none_or(Value::is_string),
+            "Automation result.error must be string"
+        );
+    }
+    Ok(outcome)
+}

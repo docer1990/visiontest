@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub const CONTROL: Duration = Duration::from_secs(15);
 pub const VERSION: u64 = 1;
-const FRAME: usize = 8 * 1024 * 1024;
+pub(crate) const FRAME: usize = 8 * 1024 * 1024;
 pub(crate) const CHUNK: usize = 64 * 1024;
 pub(crate) const OUTPUT: usize = 64 * 1024 * 1024;
 
@@ -60,18 +60,38 @@ impl<'a> Connection<'a> {
         Ok(response)
     }
 
-    pub fn execute(&self, mut request: Value, show_progress: bool) -> Result<u8> {
+    pub fn execute(&self, request: Value, show_progress: bool) -> Result<u8> {
+        self.execute_request(request, show_progress, false)
+    }
+
+    pub fn execute_stdin_flow(&self, request: Value) -> Result<u8> {
+        self.execute_request(request, false, true)
+    }
+
+    fn execute_request(
+        &self,
+        mut request: Value,
+        show_progress: bool,
+        mut awaiting_eof: bool,
+    ) -> Result<u8> {
         let id = uuid::Uuid::new_v4().to_string();
         request["kind"] = json!("execute");
         request["requestId"] = json!(&id);
         let frame = encode(&request)?;
         let result = self
             .write(&frame, Instant::now() + CONTROL, true)
-            .and_then(|()| self.execution_response(&id, show_progress));
+            .and_then(|()| self.execution_response(&id, show_progress, &mut awaiting_eof));
         if let Err(error) = result {
             // A partial frame may have reached the host. Disconnect also cancels host work.
             if let Ok(cancel) = encode(&json!({"kind": "cancel", "requestId": id})) {
                 let _ = self.write(&cancel, Instant::now() + Duration::from_millis(150), false);
+            }
+            if error.is::<LocalInputError>() {
+                eprintln!("{error:#}");
+                return Ok(2);
+            }
+            if awaiting_eof {
+                return Err(error);
             }
             bail!(
                 "{error:#}; dispatch outcome is uncertain, do not replay; cancellation does not confirm native stop"
@@ -80,12 +100,17 @@ impl<'a> Connection<'a> {
         result
     }
 
-    fn execution_response(&self, id: &str, show_progress: bool) -> Result<u8> {
+    fn execution_response(
+        &self,
+        id: &str,
+        show_progress: bool,
+        awaiting_eof: &mut bool,
+    ) -> Result<u8> {
         let deadline = Instant::now() + Duration::from_secs(7200);
         let mut progress = show_progress.then(StartupProgress::new);
         let mut total = 0;
         let mut requested = false;
-        let mut input: Option<(mpsc::Receiver<_>, Instant)> = None;
+        let mut input: Option<(mpsc::Receiver<Result<Vec<u8>>>, Instant)> = None;
         loop {
             let frame = self.receive(deadline, || {
                 if let Some(progress) = &mut progress {
@@ -94,14 +119,22 @@ impl<'a> Connection<'a> {
                 let Some((receiver, expiry)) = &input else {
                     return Ok(());
                 };
-                ensure!(Instant::now() < *expiry, "Timed out reading daemon stdin");
+                if Instant::now() >= *expiry {
+                    return Err(
+                        anyhow::anyhow!("Timed out reading daemon stdin").context(LocalInputError)
+                    );
+                }
                 match receiver.try_recv() {
                     Ok(bytes) => {
-                        self.send_input(id, bytes?, deadline)?;
+                        self.send_input(id, bytes.context(LocalInputError)?, deadline)?;
+                        // A complete EOF frame permits dispatch even if the reply is lost.
+                        *awaiting_eof = false;
                         input = None;
                     }
                     Err(TryRecvError::Empty) => (),
-                    Err(TryRecvError::Disconnected) => bail!("Cannot read daemon stdin"),
+                    Err(TryRecvError::Disconnected) => {
+                        return Err(anyhow::anyhow!("Reader disconnected").context(LocalInputError));
+                    }
                 }
                 Ok(())
             })?;
@@ -140,7 +173,11 @@ impl<'a> Connection<'a> {
                 Some("stdin-request") => {
                     ensure!(!requested, "Repeated daemon stdin request");
                     requested = true;
-                    input = Some((read_stdin()?, Instant::now() + Duration::from_secs(3600)));
+                    *awaiting_eof = true;
+                    input = Some((
+                        read_stdin().context(LocalInputError)?,
+                        Instant::now() + Duration::from_secs(3600),
+                    ));
                 }
                 _ => bail!("Unexpected daemon execution response"),
             }
@@ -261,7 +298,7 @@ impl Drop for StartupProgress {
     }
 }
 
-fn read_stdin() -> Result<mpsc::Receiver<Result<Vec<u8>>>> {
+pub(crate) fn read_stdin() -> Result<mpsc::Receiver<Result<Vec<u8>>>> {
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("visiontest-stdin".into())
@@ -278,6 +315,14 @@ fn read_stdin() -> Result<mpsc::Receiver<Result<Vec<u8>>>> {
             let _ = sender.send(result);
         })?;
     Ok(receiver)
+}
+
+#[derive(Debug)]
+struct LocalInputError;
+impl std::fmt::Display for LocalInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cannot read daemon stdin")
+    }
 }
 
 fn retryable(error: &io::Error) -> bool {
@@ -387,6 +432,25 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("Interrupted"));
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn disconnect_before_stdin_request_is_not_uncertain() {
+        let (client, host) = UnixStream::pair().unwrap();
+        let flag = AtomicBool::new(false);
+        let peer = std::thread::spawn(move || {
+            let flag = AtomicBool::new(false);
+            let host = Connection::new(host, &flag).unwrap();
+            let request = host.receive(Instant::now() + CONTROL, || Ok(())).unwrap();
+            assert_eq!(request["kind"], "execute");
+        });
+        let error = Connection::new(client, &flag)
+            .unwrap()
+            .execute_stdin_flow(json!({"arguments":["flow","-p","ios","--stdin"]}))
+            .unwrap_err();
+        peer.join().unwrap();
+        assert!(error.to_string().contains("disconnected"));
+        assert!(!error.to_string().contains("uncertain"));
     }
 
     #[test]

@@ -46,9 +46,9 @@ including cancellation after dispatch. Reads and the other platform remain
 available. Inspect the UI and restart the native backend and MCP session
 before resuming actions. MCP swipes require positive steps and default to 20.
 
-Ctrl-C while the daemon is still waiting for flow input cancels the request
-locally. After the client sends the end of input, an interruption can leave
-the outcome uncertain. Check the device before retrying.
+If you interrupt a flow or lose the daemon connection before the client
+finishes sending stdin, no steps can run. After the client sends the end of
+input, the outcome can be uncertain. Check the device before retrying.
 
 With a paired executable, pass the path to its JAR as a second argument to
 also verify that the experimental client rejects execution against a live

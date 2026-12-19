@@ -492,9 +492,15 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
         return Ok(0);
     }
     if arguments.first().is_some_and(|arg| arg == "flow") {
-        if let Err(error) = host_flow::parse(&arguments) {
-            eprintln!("{error:#}");
-            return Ok(host_flow::preflight_code(&error));
+        match host_flow::parse(&arguments) {
+            Ok(flow) if flow.requires_stdin() => {
+                return connect(start()?, true)?.execute_stdin_flow(execution_request(arguments)?);
+            }
+            Ok(_) => (),
+            Err(error) => {
+                eprintln!("{error:#}");
+                return Ok(host_flow::preflight_code(&error));
+            }
         }
     } else if let Err(error) = visiontest::host_cli::parse_command(&arguments) {
         eprintln!("{}", error.message);

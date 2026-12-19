@@ -109,6 +109,10 @@ impl Failure {
 }
 
 impl Flow {
+    pub fn requires_stdin(&self) -> bool {
+        matches!(self.input, Input::Stdin)
+    }
+
     pub fn prepare(&mut self, cwd: &Path, read: &mut dyn FnMut() -> Result<Vec<u8>>) -> Result<()> {
         let bytes = match &self.input {
             Input::Inline(_) => return Ok(()),

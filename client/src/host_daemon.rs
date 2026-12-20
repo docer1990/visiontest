@@ -43,18 +43,22 @@ impl Fences {
     }
 }
 
-type Execute<'a> = dyn Fn(Job, &AtomicBool, &Fences) -> ExecutionOutput + Sync + 'a;
+type Execute<'a> = dyn Fn(Job, &Request, &Fences) -> ExecutionOutput + Sync + 'a;
 
-struct Request {
+pub(crate) struct Request {
     id: String,
     socket: UnixStream,
     accepted: Instant,
-    cancelled: AtomicBool,
+    pub(crate) cancelled: AtomicBool,
 }
 
 impl Request {
     fn id(&self) -> &str {
         &self.id
+    }
+
+    pub(crate) fn can_send(&self) -> bool {
+        !self.cancelled.load(Ordering::Acquire) && !control_pending(&self.socket).unwrap_or(true)
     }
 
     fn cancel(&self) {
@@ -84,7 +88,7 @@ pub fn serve(
     version: &str,
     build: &str,
     interrupted: &AtomicBool,
-    execute: impl Fn(Job, &AtomicBool, &Fences) -> ExecutionOutput + Sync,
+    execute: impl Fn(Job, &Request, &Fences) -> ExecutionOutput + Sync,
 ) -> Result<()> {
     let Some(lease) = runtime.bind_host(version, build)? else {
         return Ok(());
@@ -284,6 +288,7 @@ impl Host<'_> {
             cancelled: AtomicBool::new(false),
         });
         drop(message);
+        let queue_deadline = job.queue_deadline(request.accepted + QUEUE_AGE);
         let admitted = {
             let mut state = self.state.lock().unwrap();
             if state.stop_at.is_some()
@@ -307,15 +312,9 @@ impl Host<'_> {
                 false,
             );
         }
-        if self.wait_for_control(&request).unwrap_or(false) {
-            respond(
-                connection,
-                request.id(),
-                1,
-                "",
-                "Daemon queue wait expired before execution",
-                false,
-            )?;
+        if let Ok(Some(job)) = self.wait_for_control(&request, queue_deadline) {
+            let (code, stdout, stderr) = job.expired(&request.cancelled).streams;
+            return respond(connection, request.id(), code, &stdout, &stderr, false);
         }
         // Losing the control socket cancels any in-flight operation.
         request.cancel();
@@ -323,34 +322,44 @@ impl Host<'_> {
         Ok(())
     }
 
-    // Return true only if this handler removed an expired queued request.
-    // After preflight any input cancels the job. Leave it readable so the
-    // worker cannot miss cancellation between this poll and request.cancel().
-    fn wait_for_control(&self, request: &Arc<Request>) -> io::Result<bool> {
+    // Leave control input readable until request.cancel() so the worker can
+    // detect it too. Only the owner of the queued job may report expiry.
+    fn wait_for_control(
+        &self,
+        request: &Arc<Request>,
+        queue_deadline: Instant,
+    ) -> io::Result<Option<Job>> {
         let deadline = request.accepted + REQUEST_AGE + QUEUE_AGE;
+        let mut queued_until = Some(queue_deadline);
         while !self.closed.load(Ordering::Acquire) && Instant::now() < deadline {
-            if request.accepted.elapsed() >= QUEUE_AGE && self.dequeue(request) {
-                return Ok(true);
+            let mut wait_ms = 100;
+            if let Some(end) = queued_until {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    if let Some(job) = self.dequeue(request) {
+                        return Ok(Some(job));
+                    }
+                    queued_until = None;
+                } else {
+                    wait_ms = left.as_millis().clamp(1, 100) as i32;
+                }
             }
-            if poll_control(&request.socket, 100)? {
+            if poll_control(&request.socket, wait_ms)? {
                 break;
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
-    fn dequeue(&self, request: &Arc<Request>) -> bool {
+    fn dequeue(&self, request: &Arc<Request>) -> Option<Job> {
         let mut state = self.state.lock().unwrap();
-        let Some(index) = state
+        let index = state
             .queued
             .iter()
-            .position(|(item, _)| Arc::ptr_eq(item, request))
-        else {
-            return false;
-        };
-        state.queued.remove(index);
+            .position(|(item, _)| Arc::ptr_eq(item, request))?;
+        let (_, job) = state.queued.remove(index)?;
         state.last_activity = Instant::now();
-        true
+        Some(job)
     }
 
     fn work(&self, execute: &Execute<'_>) {
@@ -377,22 +386,16 @@ impl Host<'_> {
 
     fn execute(&self, request: &Request, job: Job, execute: &Execute<'_>) -> Result<()> {
         // The control handler may still be waiting to process a queued cancel or EOF.
-        if request.cancelled.load(Ordering::Relaxed) || control_pending(&request.socket)? {
+        if !request.can_send() {
             return Ok(());
         }
         let connection = Connection::new(request.socket.try_clone()?, &request.cancelled)?;
-        if request.accepted.elapsed() >= QUEUE_AGE {
-            return respond(
-                &connection,
-                request.id(),
-                1,
-                "",
-                "Daemon queue wait expired before execution",
-                false,
-            );
+        if Instant::now() >= job.queue_deadline(request.accepted + QUEUE_AGE) {
+            let (code, stdout, stderr) = job.expired(&request.cancelled).streams;
+            return respond(&connection, request.id(), code, &stdout, &stderr, false);
         }
         let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute(job, &request.cancelled, &self.fences)
+            execute(job, request, &self.fences)
         }))
         .unwrap_or_else(|_| ExecutionOutput {
             streams: (1, String::new(), "Daemon execution failed".into()),
@@ -666,8 +669,74 @@ mod tests {
             cancelled: AtomicBool::new(false),
         });
         peer.send(&json!({"kind":"cancel","requestId":request.id()}))?;
-        assert!(!host.wait_for_control(&request)?);
+        assert!(
+            host.wait_for_control(&request, request.accepted + QUEUE_AGE)?
+                .is_none()
+        );
         assert!(control_pending(&request.socket)?);
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_checks_for_late_control_input_without_waiting_for_handler() -> Result<()> {
+        for disconnect in [true, false] {
+            let (client, socket) = UnixStream::pair()?;
+            let request = Request {
+                id: "my-request".into(),
+                socket,
+                accepted: Instant::now(),
+                cancelled: AtomicBool::new(false),
+            };
+            assert!(request.can_send());
+            let flag = AtomicBool::new(false);
+            let peer = Connection::new(client, &flag)?;
+            if disconnect {
+                drop(peer);
+            } else {
+                peer.send(&json!({"kind":"cancel","requestId":request.id()}))?;
+            }
+            assert!(!request.cancelled.load(Ordering::Acquire));
+            assert!(!request.can_send());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn queued_flow_expires_before_target_discovery() -> Result<()> {
+        let (_peer, socket) = UnixStream::pair()?;
+        let mut message = request(json!({"PATH": "/no-inventory-tools"}));
+        message["arguments"] = json!([
+            "flow",
+            "-p",
+            "ios",
+            "--step",
+            "press_home",
+            "--step",
+            "press_home",
+            "--timeout",
+            "1",
+            "--json"
+        ]);
+        let job = host_dispatch::prepare(&message, &|| false, &mut || unreachable!())
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        let pending = Request {
+            id: "my-request".into(),
+            socket,
+            accepted: Instant::now(),
+            cancelled: AtomicBool::new(false),
+        };
+        thread::sleep(Duration::from_millis(2));
+        let fences = Fences::default();
+        let output = host_dispatch::execute(job, &pending, &fences);
+        let (code, stdout, stderr) = output.streams;
+        let report: Value = serde_json::from_str(&stdout)?;
+        assert_eq!(report["error"]["type"], "TimeoutException", "{stderr}");
+        assert!(stderr.contains("before target discovery"));
+        assert_eq!(code, 1);
+        assert!(report["failedStep"].is_null());
+        assert_eq!(report["skippedSteps"], json!(["step-1", "step-2"]));
+        assert!(!output.received_reply);
+        assert!(!fences.any());
         Ok(())
     }
 
@@ -714,7 +783,8 @@ mod tests {
         let host = test_host(&build);
         let (entered, observed) = mpsc::channel();
         let (cancelled, confirmation) = mpsc::channel();
-        let execute = |_: Job, flag: &AtomicBool, _: &Fences| {
+        let execute = |_: Job, request: &Request, _: &Fences| {
+            let flag = &request.cancelled;
             entered.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
             while !flag.load(Ordering::Relaxed) && Instant::now() < deadline {

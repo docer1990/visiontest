@@ -1,3 +1,4 @@
+use crate::host_daemon::{Fences, Request};
 use crate::host_flow;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -5,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use visiontest::host_cli::{HostCommand, parse_command};
-use visiontest::host_operations::{OperationFailure, execute_operation};
+use visiontest::host_operations::{OperationFailure, execute_operation_if};
 use visiontest::host_process::run_inventory;
 use visiontest::target_admission::{AdmissionError, admit_target};
 
@@ -16,7 +17,7 @@ pub struct ExecutionOutput {
 
 enum Prepared {
     Command(HostCommand),
-    Flow(host_flow::Flow),
+    Flow(host_flow::Flow, Instant),
 }
 
 pub struct Job {
@@ -24,6 +25,39 @@ pub struct Job {
     cwd: std::path::PathBuf,
     environment: BTreeMap<String, String>,
     routing: BTreeMap<String, String>,
+}
+
+impl Job {
+    pub fn queue_deadline(&self, cutoff: Instant) -> Instant {
+        match &self.prepared {
+            Prepared::Flow(_, deadline) => cutoff.min(*deadline),
+            Prepared::Command(_) => cutoff,
+        }
+    }
+
+    pub fn expired(self, cancelled: &AtomicBool) -> ExecutionOutput {
+        let message = "Daemon queue wait expired before execution";
+        match self.prepared {
+            Prepared::Command(_) => ExecutionOutput {
+                streams: (1, String::new(), message.into()),
+                received_reply: false,
+            },
+            Prepared::Flow(flow, deadline) => flow.run(
+                cancelled,
+                deadline,
+                || {
+                    Err(OperationFailure {
+                        code: 1,
+                        http_status: None,
+                        uncertain: false,
+                        message: message.into(),
+                    })
+                },
+                &|| false,
+                || {},
+            ),
+        }
+    }
 }
 
 pub fn prepare(
@@ -70,7 +104,8 @@ pub fn prepare(
         };
         let mut flow = host_flow::parse(&args).map_err(usage)?;
         flow.prepare(cwd, cancelled, read_input).map_err(usage)?;
-        Prepared::Flow(flow)
+        let deadline = flow.deadline();
+        Prepared::Flow(flow, deadline)
     } else {
         Prepared::Command(parse_command(&args).map_err(|error| OperationFailure {
             code: error.code,
@@ -87,12 +122,8 @@ pub fn prepare(
     })
 }
 
-pub fn execute(
-    job: Job,
-    cancelled: &AtomicBool,
-    fences: &crate::host_daemon::Fences,
-) -> ExecutionOutput {
-    match dispatch(job, cancelled, fences) {
+pub fn execute(job: Job, request: &Request, fences: &Fences) -> ExecutionOutput {
+    match dispatch(job, request, fences) {
         Ok(result) => result,
         Err(error) => ExecutionOutput {
             streams: (error.code, String::new(), error.message),
@@ -103,9 +134,10 @@ pub fn execute(
 
 fn dispatch(
     job: Job,
-    cancelled: &AtomicBool,
-    fences: &crate::host_daemon::Fences,
+    request: &Request,
+    fences: &Fences,
 ) -> Result<ExecutionOutput, OperationFailure> {
+    let cancelled = &request.cancelled;
     let Job {
         prepared,
         cwd,
@@ -113,25 +145,18 @@ fn dispatch(
         routing,
     } = job;
     let cwd = cwd.as_path();
-    let platform = match &prepared {
-        Prepared::Command(command) => command.platform(),
-        Prepared::Flow(flow) => flow.platform,
+    let (platform, mutation) = match &prepared {
+        Prepared::Command(command) => (command.platform(), command.is_action()),
+        Prepared::Flow(flow, _) => (flow.platform, true),
     };
     let fence = fences.platform(platform);
-    let deadline = match &prepared {
-        Prepared::Flow(flow) => Some(flow.deadline()),
-        Prepared::Command(_) => None,
-    };
-    let mutation = match &prepared {
-        Prepared::Flow(_) => true,
-        Prepared::Command(command) => command.is_action(),
-    };
-    let admission = if mutation && fence.load(Ordering::Acquire) {
-        Err(OperationFailure {
-            message: "Platform fenced after an uncertain action. Restart the native backend and daemon before further actions.".into(),
-            code: 1, http_status: None, uncertain: false,
-        })
-    } else {
+    let admit = |deadline: Option<Instant>| {
+        if mutation && fence.load(Ordering::Acquire) {
+            return Err(OperationFailure {
+                message: "Platform fenced after an uncertain action. Restart the native backend and daemon before further actions.".into(),
+                code: 1, http_status: None, uncertain: false,
+            });
+        }
         admit_target(platform, cwd, &environment, &routing, |program, args| {
             let output = run_inventory(
                 program,
@@ -162,19 +187,21 @@ fn dispatch(
         .map(|_| ())
     };
     Ok(match prepared {
-        Prepared::Flow(flow) => flow.run(
+        Prepared::Flow(flow, deadline) => flow.run(
             cancelled,
-            deadline.expect("flow deadline"),
-            admission,
+            deadline,
+            || admit(Some(deadline)),
+            &|| request.can_send(),
             || fence.store(true, Ordering::Release),
         ),
         Prepared::Command(command) => {
-            admission?;
-            let stdout = run_operation(command, cwd, cancelled).inspect_err(|error| {
-                if error.uncertain {
-                    fence.store(true, Ordering::Release);
-                }
-            })?;
+            admit(None)?;
+            let stdout = run_operation(command, cwd, cancelled, || request.can_send())
+                .inspect_err(|error| {
+                    if error.uncertain {
+                        fence.store(true, Ordering::Release);
+                    }
+                })?;
             ExecutionOutput {
                 streams: command_output(stdout, mutation, crate::protocol::OUTPUT),
                 received_reply: mutation,
@@ -187,12 +214,14 @@ pub fn run_operation(
     command: HostCommand,
     cwd: &Path,
     cancelled: &AtomicBool,
+    can_send: impl FnOnce() -> bool,
 ) -> Result<String, OperationFailure> {
-    execute_operation(
+    execute_operation_if(
         command,
         cwd,
         Instant::now() + Duration::from_secs(35),
         cancelled,
+        can_send,
     )
     .map_err(|mut error| {
         if error.code == 3 {

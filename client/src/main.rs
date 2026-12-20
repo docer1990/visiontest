@@ -193,11 +193,11 @@ fn print_lifecycle(action: &[String], response: Option<Value>) -> Result<()> {
                 .transpose()?
                 .unwrap_or(false);
             if action.len() == 2 {
-                println!("{}", json!({"accepted": accepted}));
+                writeln!(io::stdout().lock(), "{}", json!({"accepted": accepted}))?;
             } else if accepted {
-                println!("Daemon stopping.");
+                writeln!(io::stdout().lock(), "Daemon stopping.")?;
             } else {
-                println!("Daemon stopped.");
+                writeln!(io::stdout().lock(), "Daemon stopped.")?;
             }
         }
         _ => {
@@ -207,19 +207,22 @@ fn print_lifecycle(action: &[String], response: Option<Value>) -> Result<()> {
                 None => json!({"running": false}),
             };
             if action.len() == 2 {
-                println!("{status}");
+                writeln!(io::stdout().lock(), "{status}")?;
             } else if status.get("pid").is_some() {
-                println!(
+                writeln!(
+                    io::stdout().lock(),
                     "Daemon running (PID {}, compatible={}).",
-                    status["pid"], status["compatible"]
-                );
+                    status["pid"],
+                    status["compatible"]
+                )?;
                 if status["fenced"] == true {
-                    println!(
+                    writeln!(
+                        io::stdout().lock(),
                         "Platform fenced. Restart the native backend and daemon before further actions."
-                    );
+                    )?;
                 }
             } else {
-                println!("Daemon stopped.");
+                writeln!(io::stdout().lock(), "Daemon stopped.")?;
             }
         }
     }
@@ -402,13 +405,14 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
             return Ok(0);
         }
         [arg] if arg == "--version" => {
-            println!("visiontest version {version}");
+            writeln!(io::stdout().lock(), "visiontest version {version}")?;
             return Ok(0);
         }
         [arg] if matches!(arg.as_str(), "--help" | "-h") => {
-            println!(
+            writeln!(
+                io::stdout().lock(),
                 "Usage: visiontest <get_device_info|screenshot|get_ui_hierarchy|tap_by_coordinates|swipe|swipe_direction|press_home|press_back|clear_text|press_key|dismiss_keyboard|handle_alert|flow|daemon|init|serve>"
-            );
+            )?;
             return Ok(0);
         }
         _ => (),
@@ -430,7 +434,7 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
         let cwd = env::current_dir()?;
         let action = command.is_action();
         return Ok(
-            match host_dispatch::run_operation(command, &cwd, &interrupted) {
+            match host_dispatch::run_operation(command, &cwd, &interrupted, || true) {
                 Ok(mut output) => {
                     output.push('\n');
                     standalone_output_code(&output, action)
@@ -489,14 +493,18 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
     if let Route::Lifecycle(action) = route(&arguments) {
         let action_words = action.iter().map(String::as_str).collect::<Vec<_>>();
         match action_words.as_slice() {
-            [] | ["-h"] | ["--help"] => println!("{LIFECYCLE_USAGE}"),
+            [] | ["-h"] | ["--help"] => writeln!(io::stdout().lock(), "{LIFECYCLE_USAGE}")?,
             ["start"] | ["start", "--json"] => {
                 connect(start()?, true)?;
                 let pid = runtime.pid()?;
                 if action.len() == 2 {
-                    println!("{}", json!({"running": true, "pid": pid}));
+                    writeln!(
+                        io::stdout().lock(),
+                        "{}",
+                        json!({"running": true, "pid": pid})
+                    )?;
                 } else {
-                    println!("Daemon running (PID {pid}).");
+                    writeln!(io::stdout().lock(), "Daemon running (PID {pid}).")?;
                 }
             }
             ["status" | "stop"] | ["status" | "stop", "--json"] => {
@@ -507,14 +515,14 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
                 print_lifecycle(action, response)?;
             }
             _ => {
-                eprintln!("{LIFECYCLE_USAGE}");
+                let _ = writeln!(io::stderr().lock(), "{LIFECYCLE_USAGE}");
                 return Ok(2);
             }
         }
         return Ok(0);
     }
     if let Some(help) = visiontest::host_cli::command_help(&arguments) {
-        print!("{help}");
+        write!(io::stdout().lock(), "{help}")?;
         return Ok(0);
     }
     if arguments.first().is_some_and(|arg| arg == "flow") {
@@ -524,12 +532,12 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
             }
             Ok(_) => (),
             Err(error) => {
-                eprintln!("{error:#}");
+                let _ = writeln!(io::stderr().lock(), "{error:#}");
                 return Ok(host_flow::preflight_code(&error));
             }
         }
     } else if let Err(error) = visiontest::host_cli::parse_command(&arguments) {
-        eprintln!("{}", error.message);
+        let _ = writeln!(io::stderr().lock(), "{}", error.message);
         return Ok(error.code);
     }
     connect(start()?, true)?.execute(execution_request(arguments)?, false)

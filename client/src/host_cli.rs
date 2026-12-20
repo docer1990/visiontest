@@ -505,14 +505,20 @@ fn action_help(command: &str, action: Action) -> String {
         ),
     };
     let platform = if action.platform_error(Platform::Ios).is_some() {
-        "Target platform (android only)"
+        "--platform=android        Target platform (Android only)"
+    } else if action.platform_error(Platform::Android).is_some() {
+        "--platform=ios            Target platform (iOS only)"
     } else {
-        "Target platform: android or ios"
+        "--platform=(android|ios)  Target platform: android or ios"
     };
-    let scope = if action.app_scoped() {
-        "iOS app scope:\n  --bundle-id=<text>  Target app bundle ID on iOS; omit only for Springboard\n\n"
-    } else {
-        ""
+    let scope = match action {
+        Action::DismissKeyboard => {
+            "iOS app scope:\n  --bundle-id=<text>  Target app bundle ID (default: active app)\n\n"
+        }
+        Action::HandleAlert => {
+            "iOS app scope:\n  --bundle-id=<text>  Search this app (default: active app), then SpringBoard\n\n"
+        }
+        _ => "",
     };
     let extra_option = match action {
         Action::Swipe => "  --steps=<int>                 Positive swipe steps (default 20)\n",
@@ -522,6 +528,6 @@ fn action_help(command: &str, action: Action) -> String {
         _ => "",
     };
     format!(
-        "Usage: visiontest {command} [<options>]{positionals}\n\n  {description}\n\n{scope}Options:\n  --json                        Output one unwrapped JSON result object\n  -p, --platform=(android|ios)  {platform}\n{extra_option}  -h, --help                    Show this message and exit\n{arguments}"
+        "Usage: visiontest {command} [<options>]{positionals}\n\n  {description}\n\n{scope}Options:\n  --json                        Output one unwrapped JSON result object\n  -p, {platform}\n{extra_option}  -h, --help                    Show this message and exit\n{arguments}"
     )
 }

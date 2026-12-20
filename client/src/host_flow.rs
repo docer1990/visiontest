@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use visiontest::actions::action_response;
 use visiontest::host_cli::HostCommand;
 use visiontest::host_http::{HostHttp, HttpError};
-use visiontest::host_operations::send_rpc;
+use visiontest::host_operations::send_rpc_if;
 use visiontest::read_operations::{Platform, RpcOutcome};
 
 const STEP_BUDGET: Duration = Duration::from_secs(35);
@@ -94,6 +94,10 @@ impl Failure {
         }
     }
 
+    fn step_timeout() -> Self {
+        Self::new(1, "TimeoutException", "Flow step deadline exceeded")
+    }
+
     fn from_http(error: HttpError) -> Self {
         let kind = match error {
             HttpError::Deadline { .. } => "TimeoutException",
@@ -144,26 +148,34 @@ impl Flow {
         self,
         cancelled: &AtomicBool,
         deadline: Instant,
-        admission: Result<(), visiontest::host_operations::OperationFailure>,
+        admit: impl FnOnce() -> Result<(), visiontest::host_operations::OperationFailure>,
+        can_send: &dyn Fn() -> bool,
         on_uncertain: impl FnOnce(),
     ) -> ExecutionOutput {
-        let backend = admission
-            .map_err(|e| Failure::new(e.code, "AdmissionError", e.message))
-            .and_then(|()| {
-                if Instant::now() >= deadline {
-                    return Err(Failure::new(
-                        1,
-                        "TimeoutException",
-                        "Flow deadline exceeded during target discovery",
-                    ));
-                }
-                Ok(())
-            })
-            .and_then(|()| {
-                HostHttp::for_platform(self.platform)
-                    .map_err(|e| Failure::new(1, "IOException", e.to_string()))
-            });
-        let (report, failure, received_reply) = execute(&self, backend, cancelled, deadline);
+        let admission = if Instant::now() >= deadline {
+            Err(Failure::new(
+                1,
+                "TimeoutException",
+                "Flow deadline exceeded before target discovery",
+            ))
+        } else {
+            let result = admit();
+            if Instant::now() >= deadline {
+                Err(Failure::new(
+                    1,
+                    "TimeoutException",
+                    "Flow deadline exceeded during target discovery",
+                ))
+            } else {
+                result.map_err(|e| Failure::new(e.code, "AdmissionError", e.message))
+            }
+        };
+        let backend = admission.and_then(|()| {
+            HostHttp::for_platform(self.platform)
+                .map_err(|e| Failure::new(1, "IOException", e.to_string()))
+        });
+        let (report, failure, received_reply) =
+            execute(&self, backend, cancelled, deadline, can_send);
         if failure.as_ref().is_some_and(|f| f.uncertain) {
             on_uncertain();
         }
@@ -257,7 +269,7 @@ pub fn run_standalone(args: &[String], cancelled: &AtomicBool) -> Result<u8> {
         ) {
             Ok(()) => {
                 let deadline = flow.deadline();
-                let output = flow.run(cancelled, deadline, Ok(()), || {});
+                let output = flow.run(cancelled, deadline, || Ok(()), &|| true, || {});
                 received_reply = output.received_reply;
                 output.streams
             }
@@ -459,6 +471,7 @@ fn execute(
     backend: Result<HostHttp, Failure>,
     cancelled: &AtomicBool,
     deadline: Instant,
+    can_send: &dyn Fn() -> bool,
 ) -> (Value, Option<Failure>, bool) {
     let Input::Inline(prepared) = &flow.input else {
         unreachable!("flow inputs must be prepared")
@@ -485,6 +498,7 @@ fn execute(
                 http.as_ref().expect("admitted flow"),
                 deadline.min(Instant::now() + flow.step_budget),
                 cancelled,
+                can_send,
             ) {
                 Ok(result) => ("succeeded", "confirmed", result, Value::Null),
                 Err(mut outcome) => {
@@ -554,6 +568,7 @@ fn perform_step(
     http: &HostHttp,
     deadline: Instant,
     cancelled: &AtomicBool,
+    can_send: &dyn Fn() -> bool,
 ) -> Result<Value, Failure> {
     let healthy = http
         .health(deadline.min(Instant::now() + HEALTH_BUDGET), cancelled)
@@ -566,11 +581,7 @@ fn perform_step(
         ));
     }
     if Instant::now() >= deadline {
-        return Err(Failure::new(
-            1,
-            "TimeoutException",
-            "Flow step deadline exceeded",
-        ));
+        return Err(Failure::step_timeout());
     }
     if !healthy {
         return Err(Failure::new(
@@ -579,34 +590,38 @@ fn perform_step(
             "Automation server is not running. Run 'start_automation_server' first.",
         ));
     }
-    let raw =
-        send_rpc(http, &command.request(), deadline, cancelled).map_err(Failure::from_http)?;
-    classify_response(&raw)
+    let raw = send_rpc_if(http, &command.request(), deadline, cancelled, can_send)
+        .map_err(Failure::from_http)?;
+    classify_response(&raw, deadline)
 }
 
-fn classify_response(raw: &[u8]) -> Result<Value, Failure> {
+fn classify_response(raw: &[u8], deadline: Instant) -> Result<Value, Failure> {
     let malformed = |message: String| {
         let mut failure = Failure::new(1, "CommandExecutionException", message);
         failure.uncertain = true;
         failure
     };
-    match action_response(raw).map_err(|error| malformed(error.to_string()))? {
+    let outcome = match action_response(raw).map_err(|error| malformed(error.to_string()))? {
         RpcOutcome::Error(error) => {
             let message = error["message"].as_str().unwrap_or("Operation failed");
             let mut failure = Failure::new(1, "RpcError", message);
             failure.result = json!({"error": error});
             Err(failure)
         }
+        RpcOutcome::Result(result) if result["success"] == true => Ok(result),
         RpcOutcome::Result(result) => {
-            if result["success"] == true {
-                return Ok(result);
-            }
             let message = result["error"].as_str().unwrap_or("Operation failed");
             let mut failure = Failure::new(1, "OperationFailure", message);
             failure.result = result;
             Err(failure)
         }
+    };
+    if Instant::now() >= deadline {
+        let mut timeout = Failure::step_timeout();
+        timeout.result = outcome.unwrap_or_else(|failure| failure.result);
+        return Err(timeout);
     }
+    outcome
 }
 
 fn write_text(mut output: impl Write, report: &Value, failure: Option<&Failure>) -> io::Result<()> {
@@ -783,8 +798,13 @@ mod tests {
             "--json",
         ]))
         .unwrap();
-        let (report, failure, received_reply) =
-            execute(&flow, Ok(http), &AtomicBool::new(false), flow.deadline());
+        let (report, failure, received_reply) = execute(
+            &flow,
+            Ok(http),
+            &AtomicBool::new(false),
+            flow.deadline(),
+            &|| true,
+        );
         let listener = server.join().unwrap();
         listener.set_nonblocking(true).unwrap();
         assert!(
@@ -807,7 +827,69 @@ mod tests {
     }
 
     #[test]
+    fn discovery_failure_after_flow_deadline_reports_timeout() {
+        let flow = parse(&words(&[
+            "flow",
+            "-p",
+            "ios",
+            "--step",
+            "press_home",
+            "--json",
+        ]))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let output = flow.run(
+            &AtomicBool::new(false),
+            deadline,
+            || {
+                thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                Err(visiontest::host_operations::OperationFailure {
+                    code: 4,
+                    message: "No available simulator".into(),
+                    http_status: None,
+                    uncertain: false,
+                })
+            },
+            &|| unreachable!(),
+            || unreachable!(),
+        );
+        let (code, stdout, stderr) = output.streams;
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(report["error"]["type"], "TimeoutException", "{stderr}");
+        assert_eq!(code, 1);
+        assert_eq!(report["skippedSteps"], json!(["step-1"]));
+        assert!(!output.received_reply);
+    }
+
+    #[test]
+    fn late_validated_replies_time_out_with_confirmed_evidence() {
+        let expired = Instant::now();
+        for reply in [
+            json!({"result":{"success":true,"details":"done"}}),
+            json!({"result":{"success":false,"error":"outside viewport"}}),
+            json!({"error":{"code":-32000,"message":"outside viewport"}}),
+        ] {
+            let mut envelope = reply.clone();
+            envelope["jsonrpc"] = json!("2.0");
+            envelope["id"] = json!(1);
+            let failure = classify_response(&serde_json::to_vec(&envelope).unwrap(), expired)
+                .expect_err("late reply must stop the flow");
+            assert_eq!(failure.kind, "TimeoutException");
+            assert!(!failure.uncertain);
+            assert_eq!(
+                failure.result,
+                reply.get("result").unwrap_or(&reply).clone()
+            );
+        }
+        let malformed = br#"{"jsonrpc":"2.0","id":1,"result":{"success":"true"}}"#;
+        let failure = classify_response(malformed, expired).unwrap_err();
+        assert!(failure.uncertain);
+        assert!(failure.result.is_null());
+    }
+
+    #[test]
     fn regression_only_matching_action_replies_confirm_dispatch() {
+        let deadline = Instant::now() + STEP_BUDGET;
         for raw in [
             r#"{"jsonrpc":"2.0","id":1,"result":{"success":true},"error":null}"#,
             r#"{"jsonrpc":"2.0","id":1,"result":null,"error":{"code":-1,"message":"bad"}}"#,
@@ -825,14 +907,18 @@ mod tests {
             r#"{"result":{"success":true}}"#,
         ] {
             assert!(
-                classify_response(raw.as_bytes())
+                classify_response(raw.as_bytes(), deadline)
                     .err()
                     .is_some_and(|f| f.uncertain),
                 "{raw}"
             );
         }
         assert!(
-            classify_response(br#"{"jsonrpc":"2.0","id":1.0,"result":{"success":true}}"#).is_ok()
+            classify_response(
+                br#"{"jsonrpc":"2.0","id":1.0,"result":{"success":true}}"#,
+                deadline
+            )
+            .is_ok()
         );
     }
 
@@ -861,7 +947,9 @@ mod tests {
                 true,
             ),
         ] {
-            let result = classify_response(raw.as_bytes()).err().unwrap();
+            let result = classify_response(raw.as_bytes(), Instant::now() + STEP_BUDGET)
+                .err()
+                .unwrap();
             assert_eq!(result.uncertain, expected, "{raw}");
         }
     }

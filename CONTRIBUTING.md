@@ -28,12 +28,16 @@ server separately. Run `visiontest --help` for the ported commands
 and `visiontest flow --help` for input and timeout options. The installed
 runtime still uses the bundled JAR by default.
 
-The experimental host accepts up to 4,096 actions per flow. Use `--file` for
+The experimental host accepts up to 4,096 actions per flow and 64 tokens
+per action, including the command. Use `--file` for
 regular files and `--stdin` for pipes. Both inputs have an 8 MiB limit.
 The host waits up to five seconds for a file before failing preflight.
 A stalled filesystem read may continue in the background. If both reader
 slots are occupied, use `--stdin` or retry after the filesystem recovers.
-Target discovery counts towards `--timeout`. The report reserves space for diagnostics
+The flow timeout starts after input validation and includes queue wait and
+target discovery. Step timeouts include response validation. A timeout after
+a confirmed reply stops the flow and retains the result within the report budget.
+The report reserves space for diagnostics
 and marks results that exceed the shared 48 MiB result budget as omitted.
 
 If an action loses its reply or receives an invalid response, inspect the UI
@@ -54,7 +58,9 @@ The experimental MCP server also blocks further actions on the affected
 platform for the rest of the session if an action has an uncertain outcome,
 including cancellation after dispatch. Reads and the other platform remain
 available. Inspect the UI and restart the native backend and MCP session
-before resuming actions. MCP swipes require positive steps and default to 20.
+before resuming actions. An MCP action can wait up to ten seconds in the
+queue and has ten seconds to execute once it starts. MCP swipes require
+positive steps and default to 20.
 
 The Rust daemon prepares up to eight flows at once. A flow waiting for
 stdin leaves the device worker free. Check `daemon status --json` for the

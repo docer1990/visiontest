@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -26,7 +27,7 @@ class Backend(http.server.BaseHTTPRequestHandler):
             return False
         _, entered, release = hold
         entered.set()
-        release.wait(timeout=10)
+        release.wait(timeout=20)
         return True
 
     def log_message(self, *_):
@@ -43,8 +44,13 @@ class Backend(http.server.BaseHTTPRequestHandler):
         assert self.path == "/health"
         if self.hold_response("health"):
             return
-        self.hold_response("before_health_success")
-        self.send_json({"status": "ok"})
+        if len(self.server.actions) >= self.server.pause_after:
+            self.hold_response("before_health_success")
+        try:
+            self.send_json({"status": "ok"})
+        except (BrokenPipeError, ConnectionResetError):
+            # A cancelled probe can disconnect before we release it.
+            pass
 
     def do_POST(self):
         assert self.path == "/jsonrpc"
@@ -85,6 +91,7 @@ class Backend(http.server.BaseHTTPRequestHandler):
                 **({"sdkVersion": 36} if self.server.server_port == 9008 else {"osVersion": "26"}),
             }
         elif request["method"] == "ui.dumpHierarchy":
+            self.hold_response("hierarchy")
             self.server.hierarchy_requests.append(request["params"])
             if request["params"].get("bundleId") == "com.example.missing":
                 self.send_json({
@@ -198,6 +205,7 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             server.hierarchy_requests = []
             server.actions = []
             server.hold = None
+            server.pause_after = 0
             server.action_reply_size = 0
             server.action_reply = {"result": {"success": True, "extra": "preserved"}}
             server.fail_posts = False
@@ -345,23 +353,102 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         assert disconnected.returncode == 1, disconnected
         assert (len(android.actions), len(ios.actions)) == counts, disconnected
 
-        # Disconnect after the worker starts the health check but before it succeeds.
+        # Interrupt or disconnect after the worker starts a successful health probe.
+        for interrupt in (False, True):
+            entered, release = threading.Event(), threading.Event()
+            android.hold = ("before_health_success", entered, release)
+            with subprocess.Popen(
+                [binary, "serve"], env=env, cwd=root, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as probing:
+                try:
+                    probing.stdin.write(payload.splitlines(keepends=True)[0])
+                    probing.stdin.flush()
+                    assert entered.wait(timeout=5), "MCP did not start /health"
+                    if interrupt:
+                        probing.send_signal(signal.SIGTERM)
+                    else:
+                        probing.stdin.close()
+                        probing.stdout.close()
+                finally:
+                    android.hold = None
+                    release.set()
+                assert probing.wait(timeout=10) == (0 if interrupt else 1), probing.stderr.read()
+                assert len(android.actions) == counts[0], android.actions[counts[0]:]
+
+        # Expire the action while the single worker is still serving a longer read.
         entered, release = threading.Event(), threading.Event()
-        android.hold = ("before_health_success", entered, release)
+        android.hold = ("hierarchy", entered, release)
         with subprocess.Popen(
             [binary, "serve"], env=env, cwd=root, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        ) as probing:
+        ) as waiting:
             try:
-                probing.stdin.write(payload.splitlines(keepends=True)[0])
-                probing.stdin.close()
-                assert entered.wait(timeout=5), "MCP did not start /health"
-                probing.stdout.close()
+                waiting.stdin.write(b'{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"get_ui_hierarchy"}}\n')
+                waiting.stdin.flush()
+                assert entered.wait(timeout=5)
+                waiting.stdin.write(payload.splitlines(keepends=True)[0])
+                waiting.stdin.close()
+                assert select.select([waiting.stdout], [], [], 14)[0], "action timeout delayed by read"
+                timeout = json.loads(waiting.stdout.readline())
+                assert timeout["id"] == 0 and "ERR_TIMEOUT" in timeout["result"]["content"][0]["text"], timeout
             finally:
                 android.hold = None
                 release.set()
-            assert probing.wait(timeout=10) == 1, probing.stderr.read()
-            assert len(android.actions) == counts[0], android.actions[counts[0]:]
+            assert waiting.wait(timeout=5) == 0, waiting.stderr.read()
+            assert json.loads(waiting.stdout.readline())["id"] == 9
+            assert not waiting.stdout.read()
+        assert len(android.actions) == counts[0]
+
+        # A short flow timeout must release its queue slot while the worker is busy.
+        entered, release = threading.Event(), threading.Event()
+        android.hold = ("before_health_success", entered, release)
+        with subprocess.Popen(
+            [binary, "get_device_info", "-p", "android"], env=env, cwd=root,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as busy:
+            try:
+                assert entered.wait(timeout=5)
+                queued = subprocess.run(
+                    [binary, "flow", "-p", "android", "--step", "press_home", "--timeout", "50", "--json"],
+                    env=env, cwd=root, capture_output=True, timeout=3,
+                )
+                assert queued.returncode == 1, queued
+                report = json.loads(queued.stdout)
+                assert report["error"]["type"] == "TimeoutException", report
+                assert report["skippedSteps"] == ["step-1"], report
+                assert json.loads(cli("daemon", "status", "--json").stdout)["queued"] == 0
+            finally:
+                android.hold = None
+                release.set()
+            assert busy.wait(timeout=5) == 0
+        assert len(android.actions) == counts[0]
+
+        # A dead daemon client must not dispatch the current action or fence the platform.
+        for arguments, completed in [
+            (["press_home"], 0),
+            (["flow", "--step", "press_home", "--step", "press_back"], 1),
+        ]:
+            before = len(android.actions)
+            entered, release = threading.Event(), threading.Event()
+            android.pause_after = before + completed
+            android.hold = ("before_health_success", entered, release)
+            with subprocess.Popen(
+                [binary, *arguments, "-p", "android"], env=env, cwd=root,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as probing:
+                try:
+                    assert entered.wait(timeout=5), "daemon did not start /health"
+                    probing.kill()
+                    probing.wait(timeout=5)
+                finally:
+                    android.hold = None
+                    android.pause_after = 0
+                    release.set()
+            # This serialized read completes only after the cancelled job leaves the worker.
+            assert cli("get_device_info", "-p", "android").returncode == 0
+            assert android.actions[before:] == [("device.pressHome", {})] * completed
+            assert not json.loads(cli("daemon", "status", "--json").stdout)["fenced"]
 
         # A valid raw reply can fit HTTP exactly but leave no room for the CLI newline.
         before = len(android.actions)

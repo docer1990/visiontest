@@ -72,3 +72,28 @@ fn unavailable_stderr_preserves_top_level_failure() {
         .unwrap();
     assert_eq!(status.code(), Some(1));
 }
+
+#[test]
+fn rust_client_handles_closed_pipes_before_daemon_dispatch() {
+    let runtime = std::path::Path::new("/tmp").join(uuid::Uuid::new_v4().to_string());
+    for (args, code) in [
+        (&["--help"][..], 1),
+        (&["press_home", "--help"], 1),
+        (&["press_home"], 2),
+        (&["flow", "-p", "ios", "--step", "press_back"], 5),
+        (&["daemon", "status", "--json"], 1),
+    ] {
+        let status = Command::new(env!("CARGO_BIN_EXE_visiontest"))
+            .env("VISIONTEST_EXPERIMENTAL_RUST_HOST", "1")
+            .env("VISIONTEST_DAEMON_DIR", &runtime)
+            .args(args)
+            .stdout(broken_pipe())
+            .stderr(broken_pipe())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(code), "{args:?}");
+    }
+    if runtime.exists() {
+        std::fs::remove_dir_all(runtime).unwrap();
+    }
+}

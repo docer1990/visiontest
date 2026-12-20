@@ -1,13 +1,12 @@
 use crate::host_daemon::Fences;
 use anyhow::Result;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use visiontest::actions::{
@@ -38,7 +37,7 @@ pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
         interrupted,
         |command, deadline, cancelled| {
             execute_operation_if(command, &cwd, deadline, cancelled, || {
-                check_reply_pipe(stdout.as_fd()).is_ok()
+                !interrupted.load(Ordering::Acquire) && check_reply_pipe(stdout.as_fd()).is_ok()
             })
         },
     )
@@ -73,7 +72,120 @@ impl Read for InterruptibleInput<'_> {
     }
 }
 
-type Pending = Mutex<HashMap<String, Arc<AtomicBool>>>;
+#[derive(Default)]
+struct QueueState {
+    jobs: VecDeque<Job>,
+    pending: HashMap<String, Arc<AtomicBool>>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct CallQueue {
+    state: Mutex<QueueState>,
+    changed: Condvar,
+}
+
+impl CallQueue {
+    fn enqueue(&self, id: Value, call: PreparedCall) -> Result<(), &'static str> {
+        let key = id.to_string();
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Err("MCP tool worker stopped");
+        }
+        if state.pending.contains_key(&key) {
+            return Err("An MCP request with this id is already pending");
+        }
+        if state.jobs.len() >= MAX_QUEUED_CALLS {
+            return Err("MCP tool queue is full");
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        state.pending.insert(key, Arc::clone(&cancelled));
+        state.jobs.push_back(Job {
+            id,
+            call,
+            cancelled,
+        });
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    fn cancel(&self, id: &Value) {
+        let mut state = self.state.lock().unwrap();
+        let key = id.to_string();
+        if let Some(flag) = state.pending.get(&key) {
+            flag.store(true, Ordering::Release);
+            if let Some(index) = state.jobs.iter().position(|job| job.id == *id) {
+                state.jobs.remove(index);
+                state.pending.remove(&key);
+                self.changed.notify_all();
+            }
+        }
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap().closed = true;
+        self.changed.notify_all();
+    }
+
+    fn abort(&self, interrupted: &AtomicBool) {
+        let mut state = self.state.lock().unwrap();
+        interrupted.store(true, Ordering::Release);
+        state.closed = true;
+        for flag in state.pending.values() {
+            flag.store(true, Ordering::Release);
+        }
+        state.jobs.clear();
+        self.changed.notify_all();
+    }
+
+    fn next(&self) -> Option<Job> {
+        let state = self.state.lock().unwrap();
+        let mut state = self
+            .changed
+            .wait_while(state, |s| s.jobs.is_empty() && !s.closed)
+            .unwrap();
+        let job = state.jobs.pop_front();
+        self.changed.notify_all();
+        job
+    }
+
+    // Only one of the worker and the expiry thread can claim a queued call.
+    // A short action deadline can precede an earlier read's deadline.
+    fn next_expired(&self, interrupted: &AtomicBool) -> Option<Job> {
+        let mut state = self.state.lock().unwrap();
+        while !interrupted.load(Ordering::Acquire) {
+            if let Some((index, job)) = state
+                .jobs
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, job)| job.call.queue_deadline)
+            {
+                let left = job
+                    .call
+                    .queue_deadline
+                    .saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return state.jobs.remove(index);
+                }
+                state = self.changed.wait_timeout(state, left).unwrap().0;
+            } else if state.closed {
+                break;
+            } else {
+                state = self.changed.wait(state).unwrap();
+            }
+        }
+        None
+    }
+
+    fn finish(&self, id: &Value) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .pending
+            .remove(&id.to_string())
+            .is_some_and(|flag| !flag.load(Ordering::Acquire))
+    }
+}
 
 struct Job {
     id: Value,
@@ -119,12 +231,29 @@ fn serve_stream(
     + Send,
 ) -> Result<()> {
     let output = Mutex::new(output);
-    let pending = Pending::default();
-    let (queue, jobs) = sync_channel::<Job>(MAX_QUEUED_CALLS);
+    let queue = CallQueue::default();
     thread::scope(|scope| {
+        let expiry = scope.spawn(|| -> Result<()> {
+            while let Some(job) = queue.next_expired(interrupted) {
+                if queue.finish(&job.id) && !interrupted.load(Ordering::Acquire) {
+                    let reply = success(
+                        &job.id,
+                        text_result(&PreparedCall::timeout_message(
+                            job.call.name,
+                            job.call.timeout_ms,
+                        )),
+                    );
+                    if let Err(error) = write_reply(&output, &reply) {
+                        queue.abort(interrupted);
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(())
+        });
         let worker = scope.spawn(|| {
             let fences = Fences::default();
-            for job in jobs {
+            while let Some(job) = queue.next() {
                 let Job {
                     id,
                     call,
@@ -137,43 +266,42 @@ fn serve_stream(
                         if let Some(fd) = reply_fd
                             && let Err(error) = check_reply_pipe(fd)
                         {
-                            interrupted.store(true, Ordering::Release);
+                            queue.abort(interrupted);
                             return Err(error.into());
                         }
                         Some(call.run(&mut execute, &cancelled, &fences))
                     };
-                let send = {
-                    let mut pending = pending.lock().unwrap();
-                    pending.remove(&id.to_string());
-                    !cancelled.load(Ordering::Acquire) && !interrupted.load(Ordering::Acquire)
-                };
-                if send
+                if queue.finish(&id)
+                    && !interrupted.load(Ordering::Acquire)
                     && let Some(reply) = reply
                     && let Err(error) = write_reply(&output, &success(&id, reply))
                 {
-                    interrupted.store(true, Ordering::Release);
+                    queue.abort(interrupted);
                     return Err(error);
                 }
             }
             Ok(())
         });
-        let reading = read_messages(input, &output, version, interrupted, &pending, &queue);
-        if reading.is_err() {
-            interrupted.store(true, Ordering::Release);
+        let reading = read_messages(input, &output, version, interrupted, &queue);
+        if reading.is_err() || interrupted.load(Ordering::Acquire) {
+            queue.abort(interrupted);
+        } else {
+            queue.close();
         }
-        drop(queue);
         while !worker.is_finished() {
             if interrupted.load(Ordering::Acquire) {
-                for cancelled in pending.lock().unwrap().values() {
-                    cancelled.store(true, Ordering::Release);
-                }
+                queue.abort(interrupted);
+                break;
             }
             thread::sleep(Duration::from_millis(10));
         }
         let writing = worker
             .join()
             .map_err(|_| anyhow::anyhow!("MCP worker panicked"))?;
-        reading.and(writing)
+        let timeouts = expiry
+            .join()
+            .map_err(|_| anyhow::anyhow!("MCP expiry thread panicked"))?;
+        reading.and(writing).and(timeouts)
     })
 }
 
@@ -182,8 +310,7 @@ fn read_messages(
     output: &Mutex<impl Write>,
     version: &str,
     interrupted: &AtomicBool,
-    pending: &Pending,
-    queue: &SyncSender<Job>,
+    queue: &CallQueue,
 ) -> Result<()> {
     let mut line = Vec::new();
     while !interrupted.load(Ordering::Acquire) {
@@ -215,13 +342,9 @@ fn read_messages(
         };
         match dispatch {
             Some(Dispatch::Reply(reply)) => write_reply(output, &reply)?,
-            Some(Dispatch::Cancel(id)) => {
-                if let Some(cancelled) = pending.lock().unwrap().get(&id.to_string()) {
-                    cancelled.store(true, Ordering::Release);
-                }
-            }
+            Some(Dispatch::Cancel(id)) => queue.cancel(&id),
             Some(Dispatch::ToolCall(id, call)) => {
-                if let Err(message) = enqueue(id.clone(), call, pending, queue) {
+                if let Err(message) = queue.enqueue(id.clone(), call) {
                     write_reply(output, &failure(id, -32603, message))?;
                 }
             }
@@ -230,33 +353,6 @@ fn read_messages(
         if oversized {
             break;
         }
-    }
-    Ok(())
-}
-
-fn enqueue(
-    id: Value,
-    call: PreparedCall,
-    pending: &Pending,
-    queue: &SyncSender<Job>,
-) -> Result<(), &'static str> {
-    let key = id.to_string();
-    let mut pending = pending.lock().unwrap();
-    if pending.contains_key(&key) {
-        return Err("An MCP request with this id is already pending");
-    }
-    let cancelled = Arc::new(AtomicBool::new(false));
-    pending.insert(key.clone(), Arc::clone(&cancelled));
-    if let Err(error) = queue.try_send(Job {
-        id,
-        call,
-        cancelled,
-    }) {
-        pending.remove(&key);
-        return Err(match error {
-            TrySendError::Full(_) => "MCP tool queue is full",
-            TrySendError::Disconnected(_) => "MCP tool worker stopped",
-        });
     }
     Ok(())
 }
@@ -340,37 +436,45 @@ struct PreparedCall {
     command: HostCommand,
     name: &'static str,
     timeout_ms: u64,
-    deadline: Instant,
+    queue_deadline: Instant,
 }
 
 impl PreparedCall {
+    fn timeout_message(name: &str, timeout_ms: u64) -> String {
+        format!(
+            "Operation timed out: Tool '{name}' timed out after {timeout_ms}ms [Code: ERR_TIMEOUT]"
+        )
+    }
+
     fn run(
         self,
         execute: &mut impl FnMut(HostCommand, Instant, &AtomicBool) -> Result<String, OperationFailure>,
         cancelled: &AtomicBool,
         fences: &Fences,
     ) -> Value {
-        let timeout = || {
-            format!(
-                "Operation timed out: Tool '{}' timed out after {}ms [Code: ERR_TIMEOUT]",
-                self.name, self.timeout_ms
-            )
-        };
         let fence = fences.platform(self.command.platform());
         let action = self.command.is_action();
+        let started = Instant::now();
         let text = if action && fence.load(Ordering::Acquire) {
             "Platform fenced after an uncertain action. Inspect the UI and restart the native backend and MCP session before further actions.".into()
-        } else if Instant::now() >= self.deadline {
-            timeout()
+        } else if started >= self.queue_deadline {
+            Self::timeout_message(self.name, self.timeout_ms)
         } else {
             // Record dispatch uncertainty even when the worker suppresses a cancelled reply.
-            let result = execute(self.command, self.deadline, cancelled);
+            let deadline = if action {
+                started + Duration::from_millis(self.timeout_ms)
+            } else {
+                self.queue_deadline
+            };
+            let result = execute(self.command, deadline, cancelled);
             if action && result.as_ref().is_err_and(|error| error.uncertain) {
                 fence.store(true, Ordering::Release);
             }
             match result {
                 Ok(text) => text,
-                Err(error) if !error.uncertain && Instant::now() >= self.deadline => timeout(),
+                Err(error) if !error.uncertain && Instant::now() >= deadline => {
+                    Self::timeout_message(self.name, self.timeout_ms)
+                }
                 Err(error) => match error.http_status {
                     Some(status) => format!(
                         "Command execution failed (code: {status}): {} [Code: ERR_CMD_FAILED]",
@@ -431,8 +535,16 @@ fn prepare_call(id: Value, params: &Value) -> Dispatch {
         }
         ToolOperation::Hierarchy => {
             let bundle_id = match tool.platform {
+                Platform::Android
+                    if arguments.is_some_and(|args| args.get("bundleId").is_some()) =>
+                {
+                    return invalid_argument_reply("bundleId is only supported on iOS");
+                }
                 Platform::Android => None,
                 Platform::Ios => match optional_string("bundleId") {
+                    Ok(Some(id)) if id.trim().is_empty() => {
+                        return invalid_argument_reply("bundleId must not be blank");
+                    }
                     Ok(bundle_id) => bundle_id,
                     Err(message) => return invalid_argument_reply(&message),
                 },
@@ -474,7 +586,7 @@ fn prepare_call(id: Value, params: &Value) -> Dispatch {
             command,
             name: tool.name,
             timeout_ms,
-            deadline: Instant::now() + Duration::from_millis(timeout_ms),
+            queue_deadline: Instant::now() + Duration::from_millis(timeout_ms),
         },
     )
 }
@@ -1243,6 +1355,104 @@ mod tests {
             action_schema(Action::Swipe)["properties"]["steps"]["minimum"],
             1
         );
+    }
+
+    #[test]
+    fn queue_reclaims_expired_and_cancelled_slots_without_disturbing_earlier_reads() {
+        let queue = CallQueue::default();
+        for index in 0..MAX_QUEUED_CALLS {
+            let Dispatch::ToolCall(id, mut call) =
+                prepare_call(json!(index), &json!({"name":"ios_get_ui_hierarchy"}))
+            else {
+                unreachable!()
+            };
+            if index == 1 {
+                call.queue_deadline = Instant::now();
+            }
+            queue.enqueue(id, call).unwrap();
+        }
+        let interrupted = AtomicBool::new(false);
+        let expired = queue.next_expired(&interrupted).unwrap();
+        assert_eq!(expired.id, 1);
+        assert!(queue.finish(&expired.id));
+        queue.cancel(&json!(2));
+        for id in [1, 2] {
+            let Dispatch::ToolCall(id, call) =
+                prepare_call(json!(id), &json!({"name":"ios_press_home"}))
+            else {
+                unreachable!()
+            };
+            queue.enqueue(id, call).unwrap();
+        }
+        let active = queue.next().unwrap();
+        assert_eq!(active.id, 0);
+        queue.abort(&interrupted);
+        assert!(active.cancelled.load(Ordering::Acquire));
+        assert!(queue.next().is_none());
+        assert!(queue.next_expired(&interrupted).is_none());
+    }
+
+    #[test]
+    fn queued_action_keeps_its_execution_budget_but_expires_in_queue() {
+        let prepare = || {
+            let Dispatch::ToolCall(_, call) =
+                prepare_call(json!(1), &json!({"name":"ios_press_home"}))
+            else {
+                unreachable!()
+            };
+            call
+        };
+        let cancelled = AtomicBool::new(false);
+        let fences = Fences::default();
+        let mut call = prepare();
+        call.queue_deadline = Instant::now() + Duration::from_secs(1);
+        let start = Instant::now();
+        let mut observed = None;
+        call.run(
+            &mut |_, deadline, _| {
+                observed = Some(deadline);
+                Ok("ok".into())
+            },
+            &cancelled,
+            &fences,
+        );
+        assert!(observed.unwrap() >= start + Duration::from_secs(10));
+
+        let mut expired = prepare();
+        expired.queue_deadline = Instant::now();
+        let result = expired.run(
+            &mut |_, _, _| panic!("expired action dispatched"),
+            &cancelled,
+            &fences,
+        );
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("ERR_TIMEOUT")
+        );
+        assert!(!fences.platform(Platform::Ios).load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn hierarchy_rejects_invalid_app_scope_before_dispatch() {
+        for (name, bundle) in [
+            ("ios_get_ui_hierarchy", " "),
+            ("get_ui_hierarchy", "com.example"),
+        ] {
+            let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":name,"arguments":{"bundleId":bundle}
+            }});
+            let replies = run(&call.to_string(), |_, _| {
+                panic!("invalid app scope dispatched")
+            });
+            assert!(
+                replies[0]["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ERR_INVALID_ARG")
+            );
+        }
     }
 
     #[test]

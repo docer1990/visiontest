@@ -12,15 +12,6 @@ pub struct OperationFailure {
     pub uncertain: bool,
 }
 
-pub fn execute_operation(
-    command: HostCommand,
-    cwd: &Path,
-    deadline: Instant,
-    cancelled: &AtomicBool,
-) -> Result<String, OperationFailure> {
-    execute_operation_if(command, cwd, deadline, cancelled, || true)
-}
-
 pub fn execute_operation_if(
     command: HostCommand,
     cwd: &Path,
@@ -93,16 +84,7 @@ pub fn execute_operation_if(
     })
 }
 
-pub fn send_rpc(
-    http: &HostHttp,
-    request: &serde_json::Value,
-    deadline: Instant,
-    cancelled: &AtomicBool,
-) -> Result<Vec<u8>, HttpError> {
-    send_rpc_if(http, request, deadline, cancelled, || true)
-}
-
-fn send_rpc_if(
+pub fn send_rpc_if(
     http: &HostHttp,
     request: &serde_json::Value,
     deadline: Instant,

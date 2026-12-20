@@ -41,7 +41,11 @@ defines the shipped tool set. These are the comparison inventories for the port.
   4,096 actions, non-regular files and file or stdin input over 8 MiB with
   exit 2. Unsupported platform steps retain exit 5. A local stdin failure
   cancels the pending request without claiming that an action may have run.
-- The total flow deadline begins after preparation and includes target discovery.
+- The total flow deadline begins after preparation and includes queue wait
+  and target discovery. If the flow expires in the queue, release its slot
+  and report skipped steps without waiting for the active job. Step budgets
+  include validation of the native reply. A late validated reply remains
+  confirmed and stops the flow with a timeout. Malformed replies remain uncertain.
   Admission failure produces a report with all steps skipped and the original
   exit code. Serialized step results share 48 MiB. Results that do not fit
   receive an omission marker so the 64 MiB response can retain diagnostics.
@@ -68,7 +72,11 @@ defines the shipped tool set. These are the comparison inventories for the port.
 - Closing MCP stdin alone allows queued calls to finish. Check the reply
   pipe before starting each call and again after health probing and TCP setup,
   immediately before sending the RPC. If the reader disconnected, skip the
-  POST without fencing the platform and stop queued work.
+  POST without fencing the platform and stop queued work. Check process
+  interruption at the same point. MCP actions expire after ten seconds in
+  the queue even when the worker is busy. Expiry and cancellation release
+  queued slots independently of active calls. Once admitted, an action gets
+  a fresh ten seconds to execute.
 - An uncertain MCP action fences that platform for the remaining session,
   even when cancellation suppresses the reply. Reads and actions on the
   other platform remain available. Cancellation before dispatch does not
@@ -77,7 +85,8 @@ defines the shipped tool set. These are the comparison inventories for the port.
   to 20 and must be positive. Reject zero and negative steps before dispatch.
   Directional swipes advertise direction, distance and speed choices and
   validate them case-insensitively before dispatch. The iOS hierarchy tool
-  advertises the optional string `bundleId` in its input schema.
+  advertises the optional string `bundleId` in its input schema. Reject
+  blank iOS bundle IDs and reject Android hierarchy requests with a bundle ID.
 - The daemon counts the final newline toward its 64 MiB output limit. If a
   validated action reply cannot fit, return exit 1 with empty stdout and a
   warning that the reply was received and the action must not be replayed.
@@ -103,6 +112,9 @@ defines the shipped tool set. These are the comparison inventories for the port.
   or disconnect even if the control handler has not yet signalled cancellation.
   After preflight the handler waits for socket readiness without consuming
   the cancellation frame, so the worker can still observe it.
+  Recheck the control socket immediately before each command or flow-step
+  POST, after target discovery, health probing and TCP setup. A cancellation
+  at this point prevents dispatch and does not fence the platform.
   Target discovery and all steps of each prepared flow remain serialized.
 - After local stdout failure, drain and validate the daemon stream through
   completion and forward stderr. Preserve nonzero exit codes or return 1

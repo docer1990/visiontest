@@ -89,3 +89,17 @@ fn help_flags_are_recognized_only_outside_option_values() {
     assert!(help(&["screenshot", "--output", "-h", "--help"]).is_some());
     assert!(help(&["screenshot", "--output=-h", "--help"]).is_some());
 }
+
+#[test]
+fn action_help_identifies_supported_platforms_and_default_app_scope() {
+    for name in ["handle_alert", "dismiss_keyboard"] {
+        let help = visiontest::host_cli::command_help(&[name.into(), "--help".into()]).unwrap();
+        assert!(help.contains("--platform=ios") && !help.contains("android"));
+        assert!(help.contains("active app"));
+        assert_eq!(help.contains("SpringBoard"), name == "handle_alert");
+    }
+    for name in ["press_key", "press_back", "clear_text"] {
+        let help = visiontest::host_cli::command_help(&[name.into(), "--help".into()]).unwrap();
+        assert!(help.contains("--platform=android") && !help.contains("android|ios"));
+    }
+}

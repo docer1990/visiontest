@@ -20,7 +20,7 @@ use visiontest::read_operations::Platform;
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_QUEUED_CALLS: usize = 8;
-// One burst of expirations plus one reply each from the reader and worker.
+// Allow a burst of expirations alongside reader and worker replies.
 const MAX_QUEUED_REPLIES: usize = MAX_QUEUED_CALLS + 2;
 
 pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
@@ -355,7 +355,7 @@ fn serve_stream(
                 if queue.finish(&id)
                     && !interrupted.load(Ordering::Acquire)
                     && let Some(reply) = reply
-                    && let Err(error) = send_reply(&worker_output, success(&id, reply))
+                    && let Err(error) = send_worker_reply(&worker_output, success(&id, reply))
                 {
                     queue.abort(interrupted);
                     return Err(error);
@@ -386,7 +386,7 @@ fn serve_stream(
         let flushed = writer
             .join()
             .map_err(|_| anyhow::anyhow!("MCP writer panicked"))?;
-        timeouts.and(flushed).and(reading).and(writing)
+        reading.and(timeouts).and(flushed).and(writing)
     })
 }
 
@@ -425,12 +425,13 @@ fn read_messages(
                 Err(_) => Some(Dispatch::Reply(failure(Value::Null, -32700, "Parse error"))),
             }
         };
+        // Never wait for stdout here. The next message may cancel a pending action.
         match dispatch {
-            Some(Dispatch::Reply(reply)) => send_reply(output, reply)?,
+            Some(Dispatch::Reply(reply)) => enqueue_reply(output, reply, None)?,
             Some(Dispatch::Cancel(id)) => queue.cancel(&id),
             Some(Dispatch::ToolCall(id, call)) => {
                 if let Err(message) = queue.enqueue(id.clone(), call) {
-                    send_reply(output, failure(id, -32603, message))?;
+                    enqueue_reply(output, failure(id, -32603, message), None)?;
                 }
             }
             None => (),
@@ -447,9 +448,8 @@ struct Reply {
     flushed: Option<mpsc::Sender<()>>,
 }
 
-// Keep backpressure on ordinary replies, especially before dispatching another
-// action. Expiry must remain free to reclaim the next slot while stdout stalls.
-fn send_reply(output: &mpsc::SyncSender<Reply>, value: Value) -> Result<()> {
+// Only the worker waits for a flush before dispatching the next action.
+fn send_worker_reply(output: &mpsc::SyncSender<Reply>, value: Value) -> Result<()> {
     let (flushed, receipt) = mpsc::channel();
     enqueue_reply(output, value, Some(flushed))?;
     receipt
@@ -1710,6 +1710,59 @@ mod tests {
                 .unwrap()
                 .contains("fenced")
         );
+    }
+
+    #[test]
+    fn stalled_ping_and_queue_rejection_do_not_block_cancellation() {
+        let queue = CallQueue::default();
+        let call = json!({"name":"android_press_home"});
+        let Dispatch::ToolCall(id, action) = prepare_call(json!(0), &call) else {
+            unreachable!()
+        };
+        queue.enqueue(id, action).unwrap();
+        let active = queue.next().unwrap();
+        let mut input = String::new();
+        for id in 1..=MAX_QUEUED_CALLS + 1 {
+            input.push_str(&format!(
+                "{}\n",
+                json!({
+                    "jsonrpc":"2.0", "id":id, "method":"tools/call", "params":call
+                })
+            ));
+        }
+        input.push_str(concat!(
+            r#"{"jsonrpc":"2.0","id":"ping","method":"ping"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+            "\n",
+        ));
+
+        // Leave both replies unconsumed until the reader has processed the cancellations.
+        thread::scope(|scope| {
+            let (tx, rx) = mpsc::sync_channel(MAX_QUEUED_REPLIES);
+            let (done, result) = mpsc::channel();
+            let queue = &queue;
+            scope.spawn(move || {
+                let _ = done.send(read_messages(
+                    input.as_bytes(),
+                    &tx,
+                    "test",
+                    &AtomicBool::new(false),
+                    queue,
+                ));
+            });
+            result
+                .recv_timeout(Duration::from_secs(2))
+                .expect("stdin reader waited for a reply flush")
+                .unwrap();
+            assert!(active.cancelled.load(Ordering::Acquire));
+            queue.close();
+            assert_eq!(queue.next().unwrap().id, 2);
+            assert_eq!(rx.try_recv().unwrap().value["error"]["code"], -32603);
+            assert_eq!(rx.try_recv().unwrap().value["id"], "ping");
+        });
     }
 
     #[test]

@@ -79,8 +79,11 @@ defines the shipped tool set. These are the comparison inventories for the port.
   interruption at the same point. MCP actions expire after ten seconds in
   the queue even when the worker is busy. Expiry and cancellation release
   queued slots independently of active calls. A blocked stdout cannot delay
-  expiry. A dedicated writer accepts up to ten pending replies. If another
-  reply would exceed that limit, abort the session and cancel queued work.
+  expiry or prevent the reader from processing cancellations after a ping
+  or a rejected call. Only the worker waits for its reply to flush before
+  starting the next call. A dedicated writer accepts up to ten pending
+  replies. If another reply would exceed that limit, abort the session and
+  cancel queued work.
   Once admitted, an action gets a fresh ten seconds to execute.
 - An uncertain MCP action fences that platform for the remaining session,
   even when cancellation suppresses the reply. Reads and actions on the

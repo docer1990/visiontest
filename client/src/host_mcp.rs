@@ -3,10 +3,11 @@ use anyhow::Result;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::unix::fs::FileTypeExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use visiontest::actions::{
@@ -19,6 +20,8 @@ use visiontest::read_operations::Platform;
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_QUEUED_CALLS: usize = 8;
+// One burst of expirations plus one reply each from the reader and worker.
+const MAX_QUEUED_REPLIES: usize = MAX_QUEUED_CALLS + 2;
 
 pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
     // SAFETY: the process owns stdin and duplicates it before borrowing its stream.
@@ -31,7 +34,7 @@ pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
     let stdout = io::stdout();
     serve_stream(
         input,
-        &stdout,
+        InterruptibleOutput::new(stdout.as_fd(), interrupted)?,
         Some(stdout.as_fd()),
         version,
         interrupted,
@@ -69,6 +72,75 @@ impl Read for InterruptibleInput<'_> {
             }
         }
         Ok(0)
+    }
+}
+
+// A blocked stdout must be interruptible even if the client keeps its pipe open.
+struct InterruptibleOutput<'a> {
+    file: File,
+    original_flags: Option<i32>,
+    interrupted: &'a AtomicBool,
+}
+
+impl<'a> InterruptibleOutput<'a> {
+    fn new(fd: BorrowedFd<'_>, interrupted: &'a AtomicBool) -> io::Result<Self> {
+        let file = File::from(fd.try_clone_to_owned()?);
+        let kind = file.metadata()?.file_type();
+        // Duplicated descriptors share flags. Leave terminals and regular files alone.
+        let original_flags = if kind.is_fifo() || kind.is_socket() {
+            let fd = file.as_raw_fd();
+            // SAFETY: file owns fd for both fcntl calls.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Some(flags)
+        } else {
+            None
+        };
+        Ok(Self {
+            file,
+            original_flags,
+            interrupted,
+        })
+    }
+}
+
+impl Drop for InterruptibleOutput<'_> {
+    fn drop(&mut self) {
+        if let Some(flags) = self.original_flags {
+            // SAFETY: the clone shares stdout's file status flags and is still open.
+            unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_SETFL, flags) };
+        }
+    }
+}
+
+impl Write for InterruptibleOutput<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        while !self.interrupted.load(Ordering::Acquire) {
+            match self.file.write(data) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                result => return result,
+            }
+            let mut fd = libc::pollfd {
+                fd: self.file.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: file owns the single polled descriptor.
+            if unsafe { libc::poll(&mut fd, 1, 50) } < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+        Err(io::Error::other("MCP output interrupted"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
     }
 }
 
@@ -230,10 +302,18 @@ fn serve_stream(
     mut execute: impl FnMut(HostCommand, Instant, &AtomicBool) -> Result<String, OperationFailure>
     + Send,
 ) -> Result<()> {
-    let output = Mutex::new(output);
-    let queue = CallQueue::default();
+    let queue = &CallQueue::default();
+    let (replies, receiver) = mpsc::sync_channel(MAX_QUEUED_REPLIES);
     thread::scope(|scope| {
-        let expiry = scope.spawn(|| -> Result<()> {
+        let writer = scope.spawn(move || {
+            let result = write_replies(output, receiver, interrupted);
+            if result.is_err() {
+                queue.abort(interrupted);
+            }
+            result
+        });
+        let expiry_output = replies.clone();
+        let expiry = scope.spawn(move || -> Result<()> {
             while let Some(job) = queue.next_expired(interrupted) {
                 if queue.finish(&job.id) && !interrupted.load(Ordering::Acquire) {
                     let reply = success(
@@ -243,7 +323,7 @@ fn serve_stream(
                             job.call.timeout_ms,
                         )),
                     );
-                    if let Err(error) = write_reply(&output, &reply) {
+                    if let Err(error) = enqueue_reply(&expiry_output, reply, None) {
                         queue.abort(interrupted);
                         return Err(error);
                     }
@@ -251,7 +331,8 @@ fn serve_stream(
             }
             Ok(())
         });
-        let worker = scope.spawn(|| {
+        let worker_output = replies.clone();
+        let worker = scope.spawn(move || {
             let fences = Fences::default();
             while let Some(job) = queue.next() {
                 let Job {
@@ -274,7 +355,7 @@ fn serve_stream(
                 if queue.finish(&id)
                     && !interrupted.load(Ordering::Acquire)
                     && let Some(reply) = reply
-                    && let Err(error) = write_reply(&output, &success(&id, reply))
+                    && let Err(error) = send_reply(&worker_output, success(&id, reply))
                 {
                     queue.abort(interrupted);
                     return Err(error);
@@ -282,7 +363,8 @@ fn serve_stream(
             }
             Ok(())
         });
-        let reading = read_messages(input, &output, version, interrupted, &queue);
+        let reading = read_messages(input, &replies, version, interrupted, queue);
+        drop(replies);
         if reading.is_err() || interrupted.load(Ordering::Acquire) {
             queue.abort(interrupted);
         } else {
@@ -301,13 +383,16 @@ fn serve_stream(
         let timeouts = expiry
             .join()
             .map_err(|_| anyhow::anyhow!("MCP expiry thread panicked"))?;
-        reading.and(writing).and(timeouts)
+        let flushed = writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("MCP writer panicked"))?;
+        timeouts.and(flushed).and(reading).and(writing)
     })
 }
 
 fn read_messages(
     mut input: impl BufRead,
-    output: &Mutex<impl Write>,
+    output: &mpsc::SyncSender<Reply>,
     version: &str,
     interrupted: &AtomicBool,
     queue: &CallQueue,
@@ -341,11 +426,11 @@ fn read_messages(
             }
         };
         match dispatch {
-            Some(Dispatch::Reply(reply)) => write_reply(output, &reply)?,
+            Some(Dispatch::Reply(reply)) => send_reply(output, reply)?,
             Some(Dispatch::Cancel(id)) => queue.cancel(&id),
             Some(Dispatch::ToolCall(id, call)) => {
                 if let Err(message) = queue.enqueue(id.clone(), call) {
-                    write_reply(output, &failure(id, -32603, message))?;
+                    send_reply(output, failure(id, -32603, message))?;
                 }
             }
             None => (),
@@ -357,11 +442,51 @@ fn read_messages(
     Ok(())
 }
 
-fn write_reply(output: &Mutex<impl Write>, reply: &Value) -> Result<()> {
-    let mut output = output.lock().unwrap();
-    serde_json::to_writer(&mut *output, reply)?;
-    output.write_all(b"\n")?;
-    output.flush()?;
+struct Reply {
+    value: Value,
+    flushed: Option<mpsc::Sender<()>>,
+}
+
+// Keep backpressure on ordinary replies, especially before dispatching another
+// action. Expiry must remain free to reclaim the next slot while stdout stalls.
+fn send_reply(output: &mpsc::SyncSender<Reply>, value: Value) -> Result<()> {
+    let (flushed, receipt) = mpsc::channel();
+    enqueue_reply(output, value, Some(flushed))?;
+    receipt
+        .recv()
+        .map_err(|_| anyhow::anyhow!("MCP reply was not written"))
+}
+
+fn enqueue_reply(
+    output: &mpsc::SyncSender<Reply>,
+    value: Value,
+    flushed: Option<mpsc::Sender<()>>,
+) -> Result<()> {
+    output
+        .try_send(Reply { value, flushed })
+        .map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => anyhow::anyhow!("MCP reply queue is full"),
+            mpsc::TrySendError::Disconnected(_) => anyhow::anyhow!("MCP reply writer stopped"),
+        })
+}
+
+fn write_replies(
+    output: impl Write,
+    replies: mpsc::Receiver<Reply>,
+    interrupted: &AtomicBool,
+) -> Result<()> {
+    let mut output = BufWriter::new(output);
+    for reply in replies {
+        if interrupted.load(Ordering::Acquire) {
+            break;
+        }
+        serde_json::to_writer(&mut output, &reply.value)?;
+        output.write_all(b"\n")?;
+        output.flush()?;
+        if let Some(flushed) = reply.flushed {
+            let _ = flushed.send(());
+        }
+    }
     Ok(())
 }
 
@@ -1084,6 +1209,31 @@ const TOOLS: [Tool; 19] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_writer_can_be_aborted_when_timeout_replies_fill_the_queue() {
+        let interrupted = &AtomicBool::new(false);
+        thread::scope(|scope| {
+            let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let timeout = Duration::from_secs(3);
+            reader.set_read_timeout(Some(timeout)).unwrap();
+            let output = InterruptibleOutput::new(writer.as_fd(), interrupted).unwrap();
+            let (tx, rx) = mpsc::sync_channel(MAX_QUEUED_REPLIES);
+            let (done, result) = mpsc::channel();
+            scope.spawn(move || {
+                let _ = done.send(write_replies(output, rx, interrupted));
+            });
+            enqueue_reply(&tx, json!("x".repeat(2 * 1024 * 1024)), None).unwrap();
+            reader.read_exact(&mut [0]).unwrap();
+            for id in 0..MAX_QUEUED_REPLIES {
+                enqueue_reply(&tx, json!(id), None).unwrap();
+            }
+            let error = enqueue_reply(&tx, Value::Null, None).unwrap_err();
+            assert_eq!(error.to_string(), "MCP reply queue is full");
+            CallQueue::default().abort(interrupted);
+            assert!(result.recv_timeout(timeout).unwrap().is_err());
+        });
+    }
 
     #[test]
     fn directional_swipe_validates_options_before_dispatch() {

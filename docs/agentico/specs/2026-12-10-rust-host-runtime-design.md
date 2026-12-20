@@ -39,7 +39,9 @@ defines the shipped tool set. These are the comparison inventories for the port.
 
 - Both CLI modes handle `flow --help` locally. Preflight rejects more than
   4,096 actions, non-regular files and file or stdin input over 8 MiB with
-  exit 2. Unsupported platform steps retain exit 5. A local stdin failure
+  exit 2. Invalid steps show up to 256 bytes of the input line and up to
+  256 bytes from each end of a long parser error, split at UTF-8 boundaries.
+  Unsupported platform steps retain exit 5. A local stdin failure
   cancels the pending request without claiming that an action may have run.
 - The total flow deadline begins after preparation and includes queue wait
   and target discovery. If the flow expires in the queue, release its slot
@@ -47,7 +49,8 @@ defines the shipped tool set. These are the comparison inventories for the port.
   include validation of the native reply. A late validated reply remains
   confirmed and stops the flow with a timeout. Malformed replies remain uncertain.
   Admission failure produces a report with all steps skipped and the original
-  exit code. Serialized step results share 48 MiB. Results that do not fit
+  exit code. The text report includes the admission error even when no
+  step started. Serialized step results share 48 MiB. Results that do not fit
   receive an omission marker so the 64 MiB response can retain diagnostics.
 - A lost or malformed action reply indicates an uncertain outcome in CLI text,
   JSON and MCP. Valid RPC errors and operation failures remain confirmed.
@@ -75,8 +78,10 @@ defines the shipped tool set. These are the comparison inventories for the port.
   POST without fencing the platform and stop queued work. Check process
   interruption at the same point. MCP actions expire after ten seconds in
   the queue even when the worker is busy. Expiry and cancellation release
-  queued slots independently of active calls. Once admitted, an action gets
-  a fresh ten seconds to execute.
+  queued slots independently of active calls. A blocked stdout cannot delay
+  expiry. A dedicated writer accepts up to ten pending replies. If another
+  reply would exceed that limit, abort the session and cancel queued work.
+  Once admitted, an action gets a fresh ten seconds to execute.
 - An uncertain MCP action fences that platform for the remaining session,
   even when cancellation suppresses the reply. Reads and actions on the
   other platform remain available. Cancellation before dispatch does not

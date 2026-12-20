@@ -11,9 +11,10 @@ From the repository root, use JDK 17+, stable Rust with Cargo, `unzip`, and Pyth
 client/build-client.sh app/build/libs/visiontest.jar app/build/libs/visiontest
 app/build/libs/visiontest --version
 python3 client/smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
+python3 client/rust-host-smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
 ```
 
-The build pairs the Rust executable with that exact Kotlin JAR. Rebuild the executable whenever the JAR changes. The smoke test uses an isolated daemon and verifies installation, upgrade, CLI parity, and MCP stdio without a mobile target.
+The build pairs the Rust executable with that exact Kotlin JAR. Rebuild the executable whenever the JAR changes. Both smoke tests run in PR CI without a mobile target. The first verifies installation, upgrade, CLI parity, and MCP stdio. The second requires free local ports 9008 and 9009 and checks the experimental host and its compatibility with the Kotlin daemon.
 
 ## Experimental Rust host
 
@@ -59,7 +60,10 @@ platform for the rest of the session if an action has an uncertain outcome,
 including cancellation after dispatch. Reads and the other platform remain
 available. Inspect the UI and restart the native backend and MCP session
 before resuming actions. An MCP action can wait up to ten seconds in the
-queue and has ten seconds to execute once it starts. MCP swipes require
+queue and has ten seconds to execute once it starts. Keep reading MCP
+stdout while sending requests. Queued actions can expire while output is
+blocked. If the ten pending reply slots fill up, the next reply ends the
+session and cancels queued work. MCP swipes require
 positive steps and default to 20.
 
 The Rust daemon prepares up to eight flows at once. A flow waiting for

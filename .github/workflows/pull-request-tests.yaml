@@ -60,6 +60,8 @@ jobs:
       - run: ./gradlew :app:shadowJar --no-daemon
       - run: client/build-client.sh app/build/libs/visiontest.jar app/build/libs/visiontest
       - run: python3 client/smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
+      - name: Smoke test the experimental Rust host
+        run: python3 client/rust-host-smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
 
   automation-server-tests:
     name: Automation Server Tests (:automation-server)

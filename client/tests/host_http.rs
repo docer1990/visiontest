@@ -79,7 +79,21 @@ fn rejected_dispatch_writes_no_http_bytes_and_is_certain() {
         }
     ));
     listener.set_nonblocking(true).unwrap();
-    let (mut stream, _) = listener.accept().unwrap();
+    let until = deadline();
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until =>
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("expected a connection before dispatch was rejected: {error}"),
+        }
+    };
+    // macOS inherits O_NONBLOCK from the listener. Wait for EOF within the
+    // read timeout even if the peer's FIN hasn't arrived yet.
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();

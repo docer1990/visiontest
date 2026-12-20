@@ -22,6 +22,7 @@ const HEALTH_BUDGET: Duration = Duration::from_secs(5);
 
 const MAX_STEPS: usize = 4096;
 const MAX_STEP_TOKENS: usize = 64;
+const DIAGNOSTIC_FRAGMENT_BYTES: usize = 256;
 pub const HELP: &str = "Usage: visiontest [--standalone] flow -p <android|ios> (--step COMMAND ... | --file PATH | --stdin) [--json]
   -p, --platform PLATFORM
   --step-timeout MS  Per step (default 35000)
@@ -411,7 +412,7 @@ fn prepare_steps<'a>(
             ensure!(index < MAX_STEPS, "Flow exceeds {MAX_STEPS} steps");
             parse_step(platform, line).with_context(|| {
                 // A rejected line can span the entire input. Keep diagnostics bounded.
-                let end = line.floor_char_boundary(256);
+                let end = line.floor_char_boundary(DIAGNOSTIC_FRAGMENT_BYTES);
                 let suffix = if end < line.len() { "…" } else { "" };
                 format!("Invalid flow step {}: {}{suffix}", index + 1, &line[..end])
             })
@@ -424,7 +425,18 @@ fn prepare_steps<'a>(
 fn parse_step(platform: Platform, line: &str) -> Result<Step> {
     let words = tokenize(line)?;
     let (name, args) = words.split_first().context("missing flow step command")?;
-    let command = visiontest::host_cli::parse_flow_step(name, args, platform)?;
+    let command =
+        visiontest::host_cli::parse_flow_step(name, args, platform).map_err(|mut error| {
+            // Keep the reason after a quoted argument and retain the typed exit code.
+            if error.message.len() > 2 * DIAGNOSTIC_FRAGMENT_BYTES {
+                let from = error.message.floor_char_boundary(DIAGNOSTIC_FRAGMENT_BYTES);
+                let to = error
+                    .message
+                    .ceil_char_boundary(error.message.len() - DIAGNOSTIC_FRAGMENT_BYTES);
+                error.message.replace_range(from..to, "…");
+            }
+            error
+        })?;
     ensure!(
         command.is_action(),
         "Unsupported experimental Rust flow step: {name}"
@@ -640,8 +652,11 @@ fn write_text(mut output: impl Write, report: &Value, failure: Option<&Failure>)
         output,
         "Flow {status}: {completed} completed, {skipped} skipped"
     )?;
-    if let (Some(failure), Some(id)) = (failure, report["failedStep"].as_str()) {
-        write!(output, "; failed step {id}. {}", failure.message)?;
+    if let Some(failure) = failure {
+        if let Some(id) = report["failedStep"].as_str() {
+            write!(output, "; failed step {id}")?;
+        }
+        write!(output, ". {}", failure.message)?;
         if failure.uncertain {
             write!(
                 output,
@@ -709,6 +724,52 @@ mod tests {
         assert!(diagnostic.len() < 512 && diagnostic.contains("…: Flow step exceeds 64 tokens"));
         let label = "word ".repeat(100);
         assert_eq!(tokenize(&format!("'{label}'")).unwrap(), [label]);
+    }
+
+    #[test]
+    fn step_errors_bound_the_preview_and_the_parser_detail() {
+        let huge = "界".repeat(8192);
+        for line in [format!("tap_by_coordinates {huge} 1"), huge] {
+            let Err(error) = prepare_steps(Platform::Ios, [line.as_str()]) else {
+                panic!("invalid step accepted");
+            };
+            let text = format!("{error:#}");
+            assert!(text.starts_with("Invalid flow step 1: "));
+            assert!(text.len() < 1024, "diagnostic length {}", text.len());
+            assert!(text.contains("is not a valid integer") || text.contains("no such command"));
+            assert_eq!(preflight_code(&error), 2);
+        }
+        let Err(error) = prepare_steps(Platform::Ios, ["press_back"]) else {
+            panic!("Android-only step accepted");
+        };
+        assert_eq!(preflight_code(&error), 5);
+    }
+
+    #[test]
+    fn admission_error_is_visible_in_text_without_a_failed_step() {
+        let flow = parse(&words(&["flow", "-p", "ios", "--step", "press_home"])).unwrap();
+        let deadline = flow.deadline();
+        let output = flow.run(
+            &AtomicBool::new(false),
+            deadline,
+            || {
+                Err(visiontest::host_operations::OperationFailure {
+                    code: 4,
+                    message: "No available simulator".into(),
+                    http_status: None,
+                    uncertain: false,
+                })
+            },
+            &|| unreachable!(),
+            || unreachable!(),
+        );
+        let (code, stdout, stderr) = output.streams;
+        assert_eq!(code, 4);
+        assert_eq!(
+            stdout,
+            "Flow failed: 0 completed, 1 skipped. No available simulator\n"
+        );
+        assert_eq!(stderr, "No available simulator");
     }
 
     #[test]

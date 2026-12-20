@@ -99,7 +99,7 @@ class Backend(http.server.BaseHTTPRequestHandler):
                     "error": {"code": -32000, "message": "App not available"},
                 })
                 return
-            result = {"success": True, "hierarchy": "<hierarchy/>"}
+            result = {"success": True, "hierarchy": self.server.hierarchy}
         else:
             assert request["method"] == "ui.screenshot"
             result = {"success": True, "pngBase64": "iVBORw0KGgo="}
@@ -137,6 +137,50 @@ def check_step_timeouts(cli, ios):
             blocked = cli("press_home", "-p", "ios")
             assert b"fenced" in blocked.stderr, blocked
             assert ios.actions[before:] == [("device.pressHome", {})], ios.actions
+
+
+def check_blocked_mcp_output(binary, env, root, android):
+    def call(request_id, name):
+        return (json.dumps({
+            "jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {"name": name},
+        }) + "\n").encode()
+
+    before = len(android.actions)
+    with subprocess.Popen(
+        [binary, "serve"], env=env, cwd=root, stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as client:
+        try:
+            android.hierarchy = "z" * (2 * 1024 * 1024)
+            client.stdin.write(call(1, "get_ui_hierarchy"))
+            client.stdin.flush()
+            assert select.select([client.stdout], [], [], 5)[0]
+            android.hierarchy = "<hierarchy/>"
+            # Leave stdout full until all eight action deadlines have passed.
+            for request_id in range(2, 10):
+                client.stdin.write(call(request_id, "android_press_home"))
+            client.stdin.flush()
+            time.sleep(11)
+            for request_id in (10, 11):
+                client.stdin.write(call(request_id, "get_ui_hierarchy"))
+            client.stdin.flush()
+            time.sleep(0.25)
+            output, errors = client.communicate(timeout=10)
+        finally:
+            android.hierarchy = "<hierarchy/>"
+            if client.poll() is None:
+                client.kill()
+        assert client.returncode == 0, errors
+        replies = [json.loads(line) for line in output.splitlines()]
+        assert sorted(reply["id"] for reply in replies) == list(range(1, 12))
+        for reply in replies:
+            assert "error" not in reply, reply.get("error")
+            text = reply["result"]["content"][0]["text"]
+            if 2 <= reply["id"] <= 9:
+                assert "ERR_TIMEOUT" in text, reply["id"]
+            else:
+                assert json.loads(text)["result"]["success"]
+        assert len(android.actions) == before
 
 
 def smoke(binary):
@@ -203,6 +247,7 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             server = stack.enter_context(http.server.ThreadingHTTPServer(("127.0.0.1", port), Backend))
             servers[port] = server
             server.hierarchy_requests = []
+            server.hierarchy = "<hierarchy/>"
             server.actions = []
             server.hold = None
             server.pause_after = 0
@@ -400,6 +445,8 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             assert not waiting.stdout.read()
         assert len(android.actions) == counts[0]
 
+        check_blocked_mcp_output(binary, env, root, android)
+
         # A short flow timeout must release its queue slot while the worker is busy.
         entered, release = threading.Event(), threading.Event()
         android.hold = ("before_health_success", entered, release)
@@ -564,6 +611,9 @@ echo '{"devices":{}}'
 """)
         missing = cli(*flow_args, "--step", "press_home")
         assert missing.returncode == 4 and json.loads(missing.stdout)["exitCode"] == 4, missing
+        text = cli("flow", "-p", "ios", "--step", "press_home")
+        assert text.returncode == 4 and b"none available" in text.stdout, text
+        assert b"failed step" not in text.stdout, text
         rejected = closed_stdout(*flow_args, "--step", "press_home", standalone=False)
         assert rejected.returncode == 4 and b"none available" in rejected.stderr, rejected
         assert b"uncertain" not in rejected.stderr and b"do not replay" not in rejected.stderr, rejected

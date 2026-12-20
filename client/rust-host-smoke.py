@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -419,6 +420,26 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
                     android.hold = None
                     release.set()
                 assert probing.wait(timeout=10) == (0 if interrupt else 1), probing.stderr.read()
+                assert len(android.actions) == counts[0], android.actions[counts[0]:]
+
+        # Linux poll can still report a writable Unix stream after peer SHUT_RD.
+        if sys.platform == "linux":
+            entered, release = threading.Event(), threading.Event()
+            android.hold = ("before_health_success", entered, release)
+            peer, writer = socket.socketpair()
+            with peer, writer, subprocess.Popen(
+                [binary, "serve"], env=env, cwd=root, stdin=subprocess.PIPE,
+                stdout=writer, stderr=subprocess.PIPE,
+            ) as probing:
+                try:
+                    probing.stdin.write(payload.splitlines(keepends=True)[0])
+                    probing.stdin.close()
+                    assert entered.wait(timeout=5), "MCP did not start /health"
+                    peer.shutdown(socket.SHUT_RD)
+                finally:
+                    android.hold = None
+                    release.set()
+                assert probing.wait(timeout=10) == 1, probing.stderr.read()
                 assert len(android.actions) == counts[0], android.actions[counts[0]:]
 
         # Expire the action while the single worker is still serving a longer read.

@@ -72,18 +72,26 @@ defines the shipped tool set. These are the comparison inventories for the port.
   remains available. For a Rust host stdin flow, interruption or
   disconnect before the complete EOF frame is sent cannot indicate dispatch,
   even while queued. After EOF, loss of the reply retains the uncertainty warning.
+- An MCP input line over 8 MiB produces one parse error. Discard the rest
+  of that line through the newline without buffering it, then process the
+  next message, including any cancellation.
 - Closing MCP stdin alone allows queued calls to finish. Check the reply
   pipe before starting each call and again after health probing and TCP setup,
-  immediately before sending the RPC. If the reader disconnected, skip the
-  POST without fencing the platform and stop queued work. Check process
+  immediately before sending the RPC. On Linux, a Unix stream peer that
+  shuts down its read half counts as disconnected even if the socket still
+  polls writable. Shutting down only its write half allows replies to drain.
+  If the reader disconnected, skip the POST without fencing the platform
+  and stop queued work. Check process
   interruption at the same point. MCP actions expire after ten seconds in
   the queue even when the worker is busy. Expiry and cancellation release
   queued slots independently of active calls. A blocked stdout cannot delay
   expiry or prevent the reader from processing cancellations after a ping
   or a rejected call. Only the worker waits for its reply to flush before
-  starting the next call. A dedicated writer accepts up to ten pending
-  replies. If another reply would exceed that limit, abort the session and
-  cancel queued work.
+  starting the next call. A dedicated writer has ten pending slots. Each
+  holds one tool result or up to 128 immediate replies to messages already
+  buffered by the reader. Each reply stays on its own JSON line. Send the
+  batch before reading more input. If another slot is needed while all ten
+  are occupied, abort the session and cancel queued work.
   Once admitted, an action gets a fresh ten seconds to execute.
 - An uncertain MCP action fences that platform for the remaining session,
   even when cancellation suppresses the reply. Reads and actions on the

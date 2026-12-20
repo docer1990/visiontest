@@ -61,9 +61,12 @@ including cancellation after dispatch. Reads and the other platform remain
 available. Inspect the UI and restart the native backend and MCP session
 before resuming actions. An MCP action can wait up to ten seconds in the
 queue and has ten seconds to execute once it starts. Keep reading MCP
-stdout while sending requests. Queued actions can expire while output is
-blocked. If the ten pending reply slots fill up, the next reply ends the
-session and cancels queued work. MCP swipes require
+stdout while sending requests. The server discards an input line over
+8 MiB and resumes at the next line. Queued actions can expire while output
+is blocked. Each of the ten pending output slots can hold one tool result
+or up to 128 immediate replies, such as pings. If another slot is needed
+while all ten are occupied, the session ends and queued work is cancelled.
+MCP swipes require
 positive steps and default to 20.
 
 The Rust daemon prepares up to eight flows at once. A flow waiting for

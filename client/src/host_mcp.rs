@@ -20,16 +20,17 @@ use visiontest::read_operations::Platform;
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_QUEUED_CALLS: usize = 8;
-// Allow a burst of expirations alongside reader and worker replies.
+// A slot holds one tool response or a bounded batch of immediate replies.
+const MAX_READER_BATCH: usize = 128;
 const MAX_QUEUED_REPLIES: usize = MAX_QUEUED_CALLS + 2;
 
 pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
     // SAFETY: the process owns stdin and duplicates it before borrowing its stream.
     let stdin = unsafe { BorrowedFd::borrow_raw(libc::STDIN_FILENO) }.try_clone_to_owned()?;
-    let input = BufReader::new(InterruptibleInput {
+    let input = InterruptibleInput {
         input: File::from(stdin),
         interrupted,
-    });
+    };
     let cwd = std::env::current_dir()?;
     let stdout = io::stdout();
     serve_stream(
@@ -158,6 +159,11 @@ struct CallQueue {
 }
 
 impl CallQueue {
+    // A batching hint only. Admission rechecks capacity under the queue lock.
+    fn is_full(&self) -> bool {
+        self.state.lock().unwrap().jobs.len() >= MAX_QUEUED_CALLS
+    }
+
     fn enqueue(&self, id: Value, call: PreparedCall) -> Result<(), &'static str> {
         let key = id.to_string();
         let mut state = self.state.lock().unwrap();
@@ -284,6 +290,8 @@ fn check_reply_pipe(output: BorrowedFd<'_>) -> io::Result<()> {
             if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
+            #[cfg(target_os = "linux")]
+            check_unix_reply_socket(output)?;
             return Ok(());
         }
         let error = io::Error::last_os_error();
@@ -293,8 +301,45 @@ fn check_reply_pipe(output: BorrowedFd<'_>) -> io::Result<()> {
     }
 }
 
+// On Linux, a peer's SHUT_RD can leave poll reporting a writable stream.
+// A zero-length send checks for EPIPE without adding bytes to the MCP stream.
+#[cfg(target_os = "linux")]
+fn check_unix_reply_socket(output: BorrowedFd<'_>) -> io::Result<()> {
+    let mut kind: libc::c_int = 0;
+    let mut len = size_of_val(&kind) as libc::socklen_t;
+    // SAFETY: output stays open and len describes the writable SO_TYPE buffer.
+    let result = unsafe {
+        libc::getsockopt(
+            output.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&raw mut kind).cast(),
+            &mut len,
+        )
+    };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOTSOCK) => Ok(()),
+            _ => Err(error),
+        };
+    }
+    // Even an empty send would deliver a message on a datagram socket.
+    let socket = socket2::SockRef::from(&output);
+    if kind == libc::SOCK_STREAM && socket.local_addr()?.is_unix() {
+        loop {
+            match socket.send_with_flags(&[], libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                result => return result.map(|_| ()),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn serve_stream(
-    input: impl BufRead,
+    input: impl Read,
     output: impl Write + Send,
     reply_fd: Option<BorrowedFd<'_>>,
     version: &str,
@@ -391,13 +436,15 @@ fn serve_stream(
 }
 
 fn read_messages(
-    mut input: impl BufRead,
+    input: impl Read,
     output: &mpsc::SyncSender<Reply>,
     version: &str,
     interrupted: &AtomicBool,
     queue: &CallQueue,
 ) -> Result<()> {
+    let mut input = BufReader::new(input);
     let mut line = Vec::new();
+    let mut batch = Vec::new();
     while !interrupted.load(Ordering::Acquire) {
         line.clear();
         let size = (&mut input)
@@ -425,26 +472,40 @@ fn read_messages(
                 Err(_) => Some(Dispatch::Reply(failure(Value::Null, -32700, "Parse error"))),
             }
         };
-        // Never wait for stdout here. The next message may cancel a pending action.
+        // Publish earlier replies before waking the worker, but keep consecutive
+        // queue rejections together. Never wait for stdout on the input thread.
+        if !batch.is_empty()
+            && (matches!(dispatch, Some(Dispatch::Cancel(_)))
+                || (matches!(dispatch, Some(Dispatch::ToolCall(..))) && !queue.is_full()))
+        {
+            enqueue_batch(output, std::mem::take(&mut batch), None)?;
+        }
         match dispatch {
-            Some(Dispatch::Reply(reply)) => enqueue_reply(output, reply, None)?,
+            Some(Dispatch::Reply(reply)) => batch.push(reply),
             Some(Dispatch::Cancel(id)) => queue.cancel(&id),
             Some(Dispatch::ToolCall(id, call)) => {
                 if let Err(message) = queue.enqueue(id.clone(), call) {
-                    enqueue_reply(output, failure(id, -32603, message), None)?;
+                    batch.push(failure(id, -32603, message));
                 }
             }
             None => (),
         }
-        if oversized {
-            break;
+        // Only combine complete lines already in the input buffer. Send before any
+        // blocking read, including a read that discards an oversized line's tail.
+        if !batch.is_empty()
+            && (oversized || batch.len() == MAX_READER_BATCH || !input.buffer().contains(&b'\n'))
+        {
+            enqueue_batch(output, std::mem::take(&mut batch), None)?;
+        }
+        if oversized && !line.ends_with(b"\n") {
+            input.skip_until(b'\n')?;
         }
     }
     Ok(())
 }
 
 struct Reply {
-    value: Value,
+    values: Vec<Value>,
     flushed: Option<mpsc::Sender<()>>,
 }
 
@@ -462,8 +523,16 @@ fn enqueue_reply(
     value: Value,
     flushed: Option<mpsc::Sender<()>>,
 ) -> Result<()> {
+    enqueue_batch(output, vec![value], flushed)
+}
+
+fn enqueue_batch(
+    output: &mpsc::SyncSender<Reply>,
+    values: Vec<Value>,
+    flushed: Option<mpsc::Sender<()>>,
+) -> Result<()> {
     output
-        .try_send(Reply { value, flushed })
+        .try_send(Reply { values, flushed })
         .map_err(|error| match error {
             mpsc::TrySendError::Full(_) => anyhow::anyhow!("MCP reply queue is full"),
             mpsc::TrySendError::Disconnected(_) => anyhow::anyhow!("MCP reply writer stopped"),
@@ -480,8 +549,10 @@ fn write_replies(
         if interrupted.load(Ordering::Acquire) {
             break;
         }
-        serde_json::to_writer(&mut output, &reply.value)?;
-        output.write_all(b"\n")?;
+        for value in reply.values {
+            serde_json::to_writer(&mut output, &value)?;
+            output.write_all(b"\n")?;
+        }
         output.flush()?;
         if let Some(flushed) = reply.flushed {
             let _ = flushed.send(());
@@ -1460,6 +1531,85 @@ mod tests {
     }
 
     #[test]
+    fn oversized_lines_do_not_hide_cancellations_or_dispatch_trailing_bytes() {
+        for padding in [MAX_LINE_BYTES, MAX_LINE_BYTES + 1] {
+            let queue = CallQueue::default();
+            let Dispatch::ToolCall(id, action) =
+                prepare_call(json!(1), &json!({"name":"android_press_home"}))
+            else {
+                unreachable!()
+            };
+            queue.enqueue(id, action).unwrap();
+            let active = queue.next().unwrap();
+            let mut input = " ".repeat(padding);
+            if padding > MAX_LINE_BYTES {
+                input.push_str(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"android_press_home"}}"#);
+            }
+            input.push_str(concat!(
+                "\n",
+                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+                "\n",
+            ));
+            let (tx, rx) = mpsc::sync_channel(MAX_QUEUED_REPLIES);
+            read_messages(
+                input.as_bytes(),
+                &tx,
+                "test",
+                &AtomicBool::new(false),
+                &queue,
+            )
+            .unwrap();
+            assert!(active.cancelled.load(Ordering::Acquire));
+            queue.close();
+            assert!(queue.next().is_none());
+            let replies: Vec<_> = rx.try_iter().flat_map(|batch| batch.values).collect();
+            assert_eq!(replies.len(), 2);
+            assert_eq!(replies[0]["error"]["code"], -32700);
+            assert_eq!(replies[1]["id"], 2);
+        }
+    }
+
+    #[test]
+    fn ping_burst_survives_a_slow_but_draining_writer() {
+        struct SlowOutput(Vec<u8>);
+        impl Write for SlowOutput {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                thread::sleep(Duration::from_millis(2));
+                self.0.write(data)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let input: String = (0..256)
+            .map(|id| format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":"ping"})))
+            .collect();
+        let mut output = SlowOutput(Vec::new());
+        serve_stream(
+            input.as_bytes(),
+            &mut output,
+            None,
+            "test",
+            &AtomicBool::new(false),
+            |_, _, _| panic!("ping dispatched a tool"),
+        )
+        .unwrap();
+        let replies: Vec<Value> = output
+            .0
+            .as_slice()
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 256);
+        for (id, reply) in replies.iter().enumerate() {
+            assert_eq!(reply["id"], id);
+            assert!(reply["result"].is_object());
+        }
+    }
+
+    #[test]
     fn private_number_objects_cannot_dispatch_taps() {
         let replies = run(
             r#"{"jsonrpc":"2.0","id":1234567890123456789012345,"method":"tools/call","params":{"name":"android_tap_by_coordinates","arguments":{"x":{"\u0024serde_json::private::Number":"1"},"y":2}}}"#,
@@ -1605,6 +1755,65 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reply_probe_does_not_send_empty_datagrams() {
+        let (peer, writer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        check_reply_pipe(writer.as_fd()).unwrap();
+        assert_eq!(
+            peer.recv(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unix_reply_socket_read_shutdown_prevents_dispatch() {
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+
+        let (mut peer, writer) = UnixStream::pair().unwrap();
+        // A peer that has stopped sending can still receive replies.
+        peer.shutdown(Shutdown::Write).unwrap();
+        check_reply_pipe(writer.as_fd()).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            peer.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        // Use a fresh pair so the peer's write half stays open during the check.
+        let (peer, writer) = UnixStream::pair().unwrap();
+        peer.shutdown(Shutdown::Read).unwrap();
+        let mut dispatched = false;
+        let result = serve_stream(
+            Cursor::new(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"android_press_home"}}"#,
+            ),
+            writer.try_clone().unwrap(),
+            Some(writer.as_fd()),
+            "test",
+            &AtomicBool::new(false),
+            |_, _, _| {
+                dispatched = true;
+                Ok("ok".into())
+            },
+        );
+        assert!(
+            !dispatched,
+            "action dispatched after the peer stopped reading"
+        );
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
     #[test]
     fn lost_reply_reader_stops_a_queued_action_after_a_suppressed_reply() {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
@@ -1722,7 +1931,8 @@ mod tests {
         queue.enqueue(id, action).unwrap();
         let active = queue.next().unwrap();
         let mut input = String::new();
-        for id in 1..=MAX_QUEUED_CALLS + 1 {
+        let rejected = 256;
+        for id in 1..=MAX_QUEUED_CALLS + rejected {
             input.push_str(&format!(
                 "{}\n",
                 json!({
@@ -1760,8 +1970,13 @@ mod tests {
             assert!(active.cancelled.load(Ordering::Acquire));
             queue.close();
             assert_eq!(queue.next().unwrap().id, 2);
-            assert_eq!(rx.try_recv().unwrap().value["error"]["code"], -32603);
-            assert_eq!(rx.try_recv().unwrap().value["id"], "ping");
+            let replies: Vec<_> = rx.try_iter().flat_map(|batch| batch.values).collect();
+            assert_eq!(replies.len(), rejected + 1);
+            for (index, reply) in replies[..rejected].iter().enumerate() {
+                assert_eq!(reply["id"], MAX_QUEUED_CALLS + index + 1);
+                assert_eq!(reply["error"]["code"], -32603);
+            }
+            assert_eq!(replies[rejected]["id"], "ping");
         });
     }
 

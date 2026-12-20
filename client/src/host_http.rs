@@ -104,7 +104,7 @@ impl HostHttp {
     }
 
     pub fn health(&self, deadline: Instant, cancelled: &AtomicBool) -> Result<bool, HttpError> {
-        self.exchange(None, deadline, cancelled)
+        self.exchange(None, deadline, cancelled, || true)
             .map(|(status, _)| status == StatusCode::OK)
     }
 
@@ -114,7 +114,17 @@ impl HostHttp {
         deadline: Instant,
         cancelled: &AtomicBool,
     ) -> Result<Vec<u8>, HttpError> {
-        let (status, body) = self.exchange(Some(body), deadline, cancelled)?;
+        self.post_json_if(body, deadline, cancelled, || true)
+    }
+
+    pub fn post_json_if(
+        &self,
+        body: &[u8],
+        deadline: Instant,
+        cancelled: &AtomicBool,
+        can_send: impl FnOnce() -> bool,
+    ) -> Result<Vec<u8>, HttpError> {
+        let (status, body) = self.exchange(Some(body), deadline, cancelled, can_send)?;
         if status != StatusCode::OK {
             return Err(HttpError::Status {
                 code: status.as_u16(),
@@ -129,6 +139,7 @@ impl HostHttp {
         body: Option<&[u8]>,
         deadline: Instant,
         cancelled: &AtomicBool,
+        can_send: impl FnOnce() -> bool,
     ) -> Result<(StatusCode, Vec<u8>), HttpError> {
         check_start(deadline, cancelled)?;
         let dispatched = Cell::new(false);
@@ -141,7 +152,7 @@ impl HostHttp {
                 () = tokio::time::sleep_until(deadline.into()) => Err(HttpError::Deadline {
                     possibly_dispatched: dispatched.get(),
                 }),
-                result = self.request(body, &dispatched, deadline, cancelled) => result,
+                result = self.request(body, &dispatched, deadline, cancelled, can_send) => result,
             }
         })
     }
@@ -152,6 +163,7 @@ impl HostHttp {
         dispatched: &Cell<bool>,
         deadline: Instant,
         cancelled: &AtomicBool,
+        can_send: impl FnOnce() -> bool,
     ) -> Result<(StatusCode, Vec<u8>), HttpError> {
         let transport = |source| HttpError::Transport {
             source,
@@ -183,6 +195,12 @@ impl HostHttp {
 
         let response = async {
             check_start(deadline, cancelled)?;
+            // The caller can disconnect during health checks or TCP setup.
+            if !can_send() {
+                return Err(HttpError::Cancelled {
+                    possibly_dispatched: false,
+                });
+            }
             dispatched.set(true);
             let mut response = client
                 .send_request(request)

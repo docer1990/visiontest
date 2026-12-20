@@ -15,7 +15,7 @@ use visiontest::actions::{
     key_params,
 };
 use visiontest::host_cli::HostCommand;
-use visiontest::host_operations::{OperationFailure, execute_operation};
+use visiontest::host_operations::{OperationFailure, execute_operation_if};
 use visiontest::read_operations::Platform;
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -36,7 +36,11 @@ pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
         Some(stdout.as_fd()),
         version,
         interrupted,
-        |command, deadline, cancelled| execute_operation(command, &cwd, deadline, cancelled),
+        |command, deadline, cancelled| {
+            execute_operation_if(command, &cwd, deadline, cancelled, || {
+                check_reply_pipe(stdout.as_fd()).is_ok()
+            })
+        },
     )
 }
 

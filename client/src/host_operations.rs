@@ -18,6 +18,16 @@ pub fn execute_operation(
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> Result<String, OperationFailure> {
+    execute_operation_if(command, cwd, deadline, cancelled, || true)
+}
+
+pub fn execute_operation_if(
+    command: HostCommand,
+    cwd: &Path,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    can_send: impl FnOnce() -> bool,
+) -> Result<String, OperationFailure> {
     let platform = command.platform();
     let failure = |message| OperationFailure {
         code: 1,
@@ -51,22 +61,23 @@ pub fn execute_operation(
             .into(),
         });
     }
-    let raw = send_rpc(&http, &command.request(), deadline, cancelled).map_err(|error| {
-        let uncertain = command.is_action() && error.possibly_dispatched();
-        OperationFailure {
-            code: 1,
-            http_status: match &error {
-                HttpError::Status { code, .. } => Some(*code),
-                _ => None,
-            },
-            message: if uncertain {
-                format!("{error}; action outcome is uncertain, do not replay")
-            } else {
-                error.to_string()
-            },
-            uncertain,
-        }
-    })?;
+    let raw =
+        send_rpc_if(&http, &command.request(), deadline, cancelled, can_send).map_err(|error| {
+            let uncertain = command.is_action() && error.possibly_dispatched();
+            OperationFailure {
+                code: 1,
+                http_status: match &error {
+                    HttpError::Status { code, .. } => Some(*code),
+                    _ => None,
+                },
+                message: if uncertain {
+                    format!("{error}; action outcome is uncertain, do not replay")
+                } else {
+                    error.to_string()
+                },
+                uncertain,
+            }
+        })?;
     let action = command.is_action();
     command.render(&raw, cwd).map_err(|error| {
         if action {
@@ -88,9 +99,20 @@ pub fn send_rpc(
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> Result<Vec<u8>, HttpError> {
-    http.post_json(
+    send_rpc_if(http, request, deadline, cancelled, || true)
+}
+
+fn send_rpc_if(
+    http: &HostHttp,
+    request: &serde_json::Value,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    can_send: impl FnOnce() -> bool,
+) -> Result<Vec<u8>, HttpError> {
+    http.post_json_if(
         request.to_string().as_bytes(),
         deadline.min(Instant::now() + Duration::from_secs(30)),
         cancelled,
+        can_send,
     )
 }

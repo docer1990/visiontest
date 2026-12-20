@@ -66,7 +66,9 @@ defines the shipped tool set. These are the comparison inventories for the port.
   disconnect before the complete EOF frame is sent cannot indicate dispatch,
   even while queued. After EOF, loss of the reply retains the uncertainty warning.
 - Closing MCP stdin alone allows queued calls to finish. Check the reply
-  pipe before each dispatch and stop queued work if its reader disconnected.
+  pipe before starting each call and again after health probing and TCP setup,
+  immediately before sending the RPC. If the reader disconnected, skip the
+  POST without fencing the platform and stop queued work.
 - An uncertain MCP action fences that platform for the remaining session,
   even when cancellation suppresses the reply. Reads and actions on the
   other platform remain available. Cancellation before dispatch does not

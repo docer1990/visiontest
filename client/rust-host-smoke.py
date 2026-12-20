@@ -43,6 +43,7 @@ class Backend(http.server.BaseHTTPRequestHandler):
         assert self.path == "/health"
         if self.hold_response("health"):
             return
+        self.hold_response("before_health_success")
         self.send_json({"status": "ok"})
 
     def do_POST(self):
@@ -343,6 +344,24 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             )
         assert disconnected.returncode == 1, disconnected
         assert (len(android.actions), len(ios.actions)) == counts, disconnected
+
+        # Disconnect after the worker starts the health check but before it succeeds.
+        entered, release = threading.Event(), threading.Event()
+        android.hold = ("before_health_success", entered, release)
+        with subprocess.Popen(
+            [binary, "serve"], env=env, cwd=root, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as probing:
+            try:
+                probing.stdin.write(payload.splitlines(keepends=True)[0])
+                probing.stdin.close()
+                assert entered.wait(timeout=5), "MCP did not start /health"
+                probing.stdout.close()
+            finally:
+                android.hold = None
+                release.set()
+            assert probing.wait(timeout=10) == 1, probing.stderr.read()
+            assert len(android.actions) == counts[0], android.actions[counts[0]:]
 
         # A valid raw reply can fit HTTP exactly but leave no room for the CLI newline.
         before = len(android.actions)

@@ -182,6 +182,42 @@ pub fn has_reserved_number_key(mut raw: &[u8]) -> bool {
     false
 }
 
+// Compare the significant digits and decimal scale separately. Never round
+// through f64 or expand an exponent supplied by the backend.
+fn matches_action_id(id: &serde_json::Number) -> bool {
+    if let Some(integer) = id.as_u64() {
+        return integer == ACTION_ID;
+    }
+    let (mantissa, exponent) = match id.as_str().split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => {
+            let Ok(exponent) = exponent.parse::<i64>() else {
+                return false;
+            };
+            (mantissa, exponent)
+        }
+        None => (id.as_str(), 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits = whole
+        .bytes()
+        .chain(fraction.bytes())
+        .skip_while(|&d| d == b'0');
+    let target = ACTION_ID.to_string();
+    let significant = target.trim_end_matches('0');
+    if !significant.bytes().all(|d| digits.next() == Some(d)) {
+        return false;
+    }
+    // Each remaining zero shifts the required exponent one place to the left.
+    let mut required = fraction.len() as i64 + (target.len() - significant.len()) as i64;
+    for digit in digits {
+        if digit != b'0' {
+            return false;
+        }
+        required -= 1;
+    }
+    exponent == required
+}
+
 pub fn action_response(raw: &[u8]) -> Result<RpcOutcome> {
     ensure!(!has_reserved_number_key(raw), "Reserved JSON number key");
     let mut decoder = serde_json::Deserializer::from_slice(raw);
@@ -193,16 +229,11 @@ pub fn action_response(raw: &[u8]) -> Result<RpcOutcome> {
         body.get("jsonrpc") == Some(&json!("2.0")),
         "Invalid JSON-RPC version"
     );
-    // Android may echo the integer as 1.0. Avoid rounding unrelated IDs through f64.
     let id = body
         .get("id")
         .and_then(Value::as_number)
         .context("Missing or invalid JSON-RPC action ID")?;
-    let encoded = id.to_string();
-    ensure!(
-        encoded == ACTION_ID.to_string() || encoded == format!("{ACTION_ID}.0"),
-        "Mismatched JSON-RPC action ID"
-    );
+    ensure!(matches_action_id(id), "Mismatched JSON-RPC action ID");
     ensure!(
         body.contains_key("result") != body.contains_key("error"),
         "JSON-RPC action response must contain exactly one of result or error"
@@ -224,6 +255,41 @@ pub fn action_response(raw: &[u8]) -> Result<RpcOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_ids_match_by_exact_decimal_value() {
+        for id in [
+            "1",
+            "1.0",
+            "1.00",
+            "1e0",
+            "1E+00",
+            "10e-1",
+            "0.0100e2",
+            "100.00e-2",
+        ] {
+            let raw = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"success":true}}}}"#);
+            assert!(action_response(raw.as_bytes()).is_ok(), "{id}");
+        }
+        for id in [
+            "0",
+            "-1",
+            "0.1",
+            "1e1",
+            "1e-1",
+            "10e-2",
+            "0.99999999999999999",
+            "1.00000000000000001",
+            "100000000000000001e-17",
+            "1e9223372036854775807",
+            "1e-9223372036854775808",
+            "1e9999999999999999999999",
+            r#""1""#,
+        ] {
+            let raw = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"success":true}}}}"#);
+            assert!(action_response(raw.as_bytes()).is_err(), "{id}");
+        }
+    }
 
     #[test]
     fn private_number_objects_cannot_confirm_actions() {

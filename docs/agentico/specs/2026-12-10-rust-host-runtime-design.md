@@ -70,8 +70,9 @@ defines the shipped tool set. These are the comparison inventories for the port.
   Reject the reserved `$serde_json::private::Number` object key in native
   action replies and MCP requests to prevent objects from being treated
   as numeric IDs or coordinates. The same text is allowed as a string value.
-  Android may echo ID 1 as 1.0. HTTP error
-  details are bounded before appending the no-replay warning.
+  Compare numeric IDs by exact decimal value. For request ID `1`, accept
+  `1.00`, `1e0` and `10e-1`. Reject `1.00000000000000001` and the string
+  `"1"`. Bound HTTP error details before appending the no-replay warning.
 - Idle shutdown is disabled while either platform is fenced. Explicit stop
   remains available. For a Rust host stdin flow, interruption or
   disconnect before the complete EOF frame is sent cannot indicate dispatch,

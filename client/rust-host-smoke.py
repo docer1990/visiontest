@@ -664,7 +664,22 @@ echo '{"devices":{}}'
         assert partial.returncode == 1 and b"returned failure" in partial.stderr, partial
         assert b"do not replay" in partial.stderr and b"uncertain" not in partial.stderr, partial
         assert len(ios.actions) == before + 3
+        # Preserve numeric spellings on the wire, including precision beyond a float.
+        ios.action_reply = [
+            b'{"jsonrpc":"2.0","id":1.00,"result":{"success":true}}',
+            b'{"jsonrpc":"2.0","id":1e0,"result":{"success":true}}',
+        ]
+        before = len(ios.actions)
+        equivalent = cli(*flow_args, "--step", "press_home", "--step", "press_home")
+        assert equivalent.returncode == 0, equivalent
+        assert ios.actions[before:] == [("device.pressHome", {})] * 2
+        # Android is already fenced. Verify iOS can still dispatch a new action.
+        ios.action_reply = success
+        following = cli("press_home", "-p", "ios", "--json")
+        assert following.returncode == 0, following
+        assert ios.actions[before:] == [("device.pressHome", {})] * 3
         for reply in (
+            b'{"jsonrpc":"2.0","id":1.00000000000000001,"result":{"success":true}}',
             b'{"jsonrpc":"2.0","id":1,"result":{"success":false,"success":true}}',
             b'{"jsonrpc":"2.0","id":1,"result":{"success":true,"error":"a","error":"b"}}',
             b'{"jsonrpc":"2.0","id":1,"error":{"code":-1,"code":-2,"message":"bad"}}',
@@ -673,9 +688,9 @@ echo '{"devices":{}}'
         ):
             ios.action_reply = reply
             before = len(ios.actions)
-            duplicate = cli("--standalone", *flow_args, "--step", "press_home", "--step", "press_home")
-            assert duplicate.returncode == 1 and b"do not replay" in duplicate.stderr, duplicate
-            assert [step["status"] for step in json.loads(duplicate.stdout)["steps"]] == ["uncertain", "skipped"]
+            invalid = cli("--standalone", *flow_args, "--step", "press_home", "--step", "press_home")
+            assert invalid.returncode == 1 and b"do not replay" in invalid.stderr, invalid
+            assert [step["status"] for step in json.loads(invalid.stdout)["steps"]] == ["uncertain", "skipped"]
             assert ios.actions[before:] == [("device.pressHome", {})]
         for mode in ((), ("--standalone",)):
             ios.action_reply = None if mode else {"id": 2, "result": {"success": True}}

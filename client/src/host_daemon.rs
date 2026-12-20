@@ -307,9 +307,7 @@ impl Host<'_> {
                 false,
             );
         }
-        let mut expired = false;
-        let _ = self.receive_controls(connection, &request, &mut expired);
-        if expired {
+        if self.wait_for_control(&request).unwrap_or(false) {
             respond(
                 connection,
                 request.id(),
@@ -325,29 +323,20 @@ impl Host<'_> {
         Ok(())
     }
 
-    fn receive_controls(
-        &self,
-        connection: &Connection<'_>,
-        request: &Arc<Request>,
-        expired: &mut bool,
-    ) -> Result<()> {
+    // Return true only if this handler removed an expired queued request.
+    // After preflight any input cancels the job. Leave it readable so the
+    // worker cannot miss cancellation between this poll and request.cancel().
+    fn wait_for_control(&self, request: &Arc<Request>) -> io::Result<bool> {
         let deadline = request.accepted + REQUEST_AGE + QUEUE_AGE;
-        let frame = connection.receive(deadline, || {
+        while !self.closed.load(Ordering::Acquire) && Instant::now() < deadline {
             if request.accepted.elapsed() >= QUEUE_AGE && self.dequeue(request) {
-                *expired = true;
-                bail!("Daemon queue wait expired before execution");
+                return Ok(true);
             }
-            Ok(())
-        })?;
-        ensure!(
-            frame["requestId"] == request.id(),
-            "Daemon control identity mismatch"
-        );
-        ensure!(
-            frame["kind"] == "cancel",
-            "Unexpected daemon execution control"
-        );
-        Ok(())
+            if poll_control(&request.socket, 100)? {
+                break;
+            }
+        }
+        Ok(false)
     }
 
     fn dequeue(&self, request: &Arc<Request>) -> bool {
@@ -426,15 +415,26 @@ pub(crate) fn file_cancelled(closed: &AtomicBool, stream: &UnixStream) -> bool {
 }
 
 fn control_pending(stream: &UnixStream) -> io::Result<bool> {
+    poll_control(stream, 0)
+}
+
+fn poll_control(stream: &UnixStream, timeout_ms: i32) -> io::Result<bool> {
     let mut fd = libc::pollfd {
         fd: stream.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
-    // SAFETY: fd is valid throughout this nonblocking poll of one descriptor.
-    match unsafe { libc::poll(&mut fd, 1, 0) } {
-        -1 => Err(io::Error::last_os_error()),
-        count => Ok(count != 0),
+    loop {
+        // SAFETY: the borrowed stream keeps this descriptor valid during poll.
+        match unsafe { libc::poll(&mut fd, 1, timeout_ms) } {
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            count => return Ok(count != 0),
+        }
     }
 }
 
@@ -651,6 +651,24 @@ mod tests {
             assert!(host.should_close(false));
             Ok(())
         })
+    }
+
+    #[test]
+    fn control_handler_leaves_cancel_visible_until_flag_is_set() -> Result<()> {
+        let host = test_host("test");
+        let (client, socket) = UnixStream::pair()?;
+        let interrupted = AtomicBool::new(false);
+        let peer = Connection::new(client, &interrupted)?;
+        let request = Arc::new(Request {
+            id: "my-request".into(),
+            socket,
+            accepted: Instant::now(),
+            cancelled: AtomicBool::new(false),
+        });
+        peer.send(&json!({"kind":"cancel","requestId":request.id()}))?;
+        assert!(!host.wait_for_control(&request)?);
+        assert!(control_pending(&request.socket)?);
+        Ok(())
     }
 
     #[test]

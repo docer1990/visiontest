@@ -331,6 +331,19 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             ("ui.handleAlert", {"action": "accept", "buttonLabel": "Continue"}),
         ]
 
+        # EOF on stdin alone must drain the calls above. With no reply reader,
+        # even the first queued action must be discarded before device dispatch.
+        counts = len(android.actions), len(ios.actions)
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as output:
+            disconnected = subprocess.run(
+                [binary, "serve"], input=payload.splitlines(keepends=True)[0], env=env, cwd=root,
+                stdout=output, stderr=subprocess.PIPE, timeout=20,
+            )
+        assert disconnected.returncode == 1, disconnected
+        assert (len(android.actions), len(ios.actions)) == counts, disconnected
+
         # A valid raw reply can fit HTTP exactly but leave no room for the CLI newline.
         before = len(android.actions)
         android.action_reply_size = 64 * 1024 * 1024

@@ -65,6 +65,8 @@ defines the shipped tool set. These are the comparison inventories for the port.
   remains available. For a Rust host stdin flow, interruption or
   disconnect before the complete EOF frame is sent cannot indicate dispatch,
   even while queued. After EOF, loss of the reply retains the uncertainty warning.
+- Closing MCP stdin alone allows queued calls to finish. Check the reply
+  pipe before each dispatch and stop queued work if its reader disconnected.
 - An uncertain MCP action fences that platform for the remaining session,
   even when cancellation suppresses the reply. Reads and actions on the
   other platform remain available. Cancellation before dispatch does not
@@ -97,6 +99,8 @@ defines the shipped tool set. These are the comparison inventories for the port.
   next token during tokenization, counting quoted arguments as single tokens.
   Before starting a queued job, check the control socket for cancellation
   or disconnect even if the control handler has not yet signalled cancellation.
+  After preflight the handler waits for socket readiness without consuming
+  the cancellation frame, so the worker can still observe it.
   Target discovery and all steps of each prepared flow remain serialized.
 - After local stdout failure, drain and validate the daemon stream through
   completion and forward stderr. Preserve nonzero exit codes or return 1

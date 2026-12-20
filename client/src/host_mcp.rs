@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -29,9 +29,11 @@ pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
         interrupted,
     });
     let cwd = std::env::current_dir()?;
+    let stdout = io::stdout();
     serve_stream(
         input,
-        io::stdout(),
+        &stdout,
+        Some(stdout.as_fd()),
         version,
         interrupted,
         |command, deadline, cancelled| execute_operation(command, &cwd, deadline, cancelled),
@@ -81,9 +83,32 @@ enum Dispatch {
     Cancel(Value),
 }
 
+fn check_reply_pipe(output: BorrowedFd<'_>) -> io::Result<()> {
+    let mut fd = libc::pollfd {
+        fd: output.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: output is borrowed through the entire single-descriptor poll.
+        if unsafe { libc::poll(&mut fd, 1, 0) } >= 0 {
+            // A full pipe still has a reader. Only terminal events stop dispatch.
+            if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 fn serve_stream(
     input: impl BufRead,
     output: impl Write + Send,
+    reply_fd: Option<BorrowedFd<'_>>,
     version: &str,
     interrupted: &AtomicBool,
     mut execute: impl FnMut(HostCommand, Instant, &AtomicBool) -> Result<String, OperationFailure>
@@ -105,6 +130,12 @@ fn serve_stream(
                     if cancelled.load(Ordering::Acquire) || interrupted.load(Ordering::Acquire) {
                         None
                     } else {
+                        if let Some(fd) = reply_fd
+                            && let Err(error) = check_reply_pipe(fd)
+                        {
+                            interrupted.store(true, Ordering::Release);
+                            return Err(error.into());
+                        }
                         Some(call.run(&mut execute, &cancelled, &fences))
                     };
                 let send = {
@@ -994,6 +1025,7 @@ mod tests {
         serve_stream(
             Cursor::new(input),
             &mut output,
+            None,
             "1.0.1",
             &AtomicBool::new(false),
             |command, deadline, _| execute(command, deadline),
@@ -1210,6 +1242,49 @@ mod tests {
     }
 
     #[test]
+    fn lost_reply_reader_stops_a_queued_action_after_a_suppressed_reply() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let first = Cursor::new(concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ios_get_device_info"}}"#,
+            "\n",
+        ));
+        let next = Cursor::new(concat!(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ios_press_home"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+            "\n",
+        ));
+        let input = BufReader::new(first.chain(WaitForStart(Some(started_rx), next)));
+        let (reader, writer) = io::pipe().unwrap();
+        let mut reader = Some(reader);
+        let mut calls = 0;
+        let error = serve_stream(
+            input,
+            writer.try_clone().unwrap(),
+            Some(writer.as_fd()),
+            "test",
+            &AtomicBool::new(false),
+            |_, _, cancelled| {
+                calls += 1;
+                started_tx.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !cancelled.load(Ordering::Acquire) {
+                    assert!(Instant::now() < deadline);
+                    thread::yield_now();
+                }
+                drop(reader.take());
+                Ok("suppressed".into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
     fn cancelled_uncertain_action_fences_only_its_platform() {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let first = Cursor::new(concat!(
@@ -1232,6 +1307,7 @@ mod tests {
         serve_stream(
             input,
             &mut output,
+            None,
             "test",
             &AtomicBool::new(false),
             |command, deadline, cancelled| {
@@ -1292,6 +1368,7 @@ mod tests {
         serve_stream(
             input,
             &mut output,
+            None,
             "1.0.1",
             &AtomicBool::new(false),
             |_, _, cancelled| {
@@ -1354,6 +1431,7 @@ mod tests {
         serve_stream(
             input,
             &mut output,
+            None,
             "1.0.1",
             &AtomicBool::new(false),
             |command, _, cancelled| {

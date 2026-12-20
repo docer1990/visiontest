@@ -26,8 +26,9 @@ dispatch and MCP stdio for Android and iOS wire fixtures without Java.
 For manual development, set `VISIONTEST_EXPERIMENTAL_RUST_HOST=1` and set
 `VISIONTEST_DAEMON_DIR` to an isolated absolute path. Start the native automation
 server separately. Run `visiontest --help` for the ported commands
-and `visiontest flow --help` for input and timeout options. The installed
-runtime still uses the bundled JAR by default.
+and `visiontest flow --help` for input and timeout options. Local help
+and argument validation work even if the daemon directory is invalid.
+The installed runtime still uses the bundled JAR by default.
 
 The experimental host accepts up to 4,096 actions per flow and 64 tokens
 per action, including the command. Use `--file` for

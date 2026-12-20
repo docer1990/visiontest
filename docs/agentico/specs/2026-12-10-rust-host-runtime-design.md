@@ -37,6 +37,10 @@ defines the shipped tool set. These are the comparison inventories for the port.
 
 ## Experimental host flow and dispatch safeguards
 
+- Handle command help and validate arguments, including inline flow steps
+  and daemon subcommands, before opening the executable or initializing the
+  daemon runtime. An invalid daemon directory must not override local help
+  or exit codes 2 and 5. Only a parsed stdin flow requests streamed input.
 - Both CLI modes handle `flow --help` locally. Preflight rejects more than
   4,096 actions, non-regular files and file or stdin input over 8 MiB with
   exit 2. Invalid steps show up to 256 bytes of the input line and up to
@@ -129,8 +133,10 @@ defines the shipped tool set. These are the comparison inventories for the port.
   After preflight the handler waits for socket readiness without consuming
   the cancellation frame, so the worker can still observe it.
   Recheck the control socket immediately before each command or flow-step
-  POST, after target discovery, health probing and TCP setup. A cancellation
-  at this point prevents dispatch and does not fence the platform.
+  POST, after target discovery, health probing and TCP setup. On Linux,
+  treat a client that has closed only the read half of its Unix socket as
+  disconnected. Cancellation or disconnect at this point prevents dispatch
+  and does not fence the platform.
   Target discovery and all steps of each prepared flow remain serialized.
 - After local stdout failure, drain and validate the daemon stream through
   completion and forward stderr. Preserve nonzero exit codes or return 1

@@ -74,6 +74,63 @@ fn unavailable_stderr_preserves_top_level_failure() {
 }
 
 #[test]
+fn rust_client_handles_help_and_argument_errors_before_runtime_setup() {
+    for (args, code, message) in [
+        (
+            &["press_back", "--help"][..],
+            0,
+            "Usage: visiontest press_back",
+        ),
+        (
+            &["get_device_info", "-h"],
+            0,
+            "Usage: visiontest get_device_info",
+        ),
+        (&["daemon", "--help"], 0, "Usage: visiontest daemon"),
+        (&["daemon", "unknown"], 2, "Usage: visiontest daemon"),
+        (&["press_back"], 2, "missing option --platform"),
+        (&["press_back", "-p", "ios"], 5, "only supported on Android"),
+        (
+            &["flow", "-p", "ios", "--step", "press_back"],
+            5,
+            "only supported on Android",
+        ),
+        (
+            &["flow", "-p", "ios", "--stdin", "--step", "press_home"],
+            2,
+            "exactly one flow input",
+        ),
+        (
+            &["press_home", "-p", "android"],
+            1,
+            "VISIONTEST_DAEMON_DIR must be absolute",
+        ),
+        (
+            &["daemon", "status"],
+            1,
+            "VISIONTEST_DAEMON_DIR must be absolute",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_visiontest"))
+            .env("VISIONTEST_EXPERIMENTAL_RUST_HOST", "1")
+            .env("VISIONTEST_DAEMON_DIR", "relative")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
+        let stream = if code == 0 {
+            &output.stdout
+        } else {
+            &output.stderr
+        };
+        assert!(
+            String::from_utf8_lossy(stream).contains(message),
+            "{args:?}: {output:?}"
+        );
+    }
+}
+
+#[test]
 fn rust_client_handles_closed_pipes_before_daemon_dispatch() {
     let runtime = std::path::Path::new("/tmp").join(uuid::Uuid::new_v4().to_string());
     for (args, code) in [

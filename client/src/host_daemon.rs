@@ -58,7 +58,14 @@ impl Request {
     }
 
     pub(crate) fn can_send(&self) -> bool {
-        !self.cancelled.load(Ordering::Acquire) && !control_pending(&self.socket).unwrap_or(true)
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if crate::protocol::check_reply_stream(&socket2::SockRef::from(&self.socket)).is_err() {
+            return false;
+        }
+        !control_pending(&self.socket).unwrap_or(true)
     }
 
     fn cancel(&self) {
@@ -698,6 +705,26 @@ mod tests {
             assert!(!request.cancelled.load(Ordering::Acquire));
             assert!(!request.can_send());
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dispatch_stops_when_client_only_shuts_down_its_read_half() -> Result<()> {
+        let (client, socket) = UnixStream::pair()?;
+        let request = Request {
+            id: "my-request".into(),
+            socket,
+            accepted: Instant::now(),
+            cancelled: AtomicBool::new(false),
+        };
+        assert!(request.can_send());
+        client.shutdown(Shutdown::Read)?;
+        assert!(!request.cancelled.load(Ordering::Acquire));
+        assert!(
+            !request.can_send(),
+            "client can no longer receive the result"
+        );
         Ok(())
     }
 

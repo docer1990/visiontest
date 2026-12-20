@@ -301,8 +301,6 @@ fn check_reply_pipe(output: BorrowedFd<'_>) -> io::Result<()> {
     }
 }
 
-// On Linux, a peer's SHUT_RD can leave poll reporting a writable stream.
-// A zero-length send checks for EPIPE without adding bytes to the MCP stream.
 #[cfg(target_os = "linux")]
 fn check_unix_reply_socket(output: BorrowedFd<'_>) -> io::Result<()> {
     let mut kind: libc::c_int = 0;
@@ -327,13 +325,7 @@ fn check_unix_reply_socket(output: BorrowedFd<'_>) -> io::Result<()> {
     // Even an empty send would deliver a message on a datagram socket.
     let socket = socket2::SockRef::from(&output);
     if kind == libc::SOCK_STREAM && socket.local_addr()?.is_unix() {
-        loop {
-            match socket.send_with_flags(&[], libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                result => return result.map(|_| ()),
-            }
-        }
+        crate::protocol::check_reply_stream(&socket)?;
     }
     Ok(())
 }

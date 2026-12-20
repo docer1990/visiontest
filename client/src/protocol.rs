@@ -14,6 +14,19 @@ pub(crate) const FRAME: usize = 8 * 1024 * 1024;
 pub(crate) const CHUNK: usize = 64 * 1024;
 pub(crate) const OUTPUT: usize = 64 * 1024 * 1024;
 
+// On Linux, poll can miss a Unix stream peer's SHUT_RD. Check for EPIPE
+// without writing protocol bytes or blocking on a full send buffer.
+#[cfg(target_os = "linux")]
+pub(crate) fn check_reply_stream(socket: &socket2::Socket) -> io::Result<()> {
+    loop {
+        match socket.send_with_flags(&[], libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            result => return result.map(|_| ()),
+        }
+    }
+}
+
 pub struct Connection<'a> {
     stream: UnixStream,
     interrupted: &'a AtomicBool,

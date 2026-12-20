@@ -389,7 +389,8 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
             false,
         ));
     }
-    let interrupted = install_signal_handlers(arguments != ["--internal-rust-daemon-host"])?;
+    let internal_daemon = arguments == ["--internal-rust-daemon-host"];
+    let interrupted = install_signal_handlers(!internal_daemon)?;
     if matches!(arguments.as_slice(), [mode, command, ..] if mode == "--standalone" && command == "flow")
     {
         return host_flow::run_standalone(&arguments, &interrupted);
@@ -447,13 +448,51 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
         );
     }
 
+    // Local help and argument errors must not depend on the daemon directory
+    // or on being able to reopen the executable for the build handshake.
+    let route = route(&arguments);
+    let stdin_flow = if let Route::Lifecycle(action) = &route {
+        let words = action.iter().map(String::as_str).collect::<Vec<_>>();
+        match words.as_slice() {
+            [] | ["-h"] | ["--help"] => {
+                writeln!(io::stdout().lock(), "{LIFECYCLE_USAGE}")?;
+                return Ok(0);
+            }
+            ["start" | "status" | "stop"] | ["start" | "status" | "stop", "--json"] => false,
+            _ => {
+                let _ = writeln!(io::stderr().lock(), "{LIFECYCLE_USAGE}");
+                return Ok(2);
+            }
+        }
+    } else if internal_daemon {
+        false
+    } else if arguments.first().is_some_and(|arg| arg == "flow") {
+        match host_flow::parse(&arguments) {
+            Ok(flow) => flow.requires_stdin(),
+            Err(error) => {
+                let _ = writeln!(io::stderr().lock(), "{error:#}");
+                return Ok(host_flow::preflight_code(&error));
+            }
+        }
+    } else {
+        if let Some(help) = visiontest::host_cli::command_help(&arguments) {
+            write!(io::stdout().lock(), "{help}")?;
+            return Ok(0);
+        }
+        if let Err(error) = visiontest::host_cli::parse_command(&arguments) {
+            let _ = writeln!(io::stderr().lock(), "{}", error.message);
+            return Ok(error.code);
+        }
+        false
+    };
+
     let executable = env::current_exe()?;
     let mut digest = Sha256::new();
     digest.update(b"visiontest experimental Rust daemon\0");
     io::copy(&mut fs::File::open(&executable)?, &mut digest)?;
     let build = format!("{:x}", digest.finalize());
     let runtime = Runtime::new()?;
-    if arguments == ["--internal-rust-daemon-host"] {
+    if internal_daemon {
         host_daemon::serve(
             &runtime,
             version,
@@ -490,57 +529,39 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
             Ok(())
         })
     };
-    if let Route::Lifecycle(action) = route(&arguments) {
-        let action_words = action.iter().map(String::as_str).collect::<Vec<_>>();
-        match action_words.as_slice() {
-            [] | ["-h"] | ["--help"] => writeln!(io::stdout().lock(), "{LIFECYCLE_USAGE}")?,
-            ["start"] | ["start", "--json"] => {
-                connect(start()?, true)?;
-                let pid = runtime.pid()?;
-                if action.len() == 2 {
-                    writeln!(
-                        io::stdout().lock(),
-                        "{}",
-                        json!({"running": true, "pid": pid})
-                    )?;
-                } else {
-                    writeln!(io::stdout().lock(), "Daemon running (PID {pid}).")?;
-                }
+    match route {
+        Route::Lifecycle(action) if action[0] == "start" => {
+            connect(start()?, true)?;
+            let pid = runtime.pid()?;
+            if action.len() == 2 {
+                writeln!(
+                    io::stdout().lock(),
+                    "{}",
+                    json!({"running": true, "pid": pid})
+                )?;
+            } else {
+                writeln!(io::stdout().lock(), "Daemon running (PID {pid}).")?;
             }
-            ["status" | "stop"] | ["status" | "stop", "--json"] => {
-                let response = runtime
-                    .connect()?
-                    .map(|stream| connect(stream, false)?.control(&action[0]))
-                    .transpose()?;
-                print_lifecycle(action, response)?;
-            }
-            _ => {
-                let _ = writeln!(io::stderr().lock(), "{LIFECYCLE_USAGE}");
-                return Ok(2);
+            Ok(0)
+        }
+        Route::Lifecycle(action) => {
+            let response = runtime
+                .connect()?
+                .map(|stream| connect(stream, false)?.control(&action[0]))
+                .transpose()?;
+            print_lifecycle(action, response)?;
+            Ok(0)
+        }
+        _ => {
+            let request = execution_request(arguments)?;
+            let connection = connect(start()?, true)?;
+            if stdin_flow {
+                connection.execute_stdin_flow(request)
+            } else {
+                connection.execute(request, false)
             }
         }
-        return Ok(0);
     }
-    if let Some(help) = visiontest::host_cli::command_help(&arguments) {
-        write!(io::stdout().lock(), "{help}")?;
-        return Ok(0);
-    }
-    if arguments.first().is_some_and(|arg| arg == "flow") {
-        match host_flow::parse(&arguments) {
-            Ok(flow) if flow.requires_stdin() => {
-                return connect(start()?, true)?.execute_stdin_flow(execution_request(arguments)?);
-            }
-            Ok(_) => (),
-            Err(error) => {
-                let _ = writeln!(io::stderr().lock(), "{error:#}");
-                return Ok(host_flow::preflight_code(&error));
-            }
-        }
-    } else if let Err(error) = visiontest::host_cli::parse_command(&arguments) {
-        let _ = writeln!(io::stderr().lock(), "{}", error.message);
-        return Ok(error.code);
-    }
-    connect(start()?, true)?.execute(execution_request(arguments)?, false)
 }
 
 fn install_signal_handlers(bound_output_write: bool) -> Result<Arc<AtomicBool>> {

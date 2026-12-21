@@ -106,11 +106,18 @@ defines the shipped tool set. These are the comparison inventories for the port.
   batch before reading more input. If another slot is needed while all ten
   are occupied, abort the session and cancel queued work.
   Once admitted, element taps, text input, long presses and double taps get
-  45 seconds to execute. Other actions get ten seconds.
+  45 seconds to execute. Android `start_automation_server` and
+  `stop_automation_server` get 30 seconds each. `ios_start_automation_server`
+  gets 200 seconds. Other actions, including `ios_stop_automation_server`,
+  get ten seconds.
 - An uncertain MCP action fences that platform for the remaining session,
   even when cancellation suppresses the reply. Reads and actions on the
-  other platform remain available. Cancellation before dispatch does not
-  fence the platform.
+  other platform remain available. If a simulator needs to boot for
+  `ios_list_apps` or `ios_info_app`, apply the fence before launching
+  `simctl boot`. Losing the result of `boot` or `bootstatus -b` fences iOS.
+  Queries on an already booted simulator remain available. Cancellation
+  before dispatch leaves the fence and the daemon's retained iOS startup
+  process unchanged.
 - MCP tap and swipe schemas declare integer coordinates. Swipe steps default
   to 20 and must be positive. Reject zero and negative steps before dispatch.
   Directional swipes advertise direction, distance and speed choices and
@@ -209,8 +216,14 @@ mutations on that platform. Never replay it.
 
 Follow [artifact discovery](artifact-discovery.md) and
 [server lifecycle](server-lifecycle.md). Use the Rust executable directory for
-co-located artifacts in development mode. Android installs the main APK before
-the test APK. iOS prefers a prebuilt test bundle and can fall back to source
-after an early exit. Stop only the retained startup child. The daemon can
-stop that child after simulator disconnection. Closing the daemon or MCP
-session releases it. Standalone commands have separate process lifetimes.
+co-located artifacts in development mode. When an explicit APK or Xcode
+project path is invalid, warn the caller on stderr and continue discovery.
+Keep the warning separate from CLI results and MCP messages on stdout.
+Android installs the main APK before the test APK. Repeated starts while
+instrumentation is still starting must not accumulate ADB processes or
+waiter threads. Closing the host leaves Android instrumentation running.
+
+iOS prefers a prebuilt test bundle and can fall back to source after an
+early exit. Stop only the retained startup child. The daemon can stop that
+child after simulator disconnection. Closing the daemon or MCP session
+releases it. Standalone commands have separate process lifetimes.

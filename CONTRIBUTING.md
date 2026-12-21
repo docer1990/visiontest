@@ -81,11 +81,21 @@ completed earlier actions. Avoid repeating the flow to recover lost output.
 The experimental MCP server also blocks further actions on the affected
 platform for the rest of the session if an action has an uncertain outcome,
 including cancellation after dispatch. Reads and the other platform remain
-available. Inspect the UI and restart the native backend and MCP session
-before resuming actions. An MCP action can wait up to ten seconds in the
-queue. Once started, element taps, text input, long presses and double taps
-have 45 seconds to execute. Other actions have ten seconds. Keep reading MCP
-stdout while sending requests. The server discards an input line over
+available. On a fenced iOS session, `ios_list_apps` and `ios_info_app` can
+query a booted simulator but cannot boot one. Inspect the UI and restart the
+native backend and MCP session before resuming actions.
+
+An MCP action can wait up to ten seconds in the queue. Its execution
+timeout starts when the worker begins the action.
+
+| MCP action | Execution timeout |
+| --- | ---: |
+| `ios_start_automation_server` | 200 seconds |
+| Element taps, text input, long presses and double taps | 45 seconds |
+| Android `start_automation_server` and `stop_automation_server` | 30 seconds |
+| All other actions, including `ios_stop_automation_server` | 10 seconds |
+
+Keep reading MCP stdout while sending requests. The server discards an input line over
 8 MiB and resumes at the next line. Queued actions can expire while output
 is blocked. Each of the ten pending output slots can hold one tool result
 or up to 128 immediate replies, such as pings. If another slot is needed

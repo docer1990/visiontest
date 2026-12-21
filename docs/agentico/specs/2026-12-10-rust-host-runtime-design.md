@@ -25,8 +25,122 @@ defines the shipped tool set. These are the comparison inventories for the port.
 | `get_device_info` | Android and iOS, raw text and structured JSON, daemon and standalone | Wire fixtures and real-target JSON comparison |
 | `screenshot` | Android and iOS, default or explicit host output path, daemon and standalone | Wire fixtures, atomic writes, real-target PNG |
 | `android_get_device_info`, `ios_get_device_info`, `android_screenshot`, `ios_screenshot` | MCP stdio with Kotlin tool schemas and cancellation | Real-target stdio, wire fixtures, and request cancellation tests |
+| `get_ui_hierarchy`, `ios_get_ui_hierarchy` | CLI daemon and standalone on Android and iOS, plus both MCP tools. Uses the native server response as text. The CLI accepts `--bundle-id` on iOS, and the iOS MCP tool accepts `bundleId`. | Java-free wire smoke covers all entry points, app scoping, and validation before dispatch |
 | `daemon start`, `daemon status`, `daemon stop` | Shared local protocol and POSIX lease | Registry, queue, disconnect and control tests |
 | `init` | Offline embedded skill for Claude, OpenCode, and Codex | Kotlin CLI and generated file comparison |
-| `flow` | Standalone ordered coordinate taps with preflight and uncertain dispatch reporting | Controlled disconnect after the first POST |
+| `tap_by_coordinates`, `swipe`, `swipe_direction`, `press_home` | Android and iOS, CLI text and JSON, MCP, and flows | Wire fixtures verify arguments, structured output, and a single dispatch |
+| `press_back`, `clear_text`, `press_key` | Android, CLI text and JSON, MCP, and flows | Wire fixtures verify platform rejection, key validation, and returned failures |
+| `dismiss_keyboard`, `handle_alert` | iOS, CLI text and JSON, MCP, and flows | Wire fixtures verify app scoping and alert parameters |
+| `flow` | Daemon and standalone execution of the ported actions, with `--step`, `--file`, and `--stdin`, per-step and total deadlines, and text or JSON reports | Wire fixtures verify demand-driven stdin, full preflight, and a controlled disconnect after the first POST |
 | Remaining device CLI commands and MCP tools | Kotlin distribution | Port and verify against the contract inventories above |
 | Installer and release | Kotlin distribution | Java-free install and upgrade checks remain open |
+
+## Experimental host flow and dispatch safeguards
+
+- Handle command help and validate arguments, including inline flow steps
+  and daemon subcommands, before opening the executable or initializing the
+  daemon runtime. An invalid daemon directory must not override local help
+  or exit codes 2 and 5. Only a parsed stdin flow requests streamed input.
+- Both CLI modes handle `flow --help` locally. Preflight rejects more than
+  4,096 actions, non-regular files and file or stdin input over 8 MiB with
+  exit 2. Invalid steps show up to 256 bytes of the input line and up to
+  256 bytes from each end of a long parser error, split at UTF-8 boundaries.
+  Unsupported platform steps retain exit 5. A local stdin failure
+  cancels the pending request without claiming that an action may have run.
+- The total flow deadline begins after preparation and includes queue wait
+  and target discovery. If the flow expires in the queue, release its slot
+  and report skipped steps without waiting for the active job. Step budgets
+  include validation of the native reply. A late validated reply remains
+  confirmed and stops the flow with a timeout. Malformed replies remain uncertain.
+  Admission failure produces a report with all steps skipped and the original
+  exit code. The text report includes the admission error even when no
+  step started. Serialized step results share 48 MiB. Results that do not fit
+  receive an omission marker so the 64 MiB response can retain diagnostics.
+- A lost or malformed action reply indicates an uncertain outcome in CLI text,
+  JSON and MCP. Valid RPC errors and operation failures remain confirmed.
+  Before releasing the execution slot, the daemon fences the affected platform
+  for both commands and flows. Reads and other platforms remain available.
+  Status exposes `fenced`. Recovery requires restarting the backend and daemon.
+- Only JSON-RPC 2.0 action replies with the matching numeric request ID
+  and exactly one of `result` or `error` confirm an outcome. A null field
+  still counts as present. Duplicate top-level `jsonrpc`, `id`, `result`
+  or `error` fields invalidate the reply even when their values agree.
+  Apply the same rule to `success` and `error` in the action result and to
+  `code`, `message` and `data` in the RPC error object.
+  Reject the reserved `$serde_json::private::Number` object key in native
+  action replies and MCP requests to prevent objects from being treated
+  as numeric IDs or coordinates. The same text is allowed as a string value.
+  Compare numeric IDs by exact decimal value. For request ID `1`, accept
+  `1.00`, `1e0` and `10e-1`. Reject `1.00000000000000001` and the string
+  `"1"`. Bound HTTP error details before appending the no-replay warning.
+- Idle shutdown is disabled while either platform is fenced. Explicit stop
+  remains available. For a Rust host stdin flow, interruption or
+  disconnect before the complete EOF frame is sent cannot indicate dispatch,
+  even while queued. After EOF, loss of the reply retains the uncertainty warning.
+- An MCP input line over 8 MiB produces one parse error. Discard the rest
+  of that line through the newline without buffering it, then process the
+  next message, including any cancellation.
+- Closing MCP stdin alone allows queued calls to finish. Check the reply
+  pipe before starting each call and again after health probing and TCP setup,
+  immediately before sending the RPC. On Linux, a Unix stream peer that
+  shuts down its read half counts as disconnected even if the socket still
+  polls writable. Shutting down only its write half allows replies to drain.
+  If the reader disconnected, skip the POST without fencing the platform
+  and stop queued work. Check process
+  interruption at the same point. MCP actions expire after ten seconds in
+  the queue even when the worker is busy. Expiry and cancellation release
+  queued slots independently of active calls. A blocked stdout cannot delay
+  expiry or prevent the reader from processing cancellations after a ping
+  or a rejected call. Only the worker waits for its reply to flush before
+  starting the next call. A dedicated writer has ten pending slots. Each
+  holds one tool result or up to 128 immediate replies to messages already
+  buffered by the reader. Each reply stays on its own JSON line. Send the
+  batch before reading more input. If another slot is needed while all ten
+  are occupied, abort the session and cancel queued work.
+  Once admitted, an action gets a fresh ten seconds to execute.
+- An uncertain MCP action fences that platform for the remaining session,
+  even when cancellation suppresses the reply. Reads and actions on the
+  other platform remain available. Cancellation before dispatch does not
+  fence the platform.
+- MCP tap and swipe schemas declare integer coordinates. Swipe steps default
+  to 20 and must be positive. Reject zero and negative steps before dispatch.
+  Directional swipes advertise direction, distance and speed choices and
+  validate them case-insensitively before dispatch. The iOS hierarchy tool
+  advertises the optional string `bundleId` in its input schema. Reject
+  blank iOS bundle IDs and reject Android hierarchy requests with a bundle ID.
+- The daemon counts the final newline toward its 64 MiB output limit. If a
+  validated action reply cannot fit, return exit 1 with empty stdout and a
+  warning that the reply was received and the action must not be replayed.
+  This output failure alone does not fence the platform.
+- File input runs outside the execution worker. Both modes bound the wait
+  for opening and reading a file to five seconds and honor cancellation.
+  At most two readers per process may be outstanding. A timeout or busy
+  reader pool fails preflight before target discovery. Late data is discarded.
+- Standalone output failures exit 1 without a panic. Preserve flow diagnostics
+  on stderr, including uncertainty warnings. If an action reply was received
+  but could not be printed, warn against replaying it to recover the output.
+  This includes confirmed failures and earlier steps of unsuccessful flows.
+- The Rust daemon reads and validates flow input before joining the device
+  queue. Up to eight flows may prepare concurrently, reported separately
+  as `preparing`. The queue deadline starts at admission to the queue.
+  During file preparation, cancellation or disconnect releases the request
+  slot even if the bounded filesystem reader is still running. After sending
+  the complete stdin EOF frame the client starts a fresh two-hour response
+  timeout. Missing and skipped results stay JSON null at any report size.
+  Each step accepts at most 64 tokens including the command. Reject the
+  next token during tokenization, counting quoted arguments as single tokens.
+  Before starting a queued job, check the control socket for cancellation
+  or disconnect even if the control handler has not yet signalled cancellation.
+  After preflight the handler waits for socket readiness without consuming
+  the cancellation frame, so the worker can still observe it.
+  Recheck the control socket immediately before each command or flow-step
+  POST, after target discovery, health probing and TCP setup. On Linux,
+  treat a client that has closed only the read half of its Unix socket as
+  disconnected. Cancellation or disconnect at this point prevents dispatch
+  and does not fence the platform.
+  Target discovery and all steps of each prepared flow remain serialized.
+- After local stdout failure, drain and validate the daemon stream through
+  completion and forward stderr. Preserve nonzero exit codes or return 1
+  on otherwise successful completion. The Rust completion frame carries
+  `receivedActionReply` so clients can warn against replay after confirmed
+  replies without claiming uncertainty on an admission rejection.

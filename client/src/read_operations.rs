@@ -10,18 +10,23 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use uuid::Uuid;
 
-pub enum ReadOperation {
+pub enum ReadOperation<'a> {
     DeviceInfo,
     Screenshot,
+    Hierarchy(Option<&'a str>),
 }
 
-impl ReadOperation {
+impl ReadOperation<'_> {
     pub fn request(self) -> Value {
-        let method = match self {
-            Self::DeviceInfo => "device.getInfo",
-            Self::Screenshot => "ui.screenshot",
+        let (method, params) = match self {
+            Self::DeviceInfo => ("device.getInfo", json!({})),
+            Self::Screenshot => ("ui.screenshot", json!({})),
+            Self::Hierarchy(bundle_id) => (
+                "ui.dumpHierarchy",
+                bundle_id.map_or_else(|| json!({}), |id| json!({"bundleId": id})),
+            ),
         };
-        json!({"jsonrpc": "2.0", "method": method, "params": {}, "id": 1})
+        json!({"jsonrpc": "2.0", "method": method, "params": params, "id": 1})
     }
 }
 
@@ -40,8 +45,10 @@ pub fn device_info(platform: Platform, response: &[u8]) -> Result<RpcOutcome> {
 }
 
 pub fn parse_automation_response(response: &[u8]) -> Result<RpcOutcome> {
-    let mut body: Map<String, Value> =
-        serde_json::from_slice(response).context("Malformed automation response")?;
+    parse_outcome(serde_json::from_slice(response).context("Malformed automation response")?)
+}
+
+pub(crate) fn parse_outcome(mut body: Map<String, Value>) -> Result<RpcOutcome> {
     if let Some(error) = body.remove("error").filter(|error| !error.is_null()) {
         ensure!(
             !body.contains_key("result")

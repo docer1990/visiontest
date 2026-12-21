@@ -1,35 +1,49 @@
+use crate::host_daemon::Fences;
 use anyhow::Result;
-use serde_json::{Value, json};
-use std::collections::HashMap;
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::unix::fs::FileTypeExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
-use visiontest::host_cli::ReadCommand;
-use visiontest::host_reads::{ReadFailure, execute_read};
+use visiontest::actions::{
+    Action, DIRECTIONS, DISTANCES, KEY_ACTIONS, SPEEDS, alert_action, has_reserved_number_key,
+    key_params,
+};
+use visiontest::host_cli::HostCommand;
+use visiontest::host_operations::{OperationFailure, execute_operation_if};
 use visiontest::read_operations::Platform;
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_QUEUED_CALLS: usize = 8;
+// A slot holds one tool response or a bounded batch of immediate replies.
+const MAX_READER_BATCH: usize = 128;
+const MAX_QUEUED_REPLIES: usize = MAX_QUEUED_CALLS + 2;
 
 pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
     // SAFETY: the process owns stdin and duplicates it before borrowing its stream.
     let stdin = unsafe { BorrowedFd::borrow_raw(libc::STDIN_FILENO) }.try_clone_to_owned()?;
-    let input = BufReader::new(InterruptibleInput {
+    let input = InterruptibleInput {
         input: File::from(stdin),
         interrupted,
-    });
+    };
     let cwd = std::env::current_dir()?;
+    let stdout = io::stdout();
     serve_stream(
         input,
-        io::stdout(),
+        InterruptibleOutput::new(stdout.as_fd(), interrupted)?,
+        Some(stdout.as_fd()),
         version,
         interrupted,
-        |command, deadline, cancelled| execute_read(command, &cwd, deadline, cancelled),
+        |command, deadline, cancelled| {
+            execute_operation_if(command, &cwd, deadline, cancelled, || {
+                !interrupted.load(Ordering::Acquire) && check_reply_pipe(stdout.as_fd()).is_ok()
+            })
+        },
     )
 }
 
@@ -62,7 +76,194 @@ impl Read for InterruptibleInput<'_> {
     }
 }
 
-type Pending = Mutex<HashMap<String, Arc<AtomicBool>>>;
+// A blocked stdout must be interruptible even if the client keeps its pipe open.
+struct InterruptibleOutput<'a> {
+    file: File,
+    original_flags: Option<i32>,
+    interrupted: &'a AtomicBool,
+}
+
+impl<'a> InterruptibleOutput<'a> {
+    fn new(fd: BorrowedFd<'_>, interrupted: &'a AtomicBool) -> io::Result<Self> {
+        let file = File::from(fd.try_clone_to_owned()?);
+        let kind = file.metadata()?.file_type();
+        // Duplicated descriptors share flags. Leave terminals and regular files alone.
+        let original_flags = if kind.is_fifo() || kind.is_socket() {
+            let fd = file.as_raw_fd();
+            // SAFETY: file owns fd for both fcntl calls.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Some(flags)
+        } else {
+            None
+        };
+        Ok(Self {
+            file,
+            original_flags,
+            interrupted,
+        })
+    }
+}
+
+impl Drop for InterruptibleOutput<'_> {
+    fn drop(&mut self) {
+        if let Some(flags) = self.original_flags {
+            // SAFETY: the clone shares stdout's file status flags and is still open.
+            unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_SETFL, flags) };
+        }
+    }
+}
+
+impl Write for InterruptibleOutput<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        while !self.interrupted.load(Ordering::Acquire) {
+            match self.file.write(data) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                result => return result,
+            }
+            let mut fd = libc::pollfd {
+                fd: self.file.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: file owns the single polled descriptor.
+            if unsafe { libc::poll(&mut fd, 1, 50) } < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+        Err(io::Error::other("MCP output interrupted"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+#[derive(Default)]
+struct QueueState {
+    jobs: VecDeque<Job>,
+    pending: HashMap<String, Arc<AtomicBool>>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct CallQueue {
+    state: Mutex<QueueState>,
+    changed: Condvar,
+}
+
+impl CallQueue {
+    // A batching hint only. Admission rechecks capacity under the queue lock.
+    fn is_full(&self) -> bool {
+        self.state.lock().unwrap().jobs.len() >= MAX_QUEUED_CALLS
+    }
+
+    fn enqueue(&self, id: Value, call: PreparedCall) -> Result<(), &'static str> {
+        let key = id.to_string();
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Err("MCP tool worker stopped");
+        }
+        if state.pending.contains_key(&key) {
+            return Err("An MCP request with this id is already pending");
+        }
+        if state.jobs.len() >= MAX_QUEUED_CALLS {
+            return Err("MCP tool queue is full");
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        state.pending.insert(key, Arc::clone(&cancelled));
+        state.jobs.push_back(Job {
+            id,
+            call,
+            cancelled,
+        });
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    fn cancel(&self, id: &Value) {
+        let mut state = self.state.lock().unwrap();
+        let key = id.to_string();
+        if let Some(flag) = state.pending.get(&key) {
+            flag.store(true, Ordering::Release);
+            if let Some(index) = state.jobs.iter().position(|job| job.id == *id) {
+                state.jobs.remove(index);
+                state.pending.remove(&key);
+                self.changed.notify_all();
+            }
+        }
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap().closed = true;
+        self.changed.notify_all();
+    }
+
+    fn abort(&self, interrupted: &AtomicBool) {
+        let mut state = self.state.lock().unwrap();
+        interrupted.store(true, Ordering::Release);
+        state.closed = true;
+        for flag in state.pending.values() {
+            flag.store(true, Ordering::Release);
+        }
+        state.jobs.clear();
+        self.changed.notify_all();
+    }
+
+    fn next(&self) -> Option<Job> {
+        let state = self.state.lock().unwrap();
+        let mut state = self
+            .changed
+            .wait_while(state, |s| s.jobs.is_empty() && !s.closed)
+            .unwrap();
+        let job = state.jobs.pop_front();
+        self.changed.notify_all();
+        job
+    }
+
+    // Only one of the worker and the expiry thread can claim a queued call.
+    // A short action deadline can precede an earlier read's deadline.
+    fn next_expired(&self, interrupted: &AtomicBool) -> Option<Job> {
+        let mut state = self.state.lock().unwrap();
+        while !interrupted.load(Ordering::Acquire) {
+            if let Some((index, job)) = state
+                .jobs
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, job)| job.call.queue_deadline)
+            {
+                let left = job
+                    .call
+                    .queue_deadline
+                    .saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return state.jobs.remove(index);
+                }
+                state = self.changed.wait_timeout(state, left).unwrap().0;
+            } else if state.closed {
+                break;
+            } else {
+                state = self.changed.wait(state).unwrap();
+            }
+        }
+        None
+    }
+
+    fn finish(&self, id: &Value) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .pending
+            .remove(&id.to_string())
+            .is_some_and(|flag| !flag.load(Ordering::Acquire))
+    }
+}
 
 struct Job {
     id: Value,
@@ -76,19 +277,101 @@ enum Dispatch {
     Cancel(Value),
 }
 
+fn check_reply_pipe(output: BorrowedFd<'_>) -> io::Result<()> {
+    let mut fd = libc::pollfd {
+        fd: output.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: output is borrowed through the entire single-descriptor poll.
+        if unsafe { libc::poll(&mut fd, 1, 0) } >= 0 {
+            // A full pipe still has a reader. Only terminal events stop dispatch.
+            if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            #[cfg(target_os = "linux")]
+            check_unix_reply_socket(output)?;
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_unix_reply_socket(output: BorrowedFd<'_>) -> io::Result<()> {
+    let mut kind: libc::c_int = 0;
+    let mut len = size_of_val(&kind) as libc::socklen_t;
+    // SAFETY: output stays open and len describes the writable SO_TYPE buffer.
+    let result = unsafe {
+        libc::getsockopt(
+            output.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&raw mut kind).cast(),
+            &mut len,
+        )
+    };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOTSOCK) => Ok(()),
+            _ => Err(error),
+        };
+    }
+    // Even an empty send would deliver a message on a datagram socket.
+    let socket = socket2::SockRef::from(&output);
+    if kind == libc::SOCK_STREAM && socket.local_addr()?.is_unix() {
+        crate::protocol::check_reply_stream(&socket)?;
+    }
+    Ok(())
+}
+
 fn serve_stream(
-    input: impl BufRead,
+    input: impl Read,
     output: impl Write + Send,
+    reply_fd: Option<BorrowedFd<'_>>,
     version: &str,
     interrupted: &AtomicBool,
-    mut execute: impl FnMut(ReadCommand, Instant, &AtomicBool) -> Result<String, ReadFailure> + Send,
+    mut execute: impl FnMut(HostCommand, Instant, &AtomicBool) -> Result<String, OperationFailure>
+    + Send,
 ) -> Result<()> {
-    let output = Mutex::new(output);
-    let pending = Pending::default();
-    let (queue, jobs) = sync_channel::<Job>(MAX_QUEUED_CALLS);
+    let queue = &CallQueue::default();
+    let (replies, receiver) = mpsc::sync_channel(MAX_QUEUED_REPLIES);
     thread::scope(|scope| {
-        let worker = scope.spawn(|| {
-            for job in jobs {
+        let writer = scope.spawn(move || {
+            let result = write_replies(output, receiver, interrupted);
+            if result.is_err() {
+                queue.abort(interrupted);
+            }
+            result
+        });
+        let expiry_output = replies.clone();
+        let expiry = scope.spawn(move || -> Result<()> {
+            while let Some(job) = queue.next_expired(interrupted) {
+                if queue.finish(&job.id) && !interrupted.load(Ordering::Acquire) {
+                    let reply = success(
+                        &job.id,
+                        text_result(&PreparedCall::timeout_message(
+                            job.call.name,
+                            job.call.timeout_ms,
+                        )),
+                    );
+                    if let Err(error) = enqueue_reply(&expiry_output, reply, None) {
+                        queue.abort(interrupted);
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(())
+        });
+        let worker_output = replies.clone();
+        let worker = scope.spawn(move || {
+            let fences = Fences::default();
+            while let Some(job) = queue.next() {
                 let Job {
                     id,
                     call,
@@ -98,52 +381,62 @@ fn serve_stream(
                     if cancelled.load(Ordering::Acquire) || interrupted.load(Ordering::Acquire) {
                         None
                     } else {
-                        Some(call.run(&mut execute, &cancelled))
+                        if let Some(fd) = reply_fd
+                            && let Err(error) = check_reply_pipe(fd)
+                        {
+                            queue.abort(interrupted);
+                            return Err(error.into());
+                        }
+                        Some(call.run(&mut execute, &cancelled, &fences))
                     };
-                let send = {
-                    let mut pending = pending.lock().unwrap();
-                    pending.remove(&id.to_string());
-                    !cancelled.load(Ordering::Acquire) && !interrupted.load(Ordering::Acquire)
-                };
-                if send
+                if queue.finish(&id)
+                    && !interrupted.load(Ordering::Acquire)
                     && let Some(reply) = reply
-                    && let Err(error) = write_reply(&output, &success(&id, reply))
+                    && let Err(error) = send_worker_reply(&worker_output, success(&id, reply))
                 {
-                    interrupted.store(true, Ordering::Release);
+                    queue.abort(interrupted);
                     return Err(error);
                 }
             }
             Ok(())
         });
-        let reading = read_messages(input, &output, version, interrupted, &pending, &queue);
-        if reading.is_err() {
-            interrupted.store(true, Ordering::Release);
+        let reading = read_messages(input, &replies, version, interrupted, queue);
+        drop(replies);
+        if reading.is_err() || interrupted.load(Ordering::Acquire) {
+            queue.abort(interrupted);
+        } else {
+            queue.close();
         }
-        drop(queue);
         while !worker.is_finished() {
             if interrupted.load(Ordering::Acquire) {
-                for cancelled in pending.lock().unwrap().values() {
-                    cancelled.store(true, Ordering::Release);
-                }
+                queue.abort(interrupted);
+                break;
             }
             thread::sleep(Duration::from_millis(10));
         }
         let writing = worker
             .join()
             .map_err(|_| anyhow::anyhow!("MCP worker panicked"))?;
-        reading.and(writing)
+        let timeouts = expiry
+            .join()
+            .map_err(|_| anyhow::anyhow!("MCP expiry thread panicked"))?;
+        let flushed = writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("MCP writer panicked"))?;
+        reading.and(timeouts).and(flushed).and(writing)
     })
 }
 
 fn read_messages(
-    mut input: impl BufRead,
-    output: &Mutex<impl Write>,
+    input: impl Read,
+    output: &mpsc::SyncSender<Reply>,
     version: &str,
     interrupted: &AtomicBool,
-    pending: &Pending,
-    queue: &SyncSender<Job>,
+    queue: &CallQueue,
 ) -> Result<()> {
+    let mut input = BufReader::new(input);
     let mut line = Vec::new();
+    let mut batch = Vec::new();
     while !interrupted.load(Ordering::Acquire) {
         line.clear();
         let size = (&mut input)
@@ -159,65 +452,104 @@ fn read_messages(
                 -32700,
                 "MCP message exceeds line limit",
             )))
+        } else if has_reserved_number_key(&line) {
+            Some(Dispatch::Reply(failure(
+                Value::Null,
+                -32600,
+                "Invalid Request",
+            )))
         } else {
             match serde_json::from_slice::<Value>(&line) {
                 Ok(request) => handle_message(request, version),
                 Err(_) => Some(Dispatch::Reply(failure(Value::Null, -32700, "Parse error"))),
             }
         };
+        // Publish earlier replies before waking the worker, but keep consecutive
+        // queue rejections together. Never wait for stdout on the input thread.
+        if !batch.is_empty()
+            && (matches!(dispatch, Some(Dispatch::Cancel(_)))
+                || (matches!(dispatch, Some(Dispatch::ToolCall(..))) && !queue.is_full()))
+        {
+            enqueue_batch(output, std::mem::take(&mut batch), None)?;
+        }
         match dispatch {
-            Some(Dispatch::Reply(reply)) => write_reply(output, &reply)?,
-            Some(Dispatch::Cancel(id)) => {
-                if let Some(cancelled) = pending.lock().unwrap().get(&id.to_string()) {
-                    cancelled.store(true, Ordering::Release);
-                }
-            }
+            Some(Dispatch::Reply(reply)) => batch.push(reply),
+            Some(Dispatch::Cancel(id)) => queue.cancel(&id),
             Some(Dispatch::ToolCall(id, call)) => {
-                if let Err(message) = enqueue(id.clone(), call, pending, queue) {
-                    write_reply(output, &failure(id, -32603, message))?;
+                if let Err(message) = queue.enqueue(id.clone(), call) {
+                    batch.push(failure(id, -32603, message));
                 }
             }
             None => (),
         }
-        if oversized {
-            break;
+        // Only combine complete lines already in the input buffer. Send before any
+        // blocking read, including a read that discards an oversized line's tail.
+        if !batch.is_empty()
+            && (oversized || batch.len() == MAX_READER_BATCH || !input.buffer().contains(&b'\n'))
+        {
+            enqueue_batch(output, std::mem::take(&mut batch), None)?;
+        }
+        if oversized && !line.ends_with(b"\n") {
+            input.skip_until(b'\n')?;
         }
     }
     Ok(())
 }
 
-fn enqueue(
-    id: Value,
-    call: PreparedCall,
-    pending: &Pending,
-    queue: &SyncSender<Job>,
-) -> Result<(), &'static str> {
-    let key = id.to_string();
-    let mut pending = pending.lock().unwrap();
-    if pending.contains_key(&key) {
-        return Err("An MCP request with this id is already pending");
-    }
-    let cancelled = Arc::new(AtomicBool::new(false));
-    pending.insert(key.clone(), Arc::clone(&cancelled));
-    if let Err(error) = queue.try_send(Job {
-        id,
-        call,
-        cancelled,
-    }) {
-        pending.remove(&key);
-        return Err(match error {
-            TrySendError::Full(_) => "MCP tool queue is full",
-            TrySendError::Disconnected(_) => "MCP tool worker stopped",
-        });
-    }
-    Ok(())
+struct Reply {
+    values: Vec<Value>,
+    flushed: Option<mpsc::Sender<()>>,
 }
 
-fn write_reply(output: &Mutex<impl Write>, reply: &Value) -> Result<()> {
-    let mut output = output.lock().unwrap();
-    serde_json::to_writer(&mut *output, reply)?;
-    output.write_all(b"\n")?;
-    output.flush()?;
+// Only the worker waits for a flush before dispatching the next action.
+fn send_worker_reply(output: &mpsc::SyncSender<Reply>, value: Value) -> Result<()> {
+    let (flushed, receipt) = mpsc::channel();
+    enqueue_reply(output, value, Some(flushed))?;
+    receipt
+        .recv()
+        .map_err(|_| anyhow::anyhow!("MCP reply was not written"))
+}
+
+fn enqueue_reply(
+    output: &mpsc::SyncSender<Reply>,
+    value: Value,
+    flushed: Option<mpsc::Sender<()>>,
+) -> Result<()> {
+    enqueue_batch(output, vec![value], flushed)
+}
+
+fn enqueue_batch(
+    output: &mpsc::SyncSender<Reply>,
+    values: Vec<Value>,
+    flushed: Option<mpsc::Sender<()>>,
+) -> Result<()> {
+    output
+        .try_send(Reply { values, flushed })
+        .map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => anyhow::anyhow!("MCP reply queue is full"),
+            mpsc::TrySendError::Disconnected(_) => anyhow::anyhow!("MCP reply writer stopped"),
+        })
+}
+
+fn write_replies(
+    output: impl Write,
+    replies: mpsc::Receiver<Reply>,
+    interrupted: &AtomicBool,
+) -> Result<()> {
+    let mut output = BufWriter::new(output);
+    for reply in replies {
+        if interrupted.load(Ordering::Acquire) {
+            break;
+        }
+        for value in reply.values {
+            serde_json::to_writer(&mut output, &value)?;
+            output.write_all(b"\n")?;
+        }
+        output.flush()?;
+        if let Some(flushed) = reply.flushed {
+            let _ = flushed.send(());
+        }
+    }
     Ok(())
 }
 
@@ -289,30 +621,48 @@ fn failure(id: Value, code: i32, message: &str) -> Value {
 }
 
 struct PreparedCall {
-    command: ReadCommand,
+    command: HostCommand,
     name: &'static str,
     timeout_ms: u64,
-    deadline: Instant,
+    queue_deadline: Instant,
 }
 
 impl PreparedCall {
+    fn timeout_message(name: &str, timeout_ms: u64) -> String {
+        format!(
+            "Operation timed out: Tool '{name}' timed out after {timeout_ms}ms [Code: ERR_TIMEOUT]"
+        )
+    }
+
     fn run(
         self,
-        execute: &mut impl FnMut(ReadCommand, Instant, &AtomicBool) -> Result<String, ReadFailure>,
+        execute: &mut impl FnMut(HostCommand, Instant, &AtomicBool) -> Result<String, OperationFailure>,
         cancelled: &AtomicBool,
+        fences: &Fences,
     ) -> Value {
-        let timeout = || {
-            format!(
-                "Operation timed out: Tool '{}' timed out after {}ms [Code: ERR_TIMEOUT]",
-                self.name, self.timeout_ms
-            )
-        };
-        let text = if Instant::now() >= self.deadline {
-            timeout()
+        let fence = fences.platform(self.command.platform());
+        let action = self.command.is_action();
+        let started = Instant::now();
+        let text = if action && fence.load(Ordering::Acquire) {
+            "Platform fenced after an uncertain action. Inspect the UI and restart the native backend and MCP session before further actions.".into()
+        } else if started >= self.queue_deadline {
+            Self::timeout_message(self.name, self.timeout_ms)
         } else {
-            match execute(self.command, self.deadline, cancelled) {
+            // Record dispatch uncertainty even when the worker suppresses a cancelled reply.
+            let deadline = if action {
+                started + Duration::from_millis(self.timeout_ms)
+            } else {
+                self.queue_deadline
+            };
+            let result = execute(self.command, deadline, cancelled);
+            if action && result.as_ref().is_err_and(|error| error.uncertain) {
+                fence.store(true, Ordering::Release);
+            }
+            match result {
                 Ok(text) => text,
-                Err(_) if Instant::now() >= self.deadline => timeout(),
+                Err(error) if !error.uncertain && Instant::now() >= deadline => {
+                    Self::timeout_message(self.name, self.timeout_ms)
+                }
                 Err(error) => match error.http_status {
                     Some(status) => format!(
                         "Command execution failed (code: {status}): {} [Code: ERR_CMD_FAILED]",
@@ -347,43 +697,222 @@ fn prepare_call(id: Value, params: &Value) -> Dispatch {
     let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) else {
         return invalid(&format!("Tool not found: {name}"));
     };
-    let command = if tool.screenshot {
-        let output = match arguments.and_then(|arguments| arguments.get("outputPath")) {
-            Some(Value::String(path)) if path.contains('\0') => {
-                return Dispatch::Reply(success(
-                    &id,
-                    invalid_argument("Invalid screenshot output path"),
-                ));
-            }
-            Some(Value::String(path)) => Some(path.clone()),
-            Some(_) => {
-                return Dispatch::Reply(success(
-                    &id,
-                    invalid_argument("Parameter 'outputPath' must be a string"),
-                ));
-            }
-            None => None,
-        };
-        ReadCommand::Screenshot {
-            platform: tool.platform,
-            output,
-        }
-    } else {
-        ReadCommand::DeviceInfo {
-            platform: tool.platform,
-            json: false,
-        }
+    let optional_string = |key| match arguments.and_then(|arguments| arguments.get(key)) {
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("Parameter '{key}' must be a string")),
+        None => Ok(None),
     };
-    let timeout_ms = if tool.screenshot { 30_000 } else { 10_000 };
+    let invalid_argument_reply =
+        |message: &str| Dispatch::Reply(success(&id, invalid_argument(message)));
+    let (command, timeout_ms) = match tool.operation {
+        ToolOperation::Screenshot => {
+            let output = match optional_string("outputPath") {
+                Ok(Some(path)) if path.contains('\0') => {
+                    return invalid_argument_reply("Invalid screenshot output path");
+                }
+                Ok(output) => output,
+                Err(message) => return invalid_argument_reply(&message),
+            };
+            (
+                HostCommand::Screenshot {
+                    platform: tool.platform,
+                    output,
+                },
+                30_000,
+            )
+        }
+        ToolOperation::Hierarchy => {
+            let bundle_id = match tool.platform {
+                Platform::Android
+                    if arguments.is_some_and(|args| args.get("bundleId").is_some()) =>
+                {
+                    return invalid_argument_reply("bundleId is only supported on iOS");
+                }
+                Platform::Android => None,
+                Platform::Ios => match optional_string("bundleId") {
+                    Ok(Some(id)) if id.trim().is_empty() => {
+                        return invalid_argument_reply("bundleId must not be blank");
+                    }
+                    Ok(bundle_id) => bundle_id,
+                    Err(message) => return invalid_argument_reply(&message),
+                },
+            };
+            (
+                HostCommand::Hierarchy {
+                    platform: tool.platform,
+                    bundle_id,
+                },
+                30_000,
+            )
+        }
+        ToolOperation::Action(action) => {
+            let params = match action_arguments(action, arguments) {
+                Ok(params) => params,
+                Err(message) => return invalid_argument_reply(&message),
+            };
+            (
+                HostCommand::Action {
+                    platform: tool.platform,
+                    action,
+                    params,
+                    json: false,
+                },
+                10_000,
+            )
+        }
+        ToolOperation::DeviceInfo => (
+            HostCommand::DeviceInfo {
+                platform: tool.platform,
+                json: false,
+            },
+            10_000,
+        ),
+    };
     Dispatch::ToolCall(
         id,
         PreparedCall {
             command,
             name: tool.name,
             timeout_ms,
-            deadline: Instant::now() + Duration::from_millis(timeout_ms),
+            queue_deadline: Instant::now() + Duration::from_millis(timeout_ms),
         },
     )
+}
+
+fn action_arguments(action: Action, arguments: Option<&Value>) -> Result<Value, String> {
+    let get = |key| arguments.and_then(|arguments| arguments.get(key));
+    let string = |key| match get(key) {
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("Parameter '{key}' must be a string")),
+        None => Ok(None),
+    };
+    let integer = |key| {
+        get(key)
+            .map(|value| {
+                value
+                    .as_i64()
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        let shown = value
+                            .as_str()
+                            .map_or_else(|| value.to_string(), str::to_owned);
+                        format!("Parameter '{key}' must be an integer, got '{shown}'")
+                    })
+            })
+            .transpose()
+    };
+
+    let mut params = Map::new();
+    for &key in action.coordinates() {
+        let value = integer(key)?.ok_or_else(|| format!("Missing required parameter '{key}'"))?;
+        params.insert(key.into(), json!(value));
+    }
+    match action {
+        Action::Swipe => {
+            let steps = integer("steps")?.unwrap_or(20);
+            if steps <= 0 {
+                return Err("steps must be positive".into());
+            }
+            params.insert("steps".into(), json!(steps));
+        }
+        Action::SwipeDirection => {
+            let direction = string("direction")?.ok_or("Missing required parameter 'direction'")?;
+            if !DIRECTIONS.contains(&direction.to_lowercase().as_str()) {
+                return Err(format!(
+                    "Invalid direction '{direction}'. Must be one of: {}",
+                    DIRECTIONS.join(", ")
+                ));
+            }
+            params.insert("direction".into(), json!(direction));
+            for (key, choices, default) in [
+                ("distance", DISTANCES, "medium"),
+                ("speed", SPEEDS, "normal"),
+            ] {
+                let value = string(key)?.unwrap_or_else(|| default.into());
+                if !choices
+                    .iter()
+                    .any(|choice| choice.eq_ignore_ascii_case(&value))
+                {
+                    return Err(format!(
+                        "Invalid {key} '{value}'. Must be one of: {}",
+                        choices.join(", ")
+                    ));
+                }
+                params.insert(key.into(), json!(value));
+            }
+        }
+        Action::ClearText
+            if arguments
+                .and_then(Value::as_object)
+                .is_some_and(|obj| !obj.is_empty()) =>
+        {
+            return Err("android_clear_text does not accept arguments".into());
+        }
+        Action::PressKey => {
+            if get("bundleId").is_some() {
+                return Err("Android interactions do not support bundleId".into());
+            }
+            return key_params(integer("keyCode")?, string("action")?);
+        }
+        Action::HandleAlert => {
+            let action = string("action")?.ok_or("Missing required parameter 'action'")?;
+            params.insert("action".into(), json!(alert_action(&action)?));
+            if let Some(label) = string("buttonLabel")? {
+                if label.trim().is_empty() {
+                    return Err("buttonLabel must not be blank".into());
+                }
+                params.insert("buttonLabel".into(), json!(label));
+            }
+        }
+        _ => (),
+    }
+    if action.app_scoped()
+        && let Some(bundle) = string("bundleId")?
+    {
+        if bundle.trim().is_empty() {
+            return Err("bundleId must not be blank".into());
+        }
+        params.insert("bundleId".into(), json!(bundle));
+    }
+    Ok(Value::Object(params))
+}
+
+fn action_schema(action: Action) -> Value {
+    let mut schema = json!({"properties": {}, "type":"object"});
+    if !action.coordinates().is_empty() {
+        schema["required"] = json!(action.coordinates());
+        for &name in action.coordinates() {
+            schema["properties"][name] = json!({"type":"integer"});
+        }
+    }
+    if action.app_scoped() {
+        schema["properties"]["bundleId"] = json!({"type": "string"});
+    }
+    match action {
+        Action::Swipe => {
+            schema["properties"]["steps"] = json!({"type":"integer","minimum":1,"default":20});
+        }
+        Action::SwipeDirection => {
+            schema["required"] = json!(["direction"]);
+            schema["properties"]["direction"] = json!({"type":"string","enum":DIRECTIONS});
+            schema["properties"]["distance"] =
+                json!({"type":"string","enum":DISTANCES,"default":"medium"});
+            schema["properties"]["speed"] =
+                json!({"type":"string","enum":SPEEDS,"default":"normal"});
+        }
+        Action::PressKey => {
+            schema["properties"]["action"] = json!({"type":"string", "enum":KEY_ACTIONS});
+            schema["properties"]["keyCode"] =
+                json!({"type":"integer", "minimum":0, "maximum":i32::MAX});
+        }
+        Action::HandleAlert => {
+            schema["required"] = json!(["action"]);
+            schema["properties"]["action"] = json!({"type":"string", "enum":["accept", "dismiss"]});
+            schema["properties"]["buttonLabel"] = json!({"type":"string"});
+        }
+        _ => (),
+    }
+    schema
 }
 
 fn invalid_argument(message: &str) -> Value {
@@ -396,16 +925,23 @@ fn text_result(text: &str) -> Value {
     json!({"content":[{"type":"text", "text":text}], "isError":false, "_meta":{}})
 }
 
+enum ToolOperation {
+    DeviceInfo,
+    Screenshot,
+    Hierarchy,
+    Action(Action),
+}
+
 struct Tool {
     name: &'static str,
     platform: Platform,
-    screenshot: bool,
+    operation: ToolOperation,
     description: &'static str,
 }
 
 impl Tool {
     fn schema(&self) -> Value {
-        let description = if self.screenshot {
+        let description = if matches!(self.operation, ToolOperation::Screenshot) {
             format!(
                 "{}\n\nOPTIONAL PARAMETERS:\n- outputPath: Absolute or relative path where the PNG will be written.\n  Relative paths resolve against the MCP server's working directory (typically the\n  user's current project). If the file already exists it will be overwritten.\n  Missing parent directories are created automatically.\n  If omitted, saves to ./screenshots/{}_<yyyyMMdd_HHmmss>.png relative to\n  the server's working directory (i.e. the current project, not the visiontest install dir).\n\nReturns the absolute path of the saved PNG.",
                 self.description, self.name
@@ -413,18 +949,25 @@ impl Tool {
         } else {
             self.description.to_owned()
         };
+        let schema = match self.operation {
+            ToolOperation::Action(action) => action_schema(action),
+            ToolOperation::Hierarchy if matches!(self.platform, Platform::Ios) => {
+                json!({"type":"object","properties":{"bundleId":{"type":"string"}}})
+            }
+            _ => json!({"properties": {}, "type":"object"}),
+        };
         json!({
             "name": self.name, "description": description,
-            "inputSchema": {"properties": {}, "type":"object"}
+            "inputSchema": schema
         })
     }
 }
 
-const TOOLS: [Tool; 4] = [
+const TOOLS: [Tool; 19] = [
     Tool {
         name: "android_get_device_info",
         platform: Platform::Android,
-        screenshot: false,
+        operation: ToolOperation::DeviceInfo,
         description: concat!(
             "Gets device information from the connected Android device via the automation server.\n",
             "The automation server must be running first (use start_automation_server).\n\n",
@@ -437,7 +980,7 @@ const TOOLS: [Tool; 4] = [
     Tool {
         name: "android_screenshot",
         platform: Platform::Android,
-        screenshot: true,
+        operation: ToolOperation::Screenshot,
         description: concat!(
             "Captures a screenshot of the current Android device display and saves it as a PNG file on the host.\n",
             "The automation server must be running first (use start_automation_server)."
@@ -446,7 +989,7 @@ const TOOLS: [Tool; 4] = [
     Tool {
         name: "ios_get_device_info",
         platform: Platform::Ios,
-        screenshot: false,
+        operation: ToolOperation::DeviceInfo,
         description: concat!(
             "Gets device information from the iOS simulator via the automation server.\n",
             "The iOS automation server must be running first (use ios_start_automation_server).\n\n",
@@ -456,10 +999,272 @@ const TOOLS: [Tool; 4] = [
     Tool {
         name: "ios_screenshot",
         platform: Platform::Ios,
-        screenshot: true,
+        operation: ToolOperation::Screenshot,
         description: concat!(
             "Captures a screenshot of the current iOS simulator display and saves it as a PNG file on the host.\n",
             "The iOS automation server must be running first (use ios_start_automation_server)."
+        ),
+    },
+    Tool {
+        name: "get_ui_hierarchy",
+        platform: Platform::Android,
+        operation: ToolOperation::Hierarchy,
+        description: concat!(
+            "Gets the COMPLETE UI hierarchy as XML from the current screen.\n",
+            "The automation server must be running first (use start_automation_server).\n",
+            "\n",
+            "PREFER 'get_interactive_elements' for most tasks - it returns a cleaner,\n",
+            "filtered list of elements you can actually interact with.\n",
+            "\n",
+            "USE THIS TOOL WHEN YOU NEED:\n",
+            "- Full XML structure with parent-child relationships\n",
+            "- Debug why an element isn't found by get_interactive_elements\n",
+            "- Analyze layout containers and view hierarchy\n",
+            "- Find elements with unusual/custom class names\n",
+            "- Inspect raw accessibility properties\n",
+            "\n",
+            "RETURNS: Verbose XML with ALL elements including:\n",
+            "- Layout containers (FrameLayout, LinearLayout, etc.)\n",
+            "- Invisible or disabled elements\n",
+            "- Every node in the accessibility tree\n",
+            "\n",
+            "TIP: Start with get_interactive_elements. Only use this if you need\n",
+            "the full structure or can't find what you're looking for.",
+        ),
+    },
+    Tool {
+        name: "ios_get_ui_hierarchy",
+        platform: Platform::Ios,
+        operation: ToolOperation::Hierarchy,
+        description: concat!(
+            "Gets the COMPLETE UI hierarchy as XML from the current iOS simulator screen.\n",
+            "The iOS automation server must be running first (use ios_start_automation_server).\n",
+            "\n",
+            "PREFER 'ios_get_interactive_elements' for most tasks - it returns a cleaner,\n",
+            "filtered list of elements you can actually interact with.\n",
+            "\n",
+            "USE THIS TOOL WHEN YOU NEED:\n",
+            "- Full XML structure with parent-child relationships\n",
+            "- Debug why an element isn't found by ios_get_interactive_elements\n",
+            "- Analyze layout structure\n",
+            "- Inspect raw accessibility properties\n",
+            "\n",
+            "OPTIONAL PARAMETERS:\n",
+            "- bundleId: Bundle ID of the app to query (e.g., \"com.apple.Preferences\").\n",
+            "  If not provided, queries springboard (which only shows system UI, not app content).\n",
+            "  ALWAYS provide bundleId when inspecting an app's UI.",
+        ),
+    },
+    Tool {
+        name: "android_tap_by_coordinates",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::Tap),
+        description: concat!(
+            "Tap on the Android device screen at the specified (x, y) coordinates.\n",
+            "The automation server must be running first (use start_automation_server).\n",
+            "\n",
+            "WORKFLOW: Prefer calling 'get_interactive_elements' first to locate tappable elements.\n",
+            "Each interactive element includes ready-to-use 'centerX' and 'centerY' fields that you can pass\n",
+            "directly as the 'x' and 'y' parameters to this tool.\n",
+            "If you instead use 'get_ui_hierarchy' or 'find_element', elements expose bounds in the format\n",
+            "[left,top][right,bottom] (e.g., [100,200][300,400]). In that case, manually calculate center\n",
+            "coordinates: x = (left + right) / 2, y = (top + bottom) / 2.\n",
+            "Example (manual calculation): For bounds [100,200][300,400], tap at x=200, y=300.\n",
+            "\n",
+            "USE CASES:\n",
+            "- Tap buttons, links, or interactive elements after locating them\n",
+            "- Tap at specific screen positions for gestures or navigation\n",
+            "\n",
+            "TIP: If you know the element's text or resourceId, use 'find_element' first\n",
+            "to get precise bounds rather than guessing coordinates.",
+        ),
+    },
+    Tool {
+        name: "android_swipe",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::Swipe),
+        description: concat!(
+            "Swipe on the Android device screen from one point to another.\n",
+            "The automation server must be running first (use start_automation_server).\n",
+            "\n",
+            "PARAMETERS:\n",
+            "- startX, startY: Starting coordinates of the swipe\n",
+            "- endX, endY: Ending coordinates of the swipe\n",
+            "- steps (optional, default 20): Number of steps in the swipe gesture.\n",
+            "  Controls speed and smoothness: lower = faster (10 for quick), higher = slower (50-100 for scrolling).\n",
+            "\n",
+            "USE CASES:\n",
+            "- Scroll lists: swipe from bottom to top (e.g., startY=1500, endY=500)\n",
+            "- Navigate carousels: swipe horizontally\n",
+            "- Pull-to-refresh: swipe from top to bottom\n",
+            "\n",
+            "EXAMPLE: To scroll down on a 1080x1920 screen, swipe from (540, 1400) to (540, 600).",
+        ),
+    },
+    Tool {
+        name: "android_press_back",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::Back),
+        description: concat!(
+            "Press the hardware back button on the Android device.\n",
+            "The automation server must be running first (use start_automation_server).\n",
+            "\n",
+            "USE CASES:\n",
+            "- Navigate to the previous screen in an app\n",
+            "- Dismiss dialogs, popups, or bottom sheets\n",
+            "- Close the on-screen keyboard\n",
+            "- Exit full-screen or immersive modes\n",
+            "- Cancel ongoing operations (e.g., close a search bar)\n",
+            "\n",
+            "BEHAVIOR:\n",
+            "- Equivalent to pressing the physical/virtual back button\n",
+            "- Apps may intercept this action for custom behavior\n",
+            "- Multiple presses may be needed to fully exit nested screens\n",
+            "\n",
+            "TIP: Use 'get_ui_hierarchy' after pressing back to verify the expected\n",
+            "screen is now displayed before proceeding with further actions.",
+        ),
+    },
+    Tool {
+        name: "android_press_home",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::Home),
+        description: concat!(
+            "Press the hardware home button on the Android device.\n",
+            "The automation server must be running first (use start_automation_server).\n",
+            "\n",
+            "USE CASES:\n",
+            "- Return to the device home screen from any app\n",
+            "- Minimize the current app without closing it\n",
+            "- Exit immersive or full-screen modes\n",
+            "- Reset navigation state to a known starting point\n",
+            "- Switch context before launching a different app\n",
+            "\n",
+            "BEHAVIOR:\n",
+            "- Equivalent to pressing the physical/virtual home button\n",
+            "- The current app moves to the background (not terminated)\n",
+            "- Always navigates to the launcher/home screen\n",
+            "- Works regardless of app state or navigation depth\n",
+            "\n",
+            "TIP: Use 'get_ui_hierarchy' after pressing home to confirm you're on the\n",
+            "home screen, then use 'launch_app_android' to start a different app.",
+        ),
+    },
+    Tool {
+        name: "ios_tap_by_coordinates",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::Tap),
+        description: concat!(
+            "Tap on the iOS simulator screen at the specified (x, y) coordinates.\n",
+            "The iOS automation server must be running first (use ios_start_automation_server).\n",
+            "\n",
+            "WORKFLOW: First call 'ios_get_interactive_elements' to locate the target element.\n",
+            "Use the centerX, centerY values from the returned elements.",
+        ),
+    },
+    Tool {
+        name: "ios_swipe",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::Swipe),
+        description: concat!(
+            "Swipe on the iOS simulator screen from one point to another.\n",
+            "The iOS automation server must be running first (use ios_start_automation_server).\n",
+            "\n",
+            "PARAMETERS:\n",
+            "- startX, startY: Starting coordinates\n",
+            "- endX, endY: Ending coordinates\n",
+            "- steps (optional, default 20): Controls speed (maps to duration: steps * 0.05 seconds)",
+        ),
+    },
+    Tool {
+        name: "ios_press_home",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::Home),
+        description: concat!(
+            "Press the home button on the iOS simulator.\n",
+            "The iOS automation server must be running first (use ios_start_automation_server).\n",
+            "\n",
+            "Returns to the home screen. The current app moves to the background.",
+        ),
+    },
+    Tool {
+        name: "android_clear_text",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::ClearText),
+        description: "Clears the currently focused editable Android element.",
+    },
+    Tool {
+        name: "android_press_key",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::PressKey),
+        description: "Presses one Android key by keyCode or named action: enter, tab, backspace, delete, escape.",
+    },
+    Tool {
+        name: "ios_dismiss_keyboard",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::DismissKeyboard),
+        description: "Dismisses a visible iOS software keyboard and verifies that it disappears.",
+    },
+    Tool {
+        name: "ios_handle_alert",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::HandleAlert),
+        description: "Accepts or dismisses an app or system alert, optionally by exact button label.",
+    },
+    Tool {
+        name: "android_swipe_direction",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::SwipeDirection),
+        description: concat!(
+            "Swipe in a direction on the Android device screen.\n",
+            "The automation server must be running first (use start_automation_server).\n",
+            "\n",
+            "SIMPLER than 'android_swipe' - no need to calculate coordinates!\n",
+            "Automatically uses screen center and calculates start/end points.\n",
+            "\n",
+            "PARAMETERS:\n",
+            "- direction (required): \"up\", \"down\", \"left\", \"right\"\n",
+            "- distance (optional): \"short\" (20%), \"medium\" (40%, default), \"long\" (60%)\n",
+            "- speed (optional): \"slow\", \"normal\" (default), \"fast\"\n",
+            "\n",
+            "DIRECTION BEHAVIOR:\n",
+            "- \"up\"    → Finger moves up, content scrolls DOWN (see more below)\n",
+            "- \"down\"  → Finger moves down, content scrolls UP (see more above)\n",
+            "- \"left\"  → Finger moves left (next item in carousel)\n",
+            "- \"right\" → Finger moves right (previous item / go back)\n",
+            "\n",
+            "EXAMPLES:\n",
+            "- Scroll a list down: direction=\"up\"\n",
+            "- Scroll a list up: direction=\"down\"\n",
+            "- Next carousel item: direction=\"left\"\n",
+            "- Pull to refresh: direction=\"down\", distance=\"long\", speed=\"slow\"\n",
+            "\n",
+            "USE 'android_swipe' instead when you need:\n",
+            "- Precise start/end coordinates\n",
+            "- Swipe from a specific element\n",
+            "- Diagonal swipes",
+        ),
+    },
+    Tool {
+        name: "ios_swipe_direction",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::SwipeDirection),
+        description: concat!(
+            "Swipe in a direction on the iOS simulator screen.\n",
+            "The iOS automation server must be running first (use ios_start_automation_server).\n",
+            "\n",
+            "SIMPLER than 'ios_swipe' - no need to calculate coordinates!\n",
+            "\n",
+            "PARAMETERS:\n",
+            "- direction (required): \"up\", \"down\", \"left\", \"right\"\n",
+            "- distance (optional): \"short\" (20%), \"medium\" (40%, default), \"long\" (60%)\n",
+            "- speed (optional): \"slow\", \"normal\" (default), \"fast\"\n",
+            "\n",
+            "DIRECTION BEHAVIOR:\n",
+            "- \"up\"    → Finger moves up, content scrolls DOWN\n",
+            "- \"down\"  → Finger moves down, content scrolls UP\n",
+            "- \"left\"  → Finger moves left (next item)\n",
+            "- \"right\" → Finger moves right (previous item)",
         ),
     },
 ];
@@ -467,16 +1272,89 @@ const TOOLS: [Tool; 4] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_writer_can_be_aborted_when_timeout_replies_fill_the_queue() {
+        let interrupted = &AtomicBool::new(false);
+        thread::scope(|scope| {
+            let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let timeout = Duration::from_secs(3);
+            reader.set_read_timeout(Some(timeout)).unwrap();
+            let output = InterruptibleOutput::new(writer.as_fd(), interrupted).unwrap();
+            let (tx, rx) = mpsc::sync_channel(MAX_QUEUED_REPLIES);
+            let (done, result) = mpsc::channel();
+            scope.spawn(move || {
+                let _ = done.send(write_replies(output, rx, interrupted));
+            });
+            enqueue_reply(&tx, json!("x".repeat(2 * 1024 * 1024)), None).unwrap();
+            reader.read_exact(&mut [0]).unwrap();
+            for id in 0..MAX_QUEUED_REPLIES {
+                enqueue_reply(&tx, json!(id), None).unwrap();
+            }
+            let error = enqueue_reply(&tx, Value::Null, None).unwrap_err();
+            assert_eq!(error.to_string(), "MCP reply queue is full");
+            CallQueue::default().abort(interrupted);
+            assert!(result.recv_timeout(timeout).unwrap().is_err());
+        });
+    }
+
+    #[test]
+    fn directional_swipe_validates_options_before_dispatch() {
+        for key in ["distance", "speed"] {
+            let args = json!({"direction":"up", (key):"turbo"});
+            assert!(
+                action_arguments(Action::SwipeDirection, Some(&args))
+                    .unwrap_err()
+                    .contains(key)
+            );
+        }
+        let args = json!({"direction":"up","distance":"LoNG","speed":"FAST"});
+        assert_eq!(
+            action_arguments(Action::SwipeDirection, Some(&args)).unwrap(),
+            args
+        );
+    }
+
+    #[test]
+    fn regression_action_schemas_describe_required_inputs_and_options() {
+        for action in [Action::Tap, Action::Swipe, Action::SwipeDirection] {
+            let schema = action_schema(action);
+            for name in schema["required"].as_array().unwrap() {
+                let key = name.as_str().unwrap();
+                assert_eq!(
+                    schema["properties"][key]["type"],
+                    if key == "direction" {
+                        "string"
+                    } else {
+                        "integer"
+                    }
+                );
+            }
+        }
+        assert_eq!(
+            action_schema(Action::Swipe)["properties"]["steps"]["type"],
+            "integer"
+        );
+        let schema = action_schema(Action::SwipeDirection);
+        for (key, values) in [
+            ("direction", json!(DIRECTIONS)),
+            ("distance", json!(DISTANCES)),
+            ("speed", json!(SPEEDS)),
+        ] {
+            assert_eq!(schema["properties"][key]["enum"], values);
+        }
+    }
     use std::io::Cursor;
 
     fn run(
         input: &str,
-        mut execute: impl FnMut(ReadCommand, Instant) -> Result<String, ReadFailure> + Send,
+        mut execute: impl FnMut(HostCommand, Instant) -> Result<String, OperationFailure> + Send,
     ) -> Vec<Value> {
         let mut output = Vec::new();
         serve_stream(
             Cursor::new(input),
             &mut output,
+            None,
             "1.0.1",
             &AtomicBool::new(false),
             |command, deadline, _| execute(command, deadline),
@@ -490,7 +1368,7 @@ mod tests {
     }
 
     #[test]
-    fn handshake_and_tool_discovery_match_kotlin_for_the_read_tools() {
+    fn handshake_and_tool_discovery_describe_read_tools() {
         let output = run(
             concat!(
                 r#"{"jsonrpc":"2.0","id":"initialize","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
@@ -525,12 +1403,32 @@ mod tests {
                 "android_get_device_info",
                 "android_screenshot",
                 "ios_get_device_info",
-                "ios_screenshot"
+                "ios_screenshot",
+                "get_ui_hierarchy",
+                "ios_get_ui_hierarchy",
+                "android_tap_by_coordinates",
+                "android_swipe",
+                "android_press_back",
+                "android_press_home",
+                "ios_tap_by_coordinates",
+                "ios_swipe",
+                "ios_press_home",
+                "android_clear_text",
+                "android_press_key",
+                "ios_dismiss_keyboard",
+                "ios_handle_alert",
+                "android_swipe_direction",
+                "ios_swipe_direction",
             ]
+        );
+        assert_eq!(
+            tools[5]["inputSchema"],
+            json!({"type":"object","properties":{"bundleId":{"type":"string"}}})
         );
         assert!(
             tools
                 .iter()
+                .take(5)
                 .all(|tool| tool["inputSchema"] == json!({"properties": {}, "type":"object"}))
         );
     }
@@ -552,13 +1450,13 @@ mod tests {
         );
         assert!(matches!(
             calls[0],
-            ReadCommand::DeviceInfo {
+            HostCommand::DeviceInfo {
                 platform: Platform::Android,
                 json: false
             }
         ));
         assert!(
-            matches!(&calls[1], ReadCommand::Screenshot { platform: Platform::Ios, output: Some(path) } if path == "artifacts/frame.png")
+            matches!(&calls[1], HostCommand::Screenshot { platform: Platform::Ios, output: Some(path) } if path == "artifacts/frame.png")
         );
         assert_eq!(
             output[0]["result"],
@@ -582,7 +1480,7 @@ mod tests {
             ),
             |_, _| {
                 calls += 1;
-                Err(ReadFailure { code: 3, http_status: None, message: "iOS automation server is not running. Use 'ios_start_automation_server' first.".into() })
+                Err(OperationFailure { code: 3, http_status: None, uncertain: false, message: "iOS automation server is not running. Use 'ios_start_automation_server' first.".into() })
             },
         );
         assert_eq!(calls, 1);
@@ -625,6 +1523,456 @@ mod tests {
     }
 
     #[test]
+    fn oversized_lines_do_not_hide_cancellations_or_dispatch_trailing_bytes() {
+        for padding in [MAX_LINE_BYTES, MAX_LINE_BYTES + 1] {
+            let queue = CallQueue::default();
+            let Dispatch::ToolCall(id, action) =
+                prepare_call(json!(1), &json!({"name":"android_press_home"}))
+            else {
+                unreachable!()
+            };
+            queue.enqueue(id, action).unwrap();
+            let active = queue.next().unwrap();
+            let mut input = " ".repeat(padding);
+            if padding > MAX_LINE_BYTES {
+                input.push_str(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"android_press_home"}}"#);
+            }
+            input.push_str(concat!(
+                "\n",
+                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+                "\n",
+            ));
+            let (tx, rx) = mpsc::sync_channel(MAX_QUEUED_REPLIES);
+            read_messages(
+                input.as_bytes(),
+                &tx,
+                "test",
+                &AtomicBool::new(false),
+                &queue,
+            )
+            .unwrap();
+            assert!(active.cancelled.load(Ordering::Acquire));
+            queue.close();
+            assert!(queue.next().is_none());
+            let replies: Vec<_> = rx.try_iter().flat_map(|batch| batch.values).collect();
+            assert_eq!(replies.len(), 2);
+            assert_eq!(replies[0]["error"]["code"], -32700);
+            assert_eq!(replies[1]["id"], 2);
+        }
+    }
+
+    #[test]
+    fn ping_burst_survives_a_slow_but_draining_writer() {
+        struct SlowOutput(Vec<u8>);
+        impl Write for SlowOutput {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                thread::sleep(Duration::from_millis(2));
+                self.0.write(data)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let input: String = (0..256)
+            .map(|id| format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":"ping"})))
+            .collect();
+        let mut output = SlowOutput(Vec::new());
+        serve_stream(
+            input.as_bytes(),
+            &mut output,
+            None,
+            "test",
+            &AtomicBool::new(false),
+            |_, _, _| panic!("ping dispatched a tool"),
+        )
+        .unwrap();
+        let replies: Vec<Value> = output
+            .0
+            .as_slice()
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 256);
+        for (id, reply) in replies.iter().enumerate() {
+            assert_eq!(reply["id"], id);
+            assert!(reply["result"].is_object());
+        }
+    }
+
+    #[test]
+    fn private_number_objects_cannot_dispatch_taps() {
+        let replies = run(
+            r#"{"jsonrpc":"2.0","id":1234567890123456789012345,"method":"tools/call","params":{"name":"android_tap_by_coordinates","arguments":{"x":{"\u0024serde_json::private::Number":"1"},"y":2}}}"#,
+            |_, _| panic!("object coordinate dispatched"),
+        );
+        assert_eq!(replies[0]["error"]["code"], -32600);
+        assert!(replies[0]["id"].is_null());
+    }
+
+    #[test]
+    fn private_number_text_is_allowed_in_string_values() {
+        let replies = run(
+            concat!(
+                r#"{"jsonrpc":"2.0","id":"$serde_json::private::Number","method":"ping"}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":1234567890123456789012345,"method":"ping"}"#,
+            ),
+            |_, _| panic!("ping dispatched"),
+        );
+        assert_eq!(replies[0]["id"], "$serde_json::private::Number");
+        assert_eq!(replies[1]["id"].to_string(), "1234567890123456789012345");
+    }
+
+    #[test]
+    fn swipe_requires_positive_steps_before_dispatch() {
+        for platform in ["ios", "android"] {
+            for steps in [-1, 0] {
+                let call = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{
+                    "name":format!("{platform}_swipe"), "arguments":{
+                        "startX":0,"startY":0,"endX":10,"endY":20,"steps":steps
+                    }
+                }});
+                let replies = run(&call.to_string(), |_, _| panic!("invalid swipe dispatched"));
+                assert!(
+                    replies[0]["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("steps must be positive")
+                );
+            }
+        }
+        assert_eq!(
+            action_schema(Action::Swipe)["properties"]["steps"]["minimum"],
+            1
+        );
+    }
+
+    #[test]
+    fn queue_reclaims_expired_and_cancelled_slots_without_disturbing_earlier_reads() {
+        let queue = CallQueue::default();
+        for index in 0..MAX_QUEUED_CALLS {
+            let Dispatch::ToolCall(id, mut call) =
+                prepare_call(json!(index), &json!({"name":"ios_get_ui_hierarchy"}))
+            else {
+                unreachable!()
+            };
+            if index == 1 {
+                call.queue_deadline = Instant::now();
+            }
+            queue.enqueue(id, call).unwrap();
+        }
+        let interrupted = AtomicBool::new(false);
+        let expired = queue.next_expired(&interrupted).unwrap();
+        assert_eq!(expired.id, 1);
+        assert!(queue.finish(&expired.id));
+        queue.cancel(&json!(2));
+        for id in [1, 2] {
+            let Dispatch::ToolCall(id, call) =
+                prepare_call(json!(id), &json!({"name":"ios_press_home"}))
+            else {
+                unreachable!()
+            };
+            queue.enqueue(id, call).unwrap();
+        }
+        let active = queue.next().unwrap();
+        assert_eq!(active.id, 0);
+        queue.abort(&interrupted);
+        assert!(active.cancelled.load(Ordering::Acquire));
+        assert!(queue.next().is_none());
+        assert!(queue.next_expired(&interrupted).is_none());
+    }
+
+    #[test]
+    fn queued_action_keeps_its_execution_budget_but_expires_in_queue() {
+        let prepare = || {
+            let Dispatch::ToolCall(_, call) =
+                prepare_call(json!(1), &json!({"name":"ios_press_home"}))
+            else {
+                unreachable!()
+            };
+            call
+        };
+        let cancelled = AtomicBool::new(false);
+        let fences = Fences::default();
+        let mut call = prepare();
+        call.queue_deadline = Instant::now() + Duration::from_secs(1);
+        let start = Instant::now();
+        let mut observed = None;
+        call.run(
+            &mut |_, deadline, _| {
+                observed = Some(deadline);
+                Ok("ok".into())
+            },
+            &cancelled,
+            &fences,
+        );
+        assert!(observed.unwrap() >= start + Duration::from_secs(10));
+
+        let mut expired = prepare();
+        expired.queue_deadline = Instant::now();
+        let result = expired.run(
+            &mut |_, _, _| panic!("expired action dispatched"),
+            &cancelled,
+            &fences,
+        );
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("ERR_TIMEOUT")
+        );
+        assert!(!fences.platform(Platform::Ios).load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn hierarchy_rejects_invalid_app_scope_before_dispatch() {
+        for (name, bundle) in [
+            ("ios_get_ui_hierarchy", " "),
+            ("get_ui_hierarchy", "com.example"),
+        ] {
+            let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":name,"arguments":{"bundleId":bundle}
+            }});
+            let replies = run(&call.to_string(), |_, _| {
+                panic!("invalid app scope dispatched")
+            });
+            assert!(
+                replies[0]["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ERR_INVALID_ARG")
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reply_probe_does_not_send_empty_datagrams() {
+        let (peer, writer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        check_reply_pipe(writer.as_fd()).unwrap();
+        assert_eq!(
+            peer.recv(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unix_reply_socket_read_shutdown_prevents_dispatch() {
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+
+        let (mut peer, writer) = UnixStream::pair().unwrap();
+        // A peer that has stopped sending can still receive replies.
+        peer.shutdown(Shutdown::Write).unwrap();
+        check_reply_pipe(writer.as_fd()).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            peer.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        // Use a fresh pair so the peer's write half stays open during the check.
+        let (peer, writer) = UnixStream::pair().unwrap();
+        peer.shutdown(Shutdown::Read).unwrap();
+        let mut dispatched = false;
+        let result = serve_stream(
+            Cursor::new(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"android_press_home"}}"#,
+            ),
+            writer.try_clone().unwrap(),
+            Some(writer.as_fd()),
+            "test",
+            &AtomicBool::new(false),
+            |_, _, _| {
+                dispatched = true;
+                Ok("ok".into())
+            },
+        );
+        assert!(
+            !dispatched,
+            "action dispatched after the peer stopped reading"
+        );
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn lost_reply_reader_stops_a_queued_action_after_a_suppressed_reply() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let first = Cursor::new(concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ios_get_device_info"}}"#,
+            "\n",
+        ));
+        let next = Cursor::new(concat!(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ios_press_home"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+            "\n",
+        ));
+        let input = BufReader::new(first.chain(WaitForStart(Some(started_rx), next)));
+        let (reader, writer) = io::pipe().unwrap();
+        let mut reader = Some(reader);
+        let mut calls = 0;
+        let error = serve_stream(
+            input,
+            writer.try_clone().unwrap(),
+            Some(writer.as_fd()),
+            "test",
+            &AtomicBool::new(false),
+            |_, _, cancelled| {
+                calls += 1;
+                started_tx.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !cancelled.load(Ordering::Acquire) {
+                    assert!(Instant::now() < deadline);
+                    thread::yield_now();
+                }
+                drop(reader.take());
+                Ok("suppressed".into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn cancelled_uncertain_action_fences_only_its_platform() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let first = Cursor::new(concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ios_press_home"}}"#,
+            "\n",
+        ));
+        let next = Cursor::new(concat!(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ios_press_home"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ios_get_device_info"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"android_press_home"}}"#,
+            "\n",
+        ));
+        let input = BufReader::new(first.chain(WaitForStart(Some(started_rx), next)));
+        let mut output = Vec::new();
+        let mut calls = Vec::new();
+        serve_stream(
+            input,
+            &mut output,
+            None,
+            "test",
+            &AtomicBool::new(false),
+            |command, deadline, cancelled| {
+                calls.push(command.request()["method"].clone());
+                if calls.len() == 1 {
+                    started_tx.send(()).unwrap();
+                    while !cancelled.load(Ordering::Acquire) {
+                        assert!(Instant::now() < deadline);
+                        thread::yield_now();
+                    }
+                    return Err(OperationFailure {
+                        code: 1,
+                        http_status: None,
+                        uncertain: true,
+                        message: "interrupted".into(),
+                    });
+                }
+                Ok("ok".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            ["device.pressHome", "device.getInfo", "device.pressHome"]
+        );
+        let replies: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["id"], 2);
+        assert!(
+            replies[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("fenced")
+        );
+    }
+
+    #[test]
+    fn stalled_ping_and_queue_rejection_do_not_block_cancellation() {
+        let queue = CallQueue::default();
+        let call = json!({"name":"android_press_home"});
+        let Dispatch::ToolCall(id, action) = prepare_call(json!(0), &call) else {
+            unreachable!()
+        };
+        queue.enqueue(id, action).unwrap();
+        let active = queue.next().unwrap();
+        let mut input = String::new();
+        let rejected = 256;
+        for id in 1..=MAX_QUEUED_CALLS + rejected {
+            input.push_str(&format!(
+                "{}\n",
+                json!({
+                    "jsonrpc":"2.0", "id":id, "method":"tools/call", "params":call
+                })
+            ));
+        }
+        input.push_str(concat!(
+            r#"{"jsonrpc":"2.0","id":"ping","method":"ping"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+            "\n",
+        ));
+
+        // Leave both replies unconsumed until the reader has processed the cancellations.
+        thread::scope(|scope| {
+            let (tx, rx) = mpsc::sync_channel(MAX_QUEUED_REPLIES);
+            let (done, result) = mpsc::channel();
+            let queue = &queue;
+            scope.spawn(move || {
+                let _ = done.send(read_messages(
+                    input.as_bytes(),
+                    &tx,
+                    "test",
+                    &AtomicBool::new(false),
+                    queue,
+                ));
+            });
+            result
+                .recv_timeout(Duration::from_secs(2))
+                .expect("stdin reader waited for a reply flush")
+                .unwrap();
+            assert!(active.cancelled.load(Ordering::Acquire));
+            queue.close();
+            assert_eq!(queue.next().unwrap().id, 2);
+            let replies: Vec<_> = rx.try_iter().flat_map(|batch| batch.values).collect();
+            assert_eq!(replies.len(), rejected + 1);
+            for (index, reply) in replies[..rejected].iter().enumerate() {
+                assert_eq!(reply["id"], MAX_QUEUED_CALLS + index + 1);
+                assert_eq!(reply["error"]["code"], -32603);
+            }
+            assert_eq!(replies[rejected]["id"], "ping");
+        });
+    }
+
+    #[test]
     fn cancellation_reaches_the_running_tool_and_removes_its_reply() {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let first = Cursor::new(concat!(
@@ -644,6 +1992,7 @@ mod tests {
         serve_stream(
             input,
             &mut output,
+            None,
             "1.0.1",
             &AtomicBool::new(false),
             |_, _, cancelled| {
@@ -706,6 +2055,7 @@ mod tests {
         serve_stream(
             input,
             &mut output,
+            None,
             "1.0.1",
             &AtomicBool::new(false),
             |command, _, cancelled| {

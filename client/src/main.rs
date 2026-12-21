@@ -11,7 +11,7 @@ use protocol::{Connection, valid_build};
 use runtime::Runtime;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -27,7 +27,10 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("Daemon communication failed: {error:#}");
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Daemon communication failed: {error:#}"
+            );
             ExitCode::FAILURE
         }
     }
@@ -190,11 +193,11 @@ fn print_lifecycle(action: &[String], response: Option<Value>) -> Result<()> {
                 .transpose()?
                 .unwrap_or(false);
             if action.len() == 2 {
-                println!("{}", json!({"accepted": accepted}));
+                writeln!(io::stdout().lock(), "{}", json!({"accepted": accepted}))?;
             } else if accepted {
-                println!("Daemon stopping.");
+                writeln!(io::stdout().lock(), "Daemon stopping.")?;
             } else {
-                println!("Daemon stopped.");
+                writeln!(io::stdout().lock(), "Daemon stopped.")?;
             }
         }
         _ => {
@@ -204,14 +207,22 @@ fn print_lifecycle(action: &[String], response: Option<Value>) -> Result<()> {
                 None => json!({"running": false}),
             };
             if action.len() == 2 {
-                println!("{status}");
+                writeln!(io::stdout().lock(), "{status}")?;
             } else if status.get("pid").is_some() {
-                println!(
+                writeln!(
+                    io::stdout().lock(),
                     "Daemon running (PID {}, compatible={}).",
-                    status["pid"], status["compatible"]
-                );
+                    status["pid"],
+                    status["compatible"]
+                )?;
+                if status["fenced"] == true {
+                    writeln!(
+                        io::stdout().lock(),
+                        "Platform fenced. Restart the native backend and daemon before further actions."
+                    )?;
+                }
             } else {
-                println!("Daemon stopped.");
+                writeln!(io::stdout().lock(), "Daemon stopped.")?;
             }
         }
     }
@@ -341,6 +352,27 @@ fn execution_request(arguments: Vec<String>) -> Result<Value> {
     }))
 }
 
+fn write_standalone_output(output: &str, confirmed_action: bool) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(output.as_bytes()).and_then(|()| stdout.flush()).context(
+        if confirmed_action {
+            "Action reply received but stdout failed. Please do not replay the action to recover the output"
+        } else {
+            "Cannot write standalone output"
+        }
+    )
+}
+
+fn standalone_output_code(output: &str, confirmed_action: bool) -> u8 {
+    match write_standalone_output(output, confirmed_action) {
+        Ok(()) => 0,
+        Err(error) => {
+            let _ = writeln!(io::stderr().lock(), "{error:#}");
+            1
+        }
+    }
+}
+
 fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
     use sha2::{Digest, Sha256};
     let version = if VERSION.trim().is_empty() {
@@ -351,10 +383,17 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
     if arguments.first().is_some_and(|command| command == "init") {
         return host_init::run(&arguments, &env::current_dir()?, version);
     }
-    let interrupted = install_signal_handlers(arguments != ["--internal-rust-daemon-host"])?;
+    if host_flow::help_requested(&arguments) {
+        return Ok(standalone_output_code(
+            &format!("{}\n", host_flow::HELP),
+            false,
+        ));
+    }
+    let internal_daemon = arguments == ["--internal-rust-daemon-host"];
+    let interrupted = install_signal_handlers(!internal_daemon)?;
     if matches!(arguments.as_slice(), [mode, command, ..] if mode == "--standalone" && command == "flow")
     {
-        return host_flow::run(&arguments, &interrupted);
+        return host_flow::run_standalone(&arguments, &interrupted);
     }
 
     match arguments.as_slice() {
@@ -367,11 +406,14 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
             return Ok(0);
         }
         [arg] if arg == "--version" => {
-            println!("visiontest version {version}");
+            writeln!(io::stdout().lock(), "visiontest version {version}")?;
             return Ok(0);
         }
         [arg] if matches!(arg.as_str(), "--help" | "-h") => {
-            println!("Usage: visiontest <get_device_info|screenshot|daemon|init|serve>");
+            writeln!(
+                io::stdout().lock(),
+                "Usage: visiontest <get_device_info|screenshot|get_ui_hierarchy|tap_by_coordinates|swipe|swipe_direction|press_home|press_back|clear_text|press_key|dismiss_keyboard|handle_alert|flow|daemon|init|serve>"
+            )?;
             return Ok(0);
         }
         _ => (),
@@ -380,29 +422,69 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
     if let Some((mode, commands)) = arguments.split_first()
         && mode == "--standalone"
     {
-        if let Some(help) = visiontest::host_cli::read_help(commands) {
-            print!("{help}");
-            return Ok(0);
+        if let Some(help) = visiontest::host_cli::command_help(commands) {
+            return Ok(standalone_output_code(&help, false));
         }
-        let command = match visiontest::host_cli::parse_read_command(commands) {
+        let command = match visiontest::host_cli::parse_command(commands) {
             Ok(command) => command,
             Err(error) => {
-                eprintln!("{error}");
-                return Ok(2);
+                let _ = writeln!(io::stderr().lock(), "{}", error.message);
+                return Ok(error.code);
             }
         };
         let cwd = env::current_dir()?;
-        return Ok(match host_dispatch::run_read(command, &cwd, &interrupted) {
-            Ok(output) => {
-                println!("{output}");
-                0
-            }
-            Err(error) => {
-                eprintln!("{}", error.message);
-                error.code
-            }
-        });
+        let action = command.is_action();
+        return Ok(
+            match host_dispatch::run_operation(command, &cwd, &interrupted, || true) {
+                Ok(mut output) => {
+                    output.push('\n');
+                    standalone_output_code(&output, action)
+                }
+                Err(error) => {
+                    let _ = writeln!(io::stderr().lock(), "{}", error.message);
+                    error.code
+                }
+            },
+        );
     }
+
+    // Local help and argument errors must not depend on the daemon directory
+    // or on being able to reopen the executable for the build handshake.
+    let route = route(&arguments);
+    let stdin_flow = if let Route::Lifecycle(action) = &route {
+        let words = action.iter().map(String::as_str).collect::<Vec<_>>();
+        match words.as_slice() {
+            [] | ["-h"] | ["--help"] => {
+                writeln!(io::stdout().lock(), "{LIFECYCLE_USAGE}")?;
+                return Ok(0);
+            }
+            ["start" | "status" | "stop"] | ["start" | "status" | "stop", "--json"] => false,
+            _ => {
+                let _ = writeln!(io::stderr().lock(), "{LIFECYCLE_USAGE}");
+                return Ok(2);
+            }
+        }
+    } else if internal_daemon {
+        false
+    } else if arguments.first().is_some_and(|arg| arg == "flow") {
+        match host_flow::parse(&arguments) {
+            Ok(flow) => flow.requires_stdin(),
+            Err(error) => {
+                let _ = writeln!(io::stderr().lock(), "{error:#}");
+                return Ok(host_flow::preflight_code(&error));
+            }
+        }
+    } else {
+        if let Some(help) = visiontest::host_cli::command_help(&arguments) {
+            write!(io::stdout().lock(), "{help}")?;
+            return Ok(0);
+        }
+        if let Err(error) = visiontest::host_cli::parse_command(&arguments) {
+            let _ = writeln!(io::stderr().lock(), "{}", error.message);
+            return Ok(error.code);
+        }
+        false
+    };
 
     let executable = env::current_exe()?;
     let mut digest = Sha256::new();
@@ -410,7 +492,7 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
     io::copy(&mut fs::File::open(&executable)?, &mut digest)?;
     let build = format!("{:x}", digest.finalize());
     let runtime = Runtime::new()?;
-    if arguments == ["--internal-rust-daemon-host"] {
+    if internal_daemon {
         host_daemon::serve(
             &runtime,
             version,
@@ -447,42 +529,39 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
             Ok(())
         })
     };
-    if let Route::Lifecycle(action) = route(&arguments) {
-        let action_words = action.iter().map(String::as_str).collect::<Vec<_>>();
-        match action_words.as_slice() {
-            [] | ["-h"] | ["--help"] => println!("{LIFECYCLE_USAGE}"),
-            ["start"] | ["start", "--json"] => {
-                connect(start()?, true)?;
-                let pid = runtime.pid()?;
-                if action.len() == 2 {
-                    println!("{}", json!({"running": true, "pid": pid}));
-                } else {
-                    println!("Daemon running (PID {pid}).");
-                }
+    match route {
+        Route::Lifecycle(action) if action[0] == "start" => {
+            connect(start()?, true)?;
+            let pid = runtime.pid()?;
+            if action.len() == 2 {
+                writeln!(
+                    io::stdout().lock(),
+                    "{}",
+                    json!({"running": true, "pid": pid})
+                )?;
+            } else {
+                writeln!(io::stdout().lock(), "Daemon running (PID {pid}).")?;
             }
-            ["status" | "stop"] | ["status" | "stop", "--json"] => {
-                let response = runtime
-                    .connect()?
-                    .map(|stream| connect(stream, false)?.control(&action[0]))
-                    .transpose()?;
-                print_lifecycle(action, response)?;
-            }
-            _ => {
-                eprintln!("{LIFECYCLE_USAGE}");
-                return Ok(2);
+            Ok(0)
+        }
+        Route::Lifecycle(action) => {
+            let response = runtime
+                .connect()?
+                .map(|stream| connect(stream, false)?.control(&action[0]))
+                .transpose()?;
+            print_lifecycle(action, response)?;
+            Ok(0)
+        }
+        _ => {
+            let request = execution_request(arguments)?;
+            let connection = connect(start()?, true)?;
+            if stdin_flow {
+                connection.execute_stdin_flow(request)
+            } else {
+                connection.execute(request, false)
             }
         }
-        return Ok(0);
     }
-    if let Some(help) = visiontest::host_cli::read_help(&arguments) {
-        print!("{help}");
-        return Ok(0);
-    }
-    if let Err(message) = visiontest::host_cli::parse_read_command(&arguments) {
-        eprintln!("{message}");
-        return Ok(2);
-    }
-    connect(start()?, true)?.execute(execution_request(arguments)?, false)
 }
 
 fn install_signal_handlers(bound_output_write: bool) -> Result<Arc<AtomicBool>> {

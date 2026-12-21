@@ -1,4 +1,5 @@
-use crate::protocol::{CHUNK, CONTROL, Connection, OUTPUT, VERSION, valid_build};
+use crate::host_dispatch::{self, ExecutionOutput, Job};
+use crate::protocol::{CHUNK, CONTROL, Connection, FRAME, OUTPUT, VERSION, valid_build};
 use crate::runtime::Runtime;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -6,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io;
 use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,21 +20,52 @@ const IDLE: Duration = Duration::from_secs(15 * 60);
 const DRAIN: Duration = Duration::from_secs(30);
 const QUEUE_AGE: Duration = Duration::from_secs(30);
 const REQUEST_AGE: Duration = Duration::from_secs(7200);
+const MAX_PREPARING: usize = 8;
 const MAX_QUEUE: usize = 32;
 const MAX_CONNECTIONS: usize = 64;
 
-type Execute<'a> = dyn Fn(&Value, &AtomicBool) -> (u8, String, String) + Sync + 'a;
+#[derive(Default)]
+pub struct Fences {
+    android: AtomicBool,
+    ios: AtomicBool,
+}
 
-struct Request {
-    message: Value,
+impl Fences {
+    pub fn platform(&self, platform: visiontest::read_operations::Platform) -> &AtomicBool {
+        use visiontest::read_operations::Platform;
+        match platform {
+            Platform::Android => &self.android,
+            Platform::Ios => &self.ios,
+        }
+    }
+    fn any(&self) -> bool {
+        self.android.load(Ordering::Acquire) || self.ios.load(Ordering::Acquire)
+    }
+}
+
+type Execute<'a> = dyn Fn(Job, &Request, &Fences) -> ExecutionOutput + Sync + 'a;
+
+pub(crate) struct Request {
+    id: String,
     socket: UnixStream,
     accepted: Instant,
-    cancelled: AtomicBool,
+    pub(crate) cancelled: AtomicBool,
 }
 
 impl Request {
     fn id(&self) -> &str {
-        self.message["requestId"].as_str().unwrap()
+        &self.id
+    }
+
+    pub(crate) fn can_send(&self) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if crate::protocol::check_reply_stream(&socket2::SockRef::from(&self.socket)).is_err() {
+            return false;
+        }
+        !control_pending(&self.socket).unwrap_or(true)
     }
 
     fn cancel(&self) {
@@ -42,7 +75,8 @@ impl Request {
 }
 
 struct State {
-    queued: VecDeque<Arc<Request>>,
+    preparing: usize,
+    queued: VecDeque<(Arc<Request>, Job)>,
     active: Option<(Arc<Request>, Instant)>,
     stop_at: Option<Instant>,
     last_activity: Instant,
@@ -52,6 +86,7 @@ struct Host<'a> {
     version: &'a str,
     build: &'a str,
     state: Mutex<State>,
+    fences: Fences,
     closed: AtomicBool,
 }
 
@@ -60,7 +95,7 @@ pub fn serve(
     version: &str,
     build: &str,
     interrupted: &AtomicBool,
-    execute: impl Fn(&Value, &AtomicBool) -> (u8, String, String) + Sync,
+    execute: impl Fn(Job, &Request, &Fences) -> ExecutionOutput + Sync,
 ) -> Result<()> {
     let Some(lease) = runtime.bind_host(version, build)? else {
         return Ok(());
@@ -71,11 +106,13 @@ pub fn serve(
         version,
         build,
         state: Mutex::new(State {
+            preparing: 0,
             queued: VecDeque::new(),
             active: None,
             stop_at: None,
             last_activity: Instant::now(),
         }),
+        fences: Fences::default(),
         closed: AtomicBool::new(false),
     };
 
@@ -127,7 +164,11 @@ impl Host<'_> {
             request.cancel();
         }
         let idle = state.active.is_none() && state.queued.is_empty();
-        if idle && now.duration_since(state.last_activity) >= IDLE {
+        if idle
+            && state.preparing == 0
+            && !self.fences.any()
+            && now.duration_since(state.last_activity) >= IDLE
+        {
             state.stop_at.get_or_insert(now);
         }
         interrupted
@@ -139,7 +180,7 @@ impl Host<'_> {
     fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
         let mut state = self.state.lock().unwrap();
-        for request in state.queued.drain(..) {
+        for (request, _) in state.queued.drain(..) {
             request.cancel();
         }
         if let Some((request, _)) = &state.active {
@@ -174,7 +215,7 @@ impl Host<'_> {
                         "running": state.stop_at.is_none(),
                         "pid": std::process::id(), "compatible": compatible,
                         "initializationCount": 0, "reuseCount": 0,
-                        "active": state.active.is_some(), "queued": state.queued.len(), "fenced": false,
+                        "preparing": state.preparing, "active": state.active.is_some(), "queued": state.queued.len(), "fenced": self.fences.any(),
                     }})
                 };
                 connection.send(&status)
@@ -193,10 +234,11 @@ impl Host<'_> {
                         1,
                         "",
                         "Incompatible daemon application build; run 'visiontest daemon stop' then retry explicitly",
+                        false,
                     );
                 }
                 if let Err(error) = validate_request(&message) {
-                    return respond(&connection, id, 1, "", &error.to_string());
+                    return respond(&connection, id, 1, "", &error.to_string(), false);
                 }
                 self.handle_execution(&connection, stream, message)
             }
@@ -210,12 +252,50 @@ impl Host<'_> {
         stream: UnixStream,
         message: Value,
     ) -> Result<()> {
+        let id = request_id(&message)?;
+        let flow = message["arguments"][0] == "flow";
+        if flow {
+            let mut state = self.state.lock().unwrap();
+            if state.stop_at.is_some() || state.preparing >= MAX_PREPARING {
+                drop(state);
+                return respond(
+                    connection,
+                    id,
+                    1,
+                    "",
+                    "Daemon busy; request was not executed",
+                    false,
+                );
+            }
+            state.preparing += 1;
+        }
+        let job = host_dispatch::prepare(
+            &message,
+            &|| file_cancelled(&self.closed, &stream),
+            &mut || read_input(connection, id),
+        );
+        if flow {
+            let mut state = self.state.lock().unwrap();
+            state.preparing -= 1;
+            state.last_activity = Instant::now();
+        }
+        let job = match job {
+            Ok(job) => job,
+            Err(error) => return respond(connection, id, error.code, "", &error.message, false),
+        };
+        // A cancellation or disconnect may have arrived while parsing a large
+        // flow or reading its file. No further input is legal after preflight.
+        if control_pending(&stream)? {
+            return Ok(());
+        }
         let request = Arc::new(Request {
-            message,
+            id: id.to_owned(),
             socket: stream,
             accepted: Instant::now(),
             cancelled: AtomicBool::new(false),
         });
+        drop(message);
+        let queue_deadline = job.queue_deadline(request.accepted + QUEUE_AGE);
         let admitted = {
             let mut state = self.state.lock().unwrap();
             if state.stop_at.is_some()
@@ -224,7 +304,7 @@ impl Host<'_> {
             {
                 false
             } else {
-                state.queued.push_back(Arc::clone(&request));
+                state.queued.push_back((Arc::clone(&request), job));
                 state.last_activity = Instant::now();
                 true
             }
@@ -236,43 +316,57 @@ impl Host<'_> {
                 1,
                 "",
                 "Daemon busy; request was not executed",
+                false,
             );
         }
-        let mut expired = false;
-        let _ = connection.receive(request.accepted + REQUEST_AGE + QUEUE_AGE, || {
-            if request.accepted.elapsed() >= QUEUE_AGE && self.dequeue(&request) {
-                expired = true;
-                bail!("Daemon queue wait expired before execution");
-            }
-            Ok(())
-        });
-        if expired {
-            respond(
-                connection,
-                request.id(),
-                1,
-                "",
-                "Daemon queue wait expired before execution",
-            )?;
+        if let Ok(Some(job)) = self.wait_for_control(&request, queue_deadline) {
+            let (code, stdout, stderr) = job.expired(&request.cancelled).streams;
+            return respond(connection, request.id(), code, &stdout, &stderr, false);
         }
-        // Every control, including malformed input, ends a read-only request.
+        // Losing the control socket cancels any in-flight operation.
         request.cancel();
         self.dequeue(&request);
         Ok(())
     }
 
-    fn dequeue(&self, request: &Arc<Request>) -> bool {
+    // Leave control input readable until request.cancel() so the worker can
+    // detect it too. Only the owner of the queued job may report expiry.
+    fn wait_for_control(
+        &self,
+        request: &Arc<Request>,
+        queue_deadline: Instant,
+    ) -> io::Result<Option<Job>> {
+        let deadline = request.accepted + REQUEST_AGE + QUEUE_AGE;
+        let mut queued_until = Some(queue_deadline);
+        while !self.closed.load(Ordering::Acquire) && Instant::now() < deadline {
+            let mut wait_ms = 100;
+            if let Some(end) = queued_until {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    if let Some(job) = self.dequeue(request) {
+                        return Ok(Some(job));
+                    }
+                    queued_until = None;
+                } else {
+                    wait_ms = left.as_millis().clamp(1, 100) as i32;
+                }
+            }
+            if poll_control(&request.socket, wait_ms)? {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    fn dequeue(&self, request: &Arc<Request>) -> Option<Job> {
         let mut state = self.state.lock().unwrap();
-        let Some(index) = state
+        let index = state
             .queued
             .iter()
-            .position(|item| Arc::ptr_eq(item, request))
-        else {
-            return false;
-        };
-        state.queued.remove(index);
+            .position(|(item, _)| Arc::ptr_eq(item, request))?;
+        let (_, job) = state.queued.remove(index)?;
         state.last_activity = Instant::now();
-        true
+        Some(job)
     }
 
     fn work(&self, execute: &Execute<'_>) {
@@ -280,18 +374,16 @@ impl Host<'_> {
             let request = {
                 let mut state = self.state.lock().unwrap();
                 let request = state.queued.pop_front();
-                if let Some(request) = &request {
+                if let Some((request, _)) = &request {
                     state.active = Some((Arc::clone(request), Instant::now()));
                 }
                 request
             };
-            let Some(request) = request else {
+            let Some((request, job)) = request else {
                 thread::sleep(POLL);
                 continue;
             };
-            if !request.cancelled.load(Ordering::Relaxed) {
-                let _ = self.execute(&request, execute);
-            }
+            let _ = self.execute(&request, job, execute);
             let _ = request.socket.shutdown(Shutdown::Both);
             let mut state = self.state.lock().unwrap();
             state.active = None;
@@ -299,22 +391,92 @@ impl Host<'_> {
         }
     }
 
-    fn execute(&self, request: &Request, execute: &Execute<'_>) -> Result<()> {
-        let connection = Connection::new(request.socket.try_clone()?, &request.cancelled)?;
-        if request.accepted.elapsed() >= QUEUE_AGE {
-            return respond(
-                &connection,
-                request.id(),
-                1,
-                "",
-                "Daemon queue wait expired before execution",
-            );
+    fn execute(&self, request: &Request, job: Job, execute: &Execute<'_>) -> Result<()> {
+        // The control handler may still be waiting to process a queued cancel or EOF.
+        if !request.can_send() {
+            return Ok(());
         }
-        let (code, stdout, stderr) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute(&request.message, &request.cancelled)
+        let connection = Connection::new(request.socket.try_clone()?, &request.cancelled)?;
+        if Instant::now() >= job.queue_deadline(request.accepted + QUEUE_AGE) {
+            let (code, stdout, stderr) = job.expired(&request.cancelled).streams;
+            return respond(&connection, request.id(), code, &stdout, &stderr, false);
+        }
+        let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute(job, request, &self.fences)
         }))
-        .unwrap_or_else(|_| (1, String::new(), "Daemon execution failed".into()));
-        respond(&connection, request.id(), code, &stdout, &stderr)
+        .unwrap_or_else(|_| ExecutionOutput {
+            streams: (1, String::new(), "Daemon execution failed".into()),
+            received_reply: false,
+        });
+        let (code, stdout, stderr) = output.streams;
+        respond(
+            &connection,
+            request.id(),
+            code,
+            &stdout,
+            &stderr,
+            output.received_reply,
+        )
+    }
+}
+
+pub(crate) fn file_cancelled(closed: &AtomicBool, stream: &UnixStream) -> bool {
+    closed.load(Ordering::Acquire) || control_pending(stream).unwrap_or(true)
+}
+
+fn control_pending(stream: &UnixStream) -> io::Result<bool> {
+    poll_control(stream, 0)
+}
+
+fn poll_control(stream: &UnixStream, timeout_ms: i32) -> io::Result<bool> {
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: the borrowed stream keeps this descriptor valid during poll.
+        match unsafe { libc::poll(&mut fd, 1, timeout_ms) } {
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            count => return Ok(count != 0),
+        }
+    }
+}
+
+fn read_input(connection: &Connection<'_>, id: &str) -> Result<Vec<u8>> {
+    connection.send(&json!({"kind":"stdin-request","requestId":id}))?;
+    let deadline = Instant::now() + Duration::from_secs(3600);
+    let mut bytes = Vec::new();
+    loop {
+        let frame = connection.receive(deadline, || Ok(()))?;
+        ensure!(frame["requestId"] == id, "Daemon control identity mismatch");
+        ensure!(frame["kind"] == "input", "Daemon input cancelled");
+        let data = frame["data"]
+            .as_str()
+            .context("Missing daemon input data")?;
+        ensure!(
+            data.len() <= CHUNK.div_ceil(3) * 4,
+            "Daemon input chunk exceeds the limit"
+        );
+        let chunk = STANDARD
+            .decode(data)
+            .context("Invalid base64 daemon input")?;
+        ensure!(
+            chunk.len() <= CHUNK && bytes.len() + chunk.len() <= FRAME,
+            "Daemon stdin exceeds 8 MiB"
+        );
+        bytes.extend(chunk);
+        if frame["eof"]
+            .as_bool()
+            .context("Missing daemon input EOF flag")?
+        {
+            return Ok(bytes);
+        }
     }
 }
 
@@ -377,18 +539,25 @@ fn validate_request(message: &Value) -> Result<()> {
     Ok(())
 }
 
+fn newline_needed(output: &str) -> bool {
+    !output.is_empty() && !output.ends_with('\n')
+}
+
+pub(crate) fn output_size(output: &str) -> usize {
+    output
+        .len()
+        .saturating_add(usize::from(newline_needed(output)))
+}
+
 fn respond(
     connection: &Connection<'_>,
     id: &str,
     code: u8,
     stdout: &str,
     stderr: &str,
+    received_reply: bool,
 ) -> Result<()> {
-    let newline_needed = |output: &str| !output.is_empty() && !output.ends_with('\n');
-    let total = stdout
-        .len()
-        .saturating_add(stderr.len())
-        .saturating_add(usize::from(newline_needed(stdout)) + usize::from(newline_needed(stderr)));
+    let total = output_size(stdout).saturating_add(output_size(stderr));
     let (code, stdout, stderr) = if total > OUTPUT {
         (1, "", "Daemon output limit exceeded\n")
     } else {
@@ -403,7 +572,7 @@ fn respond(
             connection.send(&json!({"kind": kind, "requestId": id, "data": "Cg=="}))?;
         }
     }
-    connection.send(&json!({"kind": "completion", "requestId": id, "exitCode": code}))
+    connection.send(&json!({"kind": "completion", "requestId": id, "exitCode": code, "receivedActionReply":received_reply}))
 }
 
 #[cfg(test)]
@@ -411,16 +580,31 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    #[test]
+    fn regression_idle_shutdown_preserves_fences_until_explicit_stop() {
+        let host = test_host("test");
+        host.state.lock().unwrap().last_activity = Instant::now() - IDLE;
+        host.fences.ios.store(true, Ordering::Release);
+        assert!(!host.should_close(false));
+        host.state.lock().unwrap().stop_at = Some(Instant::now());
+        assert!(host.should_close(false));
+        let fresh = test_host("test");
+        fresh.state.lock().unwrap().last_activity = Instant::now() - IDLE;
+        assert!(fresh.should_close(false));
+    }
+
     fn test_host(build: &str) -> Host<'_> {
         Host {
             version: "test",
             build,
             state: Mutex::new(State {
+                preparing: 0,
                 queued: VecDeque::new(),
                 active: None,
                 stop_at: None,
                 last_activity: Instant::now(),
             }),
+            fences: Fences::default(),
             closed: AtomicBool::new(false),
         }
     }
@@ -434,6 +618,19 @@ mod tests {
             "loggingProperties": {},
             "environment": environment,
         })
+    }
+
+    #[test]
+    fn preflight_detects_pending_cancellation_and_disconnect() -> Result<()> {
+        let (client, server) = UnixStream::pair()?;
+        assert!(!control_pending(&server)?);
+        let flag = AtomicBool::new(false);
+        Connection::new(client, &flag)?.send(&json!({"kind":"cancel"}))?;
+        assert!(control_pending(&server)?);
+        let (client, server) = UnixStream::pair()?;
+        drop(client);
+        assert!(control_pending(&server)?);
+        Ok(())
     }
 
     #[test]
@@ -467,19 +664,164 @@ mod tests {
     }
 
     #[test]
+    fn control_handler_leaves_cancel_visible_until_flag_is_set() -> Result<()> {
+        let host = test_host("test");
+        let (client, socket) = UnixStream::pair()?;
+        let interrupted = AtomicBool::new(false);
+        let peer = Connection::new(client, &interrupted)?;
+        let request = Arc::new(Request {
+            id: "my-request".into(),
+            socket,
+            accepted: Instant::now(),
+            cancelled: AtomicBool::new(false),
+        });
+        peer.send(&json!({"kind":"cancel","requestId":request.id()}))?;
+        assert!(
+            host.wait_for_control(&request, request.accepted + QUEUE_AGE)?
+                .is_none()
+        );
+        assert!(control_pending(&request.socket)?);
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_checks_for_late_control_input_without_waiting_for_handler() -> Result<()> {
+        for disconnect in [true, false] {
+            let (client, socket) = UnixStream::pair()?;
+            let request = Request {
+                id: "my-request".into(),
+                socket,
+                accepted: Instant::now(),
+                cancelled: AtomicBool::new(false),
+            };
+            assert!(request.can_send());
+            let flag = AtomicBool::new(false);
+            let peer = Connection::new(client, &flag)?;
+            if disconnect {
+                drop(peer);
+            } else {
+                peer.send(&json!({"kind":"cancel","requestId":request.id()}))?;
+            }
+            assert!(!request.cancelled.load(Ordering::Acquire));
+            assert!(!request.can_send());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dispatch_stops_when_client_only_shuts_down_its_read_half() -> Result<()> {
+        let (client, socket) = UnixStream::pair()?;
+        let request = Request {
+            id: "my-request".into(),
+            socket,
+            accepted: Instant::now(),
+            cancelled: AtomicBool::new(false),
+        };
+        assert!(request.can_send());
+        client.shutdown(Shutdown::Read)?;
+        assert!(!request.cancelled.load(Ordering::Acquire));
+        assert!(
+            !request.can_send(),
+            "client can no longer receive the result"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn queued_flow_expires_before_target_discovery() -> Result<()> {
+        let (_peer, socket) = UnixStream::pair()?;
+        let mut message = request(json!({"PATH": "/no-inventory-tools"}));
+        message["arguments"] = json!([
+            "flow",
+            "-p",
+            "ios",
+            "--step",
+            "press_home",
+            "--step",
+            "press_home",
+            "--timeout",
+            "1",
+            "--json"
+        ]);
+        let job = host_dispatch::prepare(&message, &|| false, &mut || unreachable!())
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        let pending = Request {
+            id: "my-request".into(),
+            socket,
+            accepted: Instant::now(),
+            cancelled: AtomicBool::new(false),
+        };
+        thread::sleep(Duration::from_millis(2));
+        let fences = Fences::default();
+        let output = host_dispatch::execute(job, &pending, &fences);
+        let (code, stdout, stderr) = output.streams;
+        let report: Value = serde_json::from_str(&stdout)?;
+        assert_eq!(report["error"]["type"], "TimeoutException", "{stderr}");
+        assert!(stderr.contains("before target discovery"));
+        assert_eq!(code, 1);
+        assert!(report["failedStep"].is_null());
+        assert_eq!(report["skippedSteps"], json!(["step-1", "step-2"]));
+        assert!(!output.received_reply);
+        assert!(!fences.any());
+        Ok(())
+    }
+
+    #[test]
+    fn queued_action_checks_socket_before_control_handler_runs() -> Result<()> {
+        let host = test_host("test");
+        for disconnect in [false, true] {
+            let (client, socket) = UnixStream::pair()?;
+            let mut message = request(json!({}));
+            message["arguments"] = json!(["press_home", "-p", "ios"]);
+            let job = host_dispatch::prepare(&message, &|| false, &mut || unreachable!())
+                .map_err(|error| anyhow::anyhow!(error.message))?;
+            let pending = Request {
+                id: "my-request".into(),
+                socket,
+                accepted: Instant::now(),
+                cancelled: AtomicBool::new(false),
+            };
+            let interrupted = AtomicBool::new(false);
+            let peer = Connection::new(client, &interrupted)?;
+            if disconnect {
+                drop(peer);
+            } else {
+                peer.send(&json!({"kind":"cancel","requestId":pending.id()}))?;
+            }
+            // The handler has not yet observed EOF or consumed the cancel frame.
+            let dispatched = AtomicBool::new(false);
+            let result = host.execute(&pending, job, &|_, _, _| {
+                dispatched.store(true, Ordering::Relaxed);
+                ExecutionOutput {
+                    streams: (0, String::new(), String::new()),
+                    received_reply: false,
+                }
+            });
+            assert!(!dispatched.load(Ordering::Relaxed));
+            result?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn disconnect_cancels_active_request_without_restarting_it() -> Result<()> {
         let build = "a".repeat(64);
         let host = test_host(&build);
         let (entered, observed) = mpsc::channel();
         let (cancelled, confirmation) = mpsc::channel();
-        let execute = |_: &Value, flag: &AtomicBool| {
+        let execute = |_: Job, request: &Request, _: &Fences| {
+            let flag = &request.cancelled;
             entered.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
             while !flag.load(Ordering::Relaxed) && Instant::now() < deadline {
                 thread::sleep(POLL);
             }
             cancelled.send(flag.load(Ordering::Relaxed)).unwrap();
-            (0, String::new(), String::new())
+            ExecutionOutput {
+                streams: (0, String::new(), String::new()),
+                received_reply: false,
+            }
         };
         thread::scope(|scope| {
             let worker = scope.spawn(|| host.work(&execute));

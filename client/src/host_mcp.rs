@@ -17,6 +17,7 @@ use visiontest::actions::{
 use visiontest::host_cli::HostCommand;
 use visiontest::host_operations::{OperationFailure, execute_operation_if};
 use visiontest::inspection::{InspectionKind, InspectionOutput};
+use visiontest::management::Kind;
 use visiontest::read_operations::Platform;
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -34,18 +35,31 @@ pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
     };
     let cwd = std::env::current_dir()?;
     let stdout = io::stdout();
-    serve_stream(
+    let environment = crate::caller_environment();
+    let result = serve_stream(
         input,
         InterruptibleOutput::new(stdout.as_fd(), interrupted)?,
         Some(stdout.as_fd()),
         version,
         interrupted,
         |command, deadline, cancelled| {
-            execute_operation_if(command, &cwd, deadline, cancelled, || {
-                !interrupted.load(Ordering::Acquire) && check_reply_pipe(stdout.as_fd()).is_ok()
-            })
+            let ctx = visiontest::management::Context {
+                platform: command.platform(),
+                cwd: &cwd,
+                environment: &environment,
+                target: None,
+                deadline,
+                cancelled,
+                mode: visiontest::management::Mode::Mcp,
+                can_send: &|| {
+                    !interrupted.load(Ordering::Acquire) && check_reply_pipe(stdout.as_fd()).is_ok()
+                },
+            };
+            execute_operation_if(command, &ctx)
         },
-    )
+    );
+    visiontest::management::cleanup();
+    result
 }
 
 struct InterruptibleInput<'a> {
@@ -649,7 +663,8 @@ impl PreparedCall {
         cancelled: &AtomicBool,
         fences: &Fences,
     ) -> Value {
-        let fence = fences.platform(self.command.platform());
+        let platform = self.command.platform();
+        let fence = fences.platform(platform);
         let action = self.command.is_action();
         let started = Instant::now();
         let text = if action && fence.load(Ordering::Acquire) {
@@ -667,7 +682,7 @@ impl PreparedCall {
                 self.queue_deadline
             };
             let result = execute(self.command, deadline, cancelled);
-            if action && result.as_ref().is_err_and(|error| error.uncertain) {
+            if result.as_ref().is_err_and(|error| error.uncertain) {
                 fence.store(true, Ordering::Release);
             }
             match result {
@@ -675,6 +690,17 @@ impl PreparedCall {
                 Err(error) if !error.uncertain && Instant::now() >= deadline => {
                     Self::timeout_message(self.name, self.timeout_ms)
                 }
+                Err(error) if error.code == 4 => match platform {
+                    Platform::Android => "No Android device available [Code: ERR_NO_DEVICE]".into(),
+                    Platform::Ios => format!(
+                        "No iOS simulator available: {} [Code: ERR_NO_SIMULATOR]",
+                        error.message
+                    ),
+                },
+                Err(error) if error.code == 2 => format!(
+                    "Invalid argument: {} [Code: ERR_INVALID_ARG]",
+                    error.message
+                ),
                 Err(error) => match error.http_status {
                     Some(status) => format!(
                         "Command execution failed (code: {status}): {} [Code: ERR_CMD_FAILED]",
@@ -717,6 +743,39 @@ fn prepare_call(id: Value, params: &Value) -> Dispatch {
     let invalid_argument_reply =
         |message: &str| Dispatch::Reply(success(&id, invalid_argument(message)));
     let (command, timeout_ms) = match tool.operation {
+        ToolOperation::Management(kind) => {
+            let platform = tool.platform;
+            let id = if let Some(key) = kind.id_key(platform) {
+                match optional_string(key) {
+                    Ok(Some(value)) => Some(value),
+                    Ok(None) => {
+                        return invalid_argument_reply(&format!(
+                            "Missing required parameter '{key}'"
+                        ));
+                    }
+                    Err(message) => return invalid_argument_reply(&message),
+                }
+            } else {
+                None
+            };
+            let op = match kind.prepare(platform, id.as_deref()) {
+                Ok(op) => op,
+                Err(message) => return invalid_argument_reply(&message),
+            };
+            let timeout = match (platform, kind) {
+                (Platform::Ios, Kind::Start) => 200_000,
+                (Platform::Android, Kind::Start | Kind::Stop) => 30_000,
+                _ => 10_000,
+            };
+            (
+                HostCommand::Management {
+                    platform,
+                    op,
+                    json: false,
+                },
+                timeout,
+            )
+        }
         ToolOperation::Inspection(kind) => {
             let command = match HostCommand::inspection(
                 tool.platform,
@@ -974,6 +1033,7 @@ fn text_result(text: &str) -> Value {
 }
 
 enum ToolOperation {
+    Management(Kind),
     DeviceInfo,
     Screenshot,
     Hierarchy,
@@ -999,6 +1059,9 @@ impl Tool {
             self.description.to_owned()
         };
         let schema = match self.operation {
+            ToolOperation::Management(kind) if kind.id_key(self.platform).is_some() => {
+                json!({"type":"object","properties":{},"required":[kind.id_key(self.platform).unwrap()]})
+            }
             ToolOperation::Action(Action::Element(kind)) => element_schema(kind, self.platform),
             ToolOperation::Action(action) => action_schema(action),
             ToolOperation::Inspection(InspectionKind::Interactive) => {
@@ -1077,7 +1140,7 @@ fn interactive_schema(platform: Platform) -> Value {
     json!({"type":"object","properties":properties})
 }
 
-const TOOLS: [Tool; 37] = [
+const TOOLS: [Tool; 52] = [
     Tool {
         name: "android_get_device_info",
         platform: Platform::Android,
@@ -1640,6 +1703,96 @@ WORKFLOW: Prefer ios_tap_on_element with a stable selector to focus a text field
 then call this tool to type text into it. Use ios_tap_by_coordinates only when
 coordinates are the intended target."#,
     },
+    Tool {
+        name: "available_device_android",
+        platform: Platform::Android,
+        operation: ToolOperation::Management(Kind::Available),
+        description: "Returns detailed information about the first available Android device, including model, Android version, SDK version, and device state. Automatically selects the first active device connected via ADB.",
+    },
+    Tool {
+        name: "list_apps_android",
+        platform: Platform::Android,
+        operation: ToolOperation::Management(Kind::List),
+        description: "Returns a complete list of all applications installed on the Android device. Returns package names (e.g., com.example.app) for all installed apps.",
+    },
+    Tool {
+        name: "info_app_android",
+        platform: Platform::Android,
+        operation: ToolOperation::Management(Kind::Info),
+        description: "Returns detailed information about a specific Android application. Requires 'packageName' parameter (e.g., com.example.app). Returns version info, SDK requirements, installation dates, and permissions.",
+    },
+    Tool {
+        name: "launch_app_android",
+        platform: Platform::Android,
+        operation: ToolOperation::Management(Kind::Launch),
+        description: "Launches an Android application on the connected device. Requires 'packageName' parameter (e.g., com.example.app). Uses monkey command to launch the app's main activity.",
+    },
+    Tool {
+        name: "install_automation_server",
+        platform: Platform::Android,
+        operation: ToolOperation::Management(Kind::Install),
+        description: "Installs the automation server APKs on the connected Android device. Run this once before using start_automation_server.",
+    },
+    Tool {
+        name: "start_automation_server",
+        platform: Platform::Android,
+        operation: ToolOperation::Management(Kind::Start),
+        description: "Starts the automation server on the connected Android device. The APKs must be installed first using install_automation_server. Sets up port forwarding and starts the instrumentation server.",
+    },
+    Tool {
+        name: "automation_server_status",
+        platform: Platform::Android,
+        operation: ToolOperation::Management(Kind::Status),
+        description: "Checks if the automation server is running on the connected Android device. Returns server status and connection information.",
+    },
+    Tool {
+        name: "stop_automation_server",
+        platform: Platform::Android,
+        operation: ToolOperation::Management(Kind::Stop),
+        description: "Stops the automation server on the connected Android device.\nForce-stops the instrumentation and server app processes and removes\nthe ADB port forwarding for tcp:9008.\n\nIdempotent: succeeds with an informational message when the server\nis not running. Use 'start_automation_server' to start it again later.",
+    },
+    Tool {
+        name: "ios_available_device",
+        platform: Platform::Ios,
+        operation: ToolOperation::Management(Kind::Available),
+        description: "Returns detailed information about the first available iOS device or simulator. Includes device ID, name, type, state (Booted/Shutdown), iOS version, and model. Prioritizes booted simulators over shutdown ones.",
+    },
+    Tool {
+        name: "ios_list_apps",
+        platform: Platform::Ios,
+        operation: ToolOperation::Management(Kind::List),
+        description: "Returns a complete list of all applications installed on the iOS device or simulator. Returns bundle IDs (e.g., com.apple.mobilesafari) for all installed apps. Device must be booted.",
+    },
+    Tool {
+        name: "ios_info_app",
+        platform: Platform::Ios,
+        operation: ToolOperation::Management(Kind::Info),
+        description: "Returns detailed information about a specific iOS application. Requires 'bundleId' parameter (e.g., com.apple.mobilesafari). Returns bundle ID and app container path. Device must be booted.",
+    },
+    Tool {
+        name: "ios_launch_app",
+        platform: Platform::Ios,
+        operation: ToolOperation::Management(Kind::Launch),
+        description: "Launches an iOS application on the device or simulator. Requires 'bundleId' parameter (e.g., com.apple.mobilesafari). Device must be booted before launching apps.",
+    },
+    Tool {
+        name: "ios_start_automation_server",
+        platform: Platform::Ios,
+        operation: ToolOperation::Management(Kind::Start),
+        description: "Starts the iOS automation server on the booted iOS simulator.\nUses pre-built test bundle if available, otherwise builds from source.\n\nThe server starts on port 9009 and is directly\naccessible at localhost (no port forwarding needed for iOS simulators).",
+    },
+    Tool {
+        name: "ios_automation_server_status",
+        platform: Platform::Ios,
+        operation: ToolOperation::Management(Kind::Status),
+        description: "Checks if the iOS automation server is running on the simulator. Returns server status and connection information.",
+    },
+    Tool {
+        name: "ios_stop_automation_server",
+        platform: Platform::Ios,
+        operation: ToolOperation::Management(Kind::Stop),
+        description: "Stops the iOS automation server running on the simulator.",
+    },
 ];
 
 #[cfg(test)]
@@ -1810,6 +1963,21 @@ mod tests {
                 "ios_long_press",
                 "ios_double_tap",
                 "ios_input_text",
+                "available_device_android",
+                "list_apps_android",
+                "info_app_android",
+                "launch_app_android",
+                "install_automation_server",
+                "start_automation_server",
+                "automation_server_status",
+                "stop_automation_server",
+                "ios_available_device",
+                "ios_list_apps",
+                "ios_info_app",
+                "ios_launch_app",
+                "ios_start_automation_server",
+                "ios_automation_server_status",
+                "ios_stop_automation_server",
             ]
         );
         assert_eq!(
@@ -1850,6 +2018,43 @@ mod tests {
                 "screen points"
             };
             assert!(interactive["description"].as_str().unwrap().contains(units));
+        }
+    }
+
+    #[test]
+    fn management_schemas_budgets_and_preflight() {
+        for (name, timeout) in [
+            ("ios_start_automation_server", 200_000),
+            ("start_automation_server", 30_000),
+            ("stop_automation_server", 30_000),
+            ("ios_stop_automation_server", 10_000),
+            ("install_automation_server", 10_000),
+        ] {
+            let Dispatch::ToolCall(_, call) = prepare_call(json!(1), &json!({"name":name})) else {
+                panic!("{name}")
+            };
+            assert_eq!(call.timeout_ms, timeout);
+            assert!(call.command.is_action());
+        }
+        for (name, key) in [
+            ("info_app_android", "packageName"),
+            ("launch_app_android", "packageName"),
+            ("ios_info_app", "bundleId"),
+            ("ios_launch_app", "bundleId"),
+        ] {
+            let tool = TOOLS.iter().find(|t| t.name == name).unwrap();
+            assert_eq!(
+                tool.schema()["inputSchema"],
+                json!({"type":"object","properties":{},"required":[key]})
+            );
+            for args in [json!({}), json!({key:123}), json!({key:"x..app"})] {
+                let Dispatch::Reply(reply) =
+                    prepare_call(json!(1), &json!({"name":name,"arguments":args}))
+                else {
+                    panic!("{name}")
+                };
+                assert!(reply.to_string().contains("ERR_INVALID_ARG"));
+            }
         }
     }
 

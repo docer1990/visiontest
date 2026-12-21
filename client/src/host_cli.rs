@@ -3,11 +3,17 @@ use crate::actions::{
     render_action_json,
 };
 use crate::inspection::{Inspection, InspectionKind, InspectionOutput};
+use crate::management::{Kind, Operation};
 use crate::read_operations::Platform;
 use serde_json::{Map, Value, json};
 
 #[derive(Debug)]
 pub enum HostCommand {
+    Management {
+        platform: Platform,
+        op: Operation,
+        json: bool,
+    },
     Inspection(Inspection),
     Action {
         platform: Platform,
@@ -73,6 +79,11 @@ fn parse(
     flow_platform: Option<Platform>,
 ) -> Result<HostCommand, ParseFailure> {
     let action = Action::from_command(command);
+    let management = if flow_platform.is_none() {
+        Kind::from_command(command)
+    } else {
+        None
+    };
     let mut inspection = if flow_platform.is_none() {
         inspection_kind(command)
     } else {
@@ -80,6 +91,7 @@ fn parse(
     };
     let mut arguments = json!({});
     if action.is_none()
+        && management.is_none()
         && inspection.is_none()
         && !matches!(
             command,
@@ -103,7 +115,7 @@ fn parse(
             positional.push(argument);
             continue;
         }
-        if argument == "--" && action.is_some() {
+        if argument == "--" && (action.is_some() || management.is_some()) {
             end_options = true;
             continue;
         }
@@ -142,7 +154,10 @@ fn parse(
                 });
             }
             "--json"
-                if (command == "get_device_info" || action.is_some() || inspection.is_some())
+                if (management.is_some_and(Kind::accepts_json)
+                    || command == "get_device_info"
+                    || action.is_some()
+                    || inspection.is_some())
                     && inline.is_none() =>
             {
                 json = true
@@ -205,6 +220,7 @@ fn parse(
                         .ok_or("option --button-label requires a value")?,
                 );
             }
+            _ if management.is_some() && !argument.starts_with('-') => positional.push(argument),
             _ if action.is_some()
                 && (!argument.starts_with('-') || argument.parse::<i32>().is_ok()) =>
             {
@@ -217,6 +233,20 @@ fn parse(
         }
     }
     let platform = platform.ok_or("missing option --platform")?;
+    if let Some(kind) = management {
+        if kind == Kind::Install && matches!(platform, Platform::Ios) {
+            return Err(ParseFailure {
+                code: 5,
+                message: "'install_automation_server' is only supported on Android.".into(),
+            });
+        }
+        let count = usize::from(kind.id_key(platform).is_some());
+        if let Some(extra) = positional.get(count) {
+            return Err(format!("unexpected argument {extra}").into());
+        }
+        let op = kind.prepare(platform, positional.first().copied())?;
+        return Ok(HostCommand::Management { platform, op, json });
+    }
     if let Some(kind) = inspection {
         let output = if json {
             InspectionOutput::Json
@@ -490,7 +520,8 @@ impl HostCommand {
     pub fn platform(&self) -> Platform {
         match self {
             Self::Inspection(operation) => operation.platform,
-            Self::Action { platform, .. }
+            Self::Management { platform, .. }
+            | Self::Action { platform, .. }
             | Self::DeviceInfo { platform, .. }
             | Self::Screenshot { platform, .. }
             | Self::Hierarchy { platform, .. } => *platform,
@@ -498,12 +529,23 @@ impl HostCommand {
     }
 
     pub fn is_action(&self) -> bool {
-        matches!(self, Self::Action { .. })
+        matches!(
+            self,
+            Self::Action { .. }
+                | Self::Management {
+                    op: Operation::Launch(_)
+                        | Operation::Install
+                        | Operation::Start
+                        | Operation::Stop,
+                    ..
+                }
+        )
     }
 
     pub fn request(&self) -> serde_json::Value {
         use crate::read_operations::ReadOperation;
         match self {
+            Self::Management { .. } => unreachable!("Host operations do not use JSON-RPC"),
             Self::Inspection(operation) => operation.request(),
             Self::Action { action, params, .. } => action.request(params.clone()),
             Self::DeviceInfo { .. } => ReadOperation::DeviceInfo.request(),
@@ -517,6 +559,9 @@ impl HostCommand {
     pub fn render(self, response: &[u8], cwd: &std::path::Path) -> anyhow::Result<String> {
         use crate::read_operations::{RpcOutcome, device_info, save_screenshot};
         match self {
+            Self::Management { .. } => {
+                anyhow::bail!("Unexpected JSON-RPC response for host operation")
+            }
             Self::Inspection(operation) => operation.render(response),
             Self::Action {
                 output: ActionOutput::Json,
@@ -613,7 +658,7 @@ pub fn command_help(arguments: &[String]) -> Option<String> {
             "--output" if command == "screenshot" => {
                 options.next();
             }
-            "--" if action.is_some() => return None,
+            "--" if action.is_some() || Kind::from_command(command).is_some() => return None,
             "--distance" | "--speed" if matches!(action, Some(Action::SwipeDirection)) => {
                 options.next();
             }
@@ -630,6 +675,9 @@ pub fn command_help(arguments: &[String]) -> Option<String> {
             }
             _ => (),
         }
+    }
+    if let Some(kind) = Kind::from_command(command) {
+        return Some(kind.help(command));
     }
     if let Some(kind) = inspection {
         return Some(inspection_help(kind).into());

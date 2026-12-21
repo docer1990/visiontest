@@ -151,6 +151,7 @@ pub fn serve(
         let _ = worker.join();
         result
     });
+    visiontest::management::cleanup();
     result.context("Daemon socket accept failed")
 }
 

@@ -17,11 +17,12 @@ pub struct OperationFailure {
 
 pub fn execute_operation_if(
     command: HostCommand,
-    cwd: &Path,
-    deadline: Instant,
-    cancelled: &AtomicBool,
-    can_send: impl Fn() -> bool,
+    ctx: &crate::management::Context<'_>,
 ) -> Result<String, OperationFailure> {
+    if let HostCommand::Management { op, json, .. } = command {
+        return ctx.execute(&op, json);
+    }
+    let (cwd, deadline, cancelled, can_send) = (ctx.cwd, ctx.deadline, ctx.cancelled, ctx.can_send);
     let platform = command.platform();
     let http = HostHttp::for_platform(platform).map_err(|error| failure(error.to_string()))?;
     let healthy = http
@@ -52,7 +53,11 @@ pub fn execute_operation_if(
     }
     let request = command.request();
     execute_healthy(command, cwd, deadline, cancelled, |deadline| {
-        send_rpc_if(&http, &request, deadline, cancelled, &can_send)
+        send_rpc_if(&http, &request, deadline, cancelled, can_send).inspect_err(|_| {
+            if ctx.mode == crate::management::Mode::Daemon {
+                crate::management::cleanup();
+            }
+        })
     })
 }
 

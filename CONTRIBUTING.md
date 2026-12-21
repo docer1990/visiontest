@@ -22,7 +22,15 @@ Build with `cargo build --locked --manifest-path client/Cargo.toml` and run the
 fixture smoke test with `python3 client/rust-host-smoke.py client/target/debug/visiontest`.
 The smoke test requires free local ports 9008 and 9009. It exercises daemon
 and standalone CLI commands and MCP stdio against Android and iOS wire
-fixtures without Java.
+fixtures without Java. It uses local stand-ins for ADB, simctl and xcodebuild.
+
+Use `available_device`, `list_apps`, `info_app <id>` and `launch_app <id>`
+before starting the automation server. The first three accept `--json`.
+For Android, run `install_automation_server -p android` with the APK pair
+available. Both platforms support `start_automation_server`,
+`automation_server_status` and `stop_automation_server`. Use the same daemon
+or MCP session to start and stop an iOS server. A new standalone process
+cannot stop a previous process's Xcode child.
 
 Both platforms support `find_element`, `get_interactive_elements` and
 `wait_for_element` outside flows. Use `--compact` for host-side filtering
@@ -39,8 +47,7 @@ Tap, targeted input and selector gestures accept `--timeout` from 1 to 30,000 ms
 (default 10,000). Native servers resolve the target and act in one request.
 
 For manual development, set `VISIONTEST_EXPERIMENTAL_RUST_HOST=1` and set
-`VISIONTEST_DAEMON_DIR` to an isolated absolute path. Start the native automation
-server separately. Run `visiontest --help` for the ported commands
+`VISIONTEST_DAEMON_DIR` to an isolated absolute path. Run `visiontest --help` for the ported commands
 and `visiontest flow --help` for input and timeout options. Local help
 and argument validation work even if the daemon directory is invalid.
 The installed runtime still uses the bundled JAR by default.

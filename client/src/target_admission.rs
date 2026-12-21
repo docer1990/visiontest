@@ -84,7 +84,7 @@ pub fn admit_target(
     Ok(target.clone())
 }
 
-fn caller_adb(cwd: &Path, environment: &BTreeMap<String, String>) -> PathBuf {
+pub(crate) fn caller_adb(cwd: &Path, environment: &BTreeMap<String, String>) -> PathBuf {
     environment
         .get("ANDROID_HOME")
         .or_else(|| environment.get("ANDROID_SDK_ROOT"))
@@ -104,7 +104,7 @@ fn caller_adb(cwd: &Path, environment: &BTreeMap<String, String>) -> PathBuf {
         )
 }
 
-fn check_adb_routing(
+pub fn check_adb_routing(
     environment: &BTreeMap<String, String>,
     routing_properties: &BTreeMap<String, String>,
 ) -> Result<(), AdmissionError> {
@@ -148,7 +148,7 @@ fn unsupported_routing(detail: String) -> AdmissionError {
     ))
 }
 
-fn android_inventory(output: &str) -> Result<Vec<String>, AdmissionError> {
+pub(crate) fn android_inventory(output: &str) -> Result<Vec<String>, AdmissionError> {
     let invalid = |detail| AdmissionError::Rejected(format!("Malformed adb devices {detail}"));
     let mut lines = output.lines();
     if lines.next() != Some("List of devices attached") {

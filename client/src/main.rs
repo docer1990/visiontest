@@ -270,15 +270,19 @@ fn java(jar: &Path) -> Command {
     command
 }
 
-fn execution_request(arguments: Vec<String>) -> Result<Value> {
-    let environment: BTreeMap<_, _> = env::vars_os()
+fn caller_environment() -> BTreeMap<String, String> {
+    env::vars_os()
         .map(|(key, value)| {
             (
                 key.to_string_lossy().into_owned(),
                 value.to_string_lossy().into_owned(),
             )
         })
-        .collect();
+        .collect()
+}
+
+fn execution_request(arguments: Vec<String>) -> Result<Value> {
+    let environment = caller_environment();
     let (mut width, mut height) = (0, 0);
     let interactive = io::stdout().is_terminal();
     if interactive && io::stdin().is_terminal() {
@@ -412,7 +416,7 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
         [arg] if matches!(arg.as_str(), "--help" | "-h") => {
             writeln!(
                 io::stdout().lock(),
-                "Usage: visiontest <get_device_info|screenshot|get_ui_hierarchy|find_element|get_interactive_elements|wait_for_element|tap_by_coordinates|tap_on_element|input_text|long_press|double_tap|swipe|swipe_direction|swipe_on_element|press_home|press_back|clear_text|press_key|dismiss_keyboard|handle_alert|flow|daemon|init|serve>"
+                "Usage: visiontest <available_device|list_apps|info_app|launch_app|install_automation_server|start_automation_server|stop_automation_server|automation_server_status|get_device_info|screenshot|get_ui_hierarchy|find_element|get_interactive_elements|wait_for_element|tap_by_coordinates|tap_on_element|input_text|long_press|double_tap|swipe|swipe_direction|swipe_on_element|press_home|press_back|clear_text|press_key|dismiss_keyboard|handle_alert|flow|daemon|init|serve>"
             )?;
             return Ok(0);
         }
@@ -435,7 +439,15 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
         let cwd = env::current_dir()?;
         let action = command.is_action();
         return Ok(
-            match host_dispatch::run_operation(command, &cwd, &interrupted, || true) {
+            match host_dispatch::run_operation(
+                command,
+                &cwd,
+                &interrupted,
+                || true,
+                &caller_environment(),
+                None,
+                visiontest::management::Mode::Standalone,
+            ) {
                 Ok(mut output) => {
                     output.push('\n');
                     standalone_output_code(&output, action)
@@ -553,12 +565,15 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
             Ok(0)
         }
         _ => {
+            let show_progress = route == Route::StartServer
+                && io::stderr().is_terminal()
+                && env::var_os("TERM").is_none_or(|term| term != "dumb");
             let request = execution_request(arguments)?;
             let connection = connect(start()?, true)?;
             if stdin_flow {
                 connection.execute_stdin_flow(request)
             } else {
-                connection.execute(request, false)
+                connection.execute(request, show_progress)
             }
         }
     }

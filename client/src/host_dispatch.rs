@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use visiontest::host_cli::{HostCommand, parse_command};
 use visiontest::host_operations::{OperationFailure, execute_operation_if};
 use visiontest::host_process::run_inventory;
+use visiontest::management::{self, Mode, Operation};
+use visiontest::read_operations::Platform;
 use visiontest::target_admission::{AdmissionError, admit_target};
 
 pub struct ExecutionOutput {
@@ -157,6 +159,7 @@ fn dispatch(
         Prepared::Flow(flow, _) => (flow.platform, true),
     };
     let fence = fences.platform(platform);
+    let diagnostics = matches!(&prepared,Prepared::Command(HostCommand::Management{op,..}) if !op.requires_target(platform));
     let admit = |deadline: Option<Instant>| {
         if mutation && fence.load(Ordering::Acquire) {
             return Err(OperationFailure {
@@ -164,52 +167,82 @@ fn dispatch(
                 code: 1, http_status: None, received_reply: false, uncertain: false,
             });
         }
-        admit_target(platform, cwd, &environment, &routing, |program, args| {
-            let output = run_inventory(
-                program,
-                args,
-                cwd,
-                &environment,
-                deadline.map_or_else(
-                    || Instant::now() + Duration::from_secs(5),
-                    |end| end.min(Instant::now() + Duration::from_secs(5)),
-                ),
-                cancelled,
-            )
-            .map_err(|error| AdmissionError::Rejected(error.to_string()))?;
-            if !output.status.success() {
-                return Err(AdmissionError::Rejected(format!(
-                    "Daemon target inventory failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                )));
+        management::check_config(cwd, &environment);
+        let admission = if diagnostics {
+            match platform {
+                Platform::Android => {
+                    visiontest::target_admission::check_adb_routing(&environment, &routing)
+                        .map(|_| None)
+                }
+                Platform::Ios => Ok(None),
             }
-            Ok(String::from_utf8_lossy(&output.stdout).into())
-        })
-        .map_err(|error| OperationFailure {
-            code: error.exit_code(),
-            http_status: None,
-            received_reply: false,
-            uncertain: false,
-            message: error.to_string(),
-        })
-        .map(|_| ())
+        } else {
+            admit_target(platform, cwd, &environment, &routing, |program, args| {
+                let output = run_inventory(
+                    program,
+                    args,
+                    cwd,
+                    &environment,
+                    deadline.map_or_else(
+                        || Instant::now() + Duration::from_secs(5),
+                        |end| end.min(Instant::now() + Duration::from_secs(5)),
+                    ),
+                    cancelled,
+                )
+                .map_err(|error| AdmissionError::Rejected(error.to_string()))?;
+                if !output.status.success() {
+                    return Err(AdmissionError::Rejected(format!(
+                        "Daemon target inventory failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )));
+                }
+                Ok(String::from_utf8_lossy(&output.stdout).into())
+            })
+            .map(Some)
+        };
+        admission
+            .inspect(|target| {
+                if let Some(target) = target {
+                    management::admit(platform, target)
+                }
+            })
+            .inspect_err(|_| management::cleanup())
+            .map_err(|error| OperationFailure {
+                code: error.exit_code(),
+                http_status: None,
+                received_reply: false,
+                uncertain: false,
+                message: error.to_string(),
+            })
     };
     Ok(match prepared {
         Prepared::Flow(flow, deadline) => flow.run(
             cancelled,
             deadline,
-            || admit(Some(deadline)),
+            || admit(Some(deadline)).map(|_| ()),
             &|| request.can_send(),
-            || fence.store(true, Ordering::Release),
+            || {
+                management::cleanup();
+                fence.store(true, Ordering::Release);
+            },
         ),
         Prepared::Command(command) => {
-            admit(None)?;
-            let stdout = run_operation(command, cwd, cancelled, || request.can_send())
-                .inspect_err(|error| {
-                    if error.uncertain {
-                        fence.store(true, Ordering::Release);
-                    }
-                })?;
+            let target = admit(None)?;
+            let stdout = run_operation(
+                command,
+                cwd,
+                cancelled,
+                || request.can_send(),
+                &environment,
+                target.as_deref(),
+                Mode::Daemon,
+            )
+            .inspect_err(|error| {
+                if error.uncertain {
+                    management::cleanup();
+                    fence.store(true, Ordering::Release);
+                }
+            })?;
             ExecutionOutput {
                 streams: command_output(stdout, mutation, crate::protocol::OUTPUT),
                 received_reply: mutation,
@@ -223,8 +256,23 @@ pub fn run_operation(
     cwd: &Path,
     cancelled: &AtomicBool,
     can_send: impl Fn() -> bool,
+    environment: &BTreeMap<String, String>,
+    target: Option<&str>,
+    mode: Mode,
 ) -> Result<String, OperationFailure> {
     let budget = if matches!(
+        command,
+        HostCommand::Management {
+            op: Operation::Start
+                | Operation::Install
+                | Operation::List
+                | Operation::Info(_)
+                | Operation::Launch(_),
+            ..
+        }
+    ) {
+        200
+    } else if matches!(
         command,
         HostCommand::Action {
             action: visiontest::actions::Action::Element(_),
@@ -235,14 +283,17 @@ pub fn run_operation(
     } else {
         35
     };
-    execute_operation_if(
-        command,
+    let ctx = management::Context {
+        platform: command.platform(),
         cwd,
-        Instant::now() + Duration::from_secs(budget),
+        environment,
+        target,
+        mode,
+        deadline: Instant::now() + Duration::from_secs(budget),
         cancelled,
-        can_send,
-    )
-    .map_err(|mut error| {
+        can_send: &can_send,
+    };
+    execute_operation_if(command, &ctx).map_err(|mut error| {
         if error.code == 3 {
             error.message =
                 "Automation server is not running. Run 'start_automation_server' first.".into();

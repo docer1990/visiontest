@@ -36,7 +36,11 @@ defines the shipped tool set. These are the comparison inventories for the port.
 | `dismiss_keyboard`, `handle_alert` | iOS, CLI text and JSON, MCP, and flows | Wire fixtures verify app scoping and alert parameters |
 | `flow` | Daemon and standalone execution of the ported actions, with `--step`, `--file`, and `--stdin`, per-step and total deadlines, and text or JSON reports | Wire fixtures verify demand-driven stdin, full preflight, and a controlled disconnect after the first POST |
 | `tap_on_element`, `input_text`, `long_press`, `double_tap`, `swipe_on_element` | Android and iOS, daemon and standalone CLI text and JSON, ten MCP tools and flow steps | Fixtures verify targeting, validation, confirmed failures and no replay after disconnection or cancellation |
-| Remaining device CLI commands and MCP tools | Kotlin distribution | Port and verify against the contract inventories above |
+| `available_device`, `list_apps`, `info_app` | Android and iOS, daemon and standalone CLI text and JSON, six MCP tools | First-device diagnostics, app identifiers, device properties, app lists, package details and simulator containers |
+| `launch_app` | Both CLI modes and both MCP tools, text only | Fixtures check the admitted target, preflight, one launch and uncertainty after a signal |
+| `install_automation_server` | Android CLI and MCP, text only | APK discovery, ordered installation, missing pairs, iOS exit 5 |
+| `start_automation_server`, `stop_automation_server`, `automation_server_status` | Both CLI modes and six MCP tools, text only | Health checks, ADB forwarding and cleanup, Xcode bundle fallback, owned child disposal and disconnected diagnostics |
+| Remaining parity work | Complete flows, artifacts, tracing and argument files | The 52 MCP names are registered. Real-device and release checks remain open. |
 | Installer and release | Kotlin distribution | Java-free install and upgrade checks remain open |
 
 ## Experimental host flow and dispatch safeguards
@@ -189,3 +193,24 @@ and [action output](2026-10-22-action-json-design.md). No mobile RPC changes.
 - Preserve Kotlin tap presentation separately from structured and flow results.
   Verify all five commands and ten MCP tools with Rust tests and Java-free
   Android and iOS wire fixtures, including failure and cancellation paths.
+
+## Devices, apps and server lifecycle (issue #92, step 3)
+
+Daemon CLI, standalone CLI and MCP share host operations for these commands.
+They use the caller's working directory and environment. Validate package names,
+bundle IDs and platform restrictions before discovery. App operations use ADB
+or simctl directly and do not require a running automation server.
+
+Keep [target admission](2026-10-26-persistent-cli-daemon-design.md) unchanged
+until #42 defines explicit device selection. Diagnostics select the first usable
+device or probe health. A daemon mutation must use the admitted target. If a
+launched command loses its result, report uncertainty and fence further
+mutations on that platform. Never replay it.
+
+Follow [artifact discovery](artifact-discovery.md) and
+[server lifecycle](server-lifecycle.md). Use the Rust executable directory for
+co-located artifacts in development mode. Android installs the main APK before
+the test APK. iOS prefers a prebuilt test bundle and can fall back to source
+after an early exit. Stop only the retained startup child. The daemon can
+stop that child after simulator disconnection. Closing the daemon or MCP
+session releases it. Standalone commands have separate process lifetimes.

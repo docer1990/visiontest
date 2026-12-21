@@ -54,7 +54,7 @@ the linked design, element-waits.md and the compact inspection contract.
 
 **Review:** checkpoint
 
-- [ ] In `client/src/inspection.rs`, `compact.rs`, `lib.rs`, `host_cli.rs`,
+- [x] In `client/src/inspection.rs`, `compact.rs`, `lib.rs`, `host_cli.rs`,
   `host_operations.rs` and `main.rs`, implement the three CLI commands, local
   help and a reusable inspection constructor for MCP. Validate the complete
   native result for JSON, preserve raw output and distinguish returned errors.
@@ -68,7 +68,7 @@ the linked design, element-waits.md and the compact inspection contract.
 
 **Review:** checkpoint
 
-- [ ] In `client/src/host_mcp.rs`, add the eight Android/iOS tools, matching
+- [x] In `client/src/host_mcp.rs`, add the eight Android/iOS tools, matching
   Kotlin descriptions, schemas, timeouts and results. Test inventory, bad
   inputs before queueing, raw appearance and descriptive disappearance.
   Run `cargo test -q --locked --manifest-path client/Cargo.toml host_mcp`
@@ -78,7 +78,7 @@ the linked design, element-waits.md and the compact inspection contract.
 
 **Review:** checkpoint
 
-- [ ] Extend `client/rust-host-smoke.py` for both platforms, daemon, standalone
+- [x] Extend `client/rust-host-smoke.py` for both platforms, daemon, standalone
   and MCP. Exercise filters, polling transitions, protocol errors, timeout,
   cancellation and invalid input without dispatch. Update CONTRIBUTING.md
   and the Rust host design parity table. Run `cargo build --locked --manifest-path client/Cargo.toml`

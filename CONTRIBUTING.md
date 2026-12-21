@@ -20,8 +20,15 @@ The build pairs the Rust executable with that exact Kotlin JAR. Rebuild the exec
 
 Build with `cargo build --locked --manifest-path client/Cargo.toml` and run the
 fixture smoke test with `python3 client/rust-host-smoke.py client/target/debug/visiontest`.
-The smoke test requires free local ports 9008 and 9009. It exercises CLI daemon
-dispatch and MCP stdio for Android and iOS wire fixtures without Java.
+The smoke test requires free local ports 9008 and 9009. It exercises daemon
+and standalone CLI commands and MCP stdio against Android and iOS wire
+fixtures without Java.
+
+Both platforms support `find_element`, `get_interactive_elements` and
+`wait_for_element` outside flows. Use `--compact` for host-side filtering
+by type and region, and `wait_for_element --gone` to wait for disappearance.
+MCP exposes separate `wait_for_element` and `wait_until_gone` tools.
+The iOS tools use the `ios_` prefix and accept an optional `bundleId`.
 
 For manual development, set `VISIONTEST_EXPERIMENTAL_RUST_HOST=1` and set
 `VISIONTEST_DAEMON_DIR` to an isolated absolute path. Start the native automation

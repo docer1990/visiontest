@@ -12,7 +12,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
 
 MUTATIONS = {
@@ -43,6 +43,7 @@ class Backend(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert self.path == "/health"
+        self.server.health_checks += 1
         if self.hold_response("health"):
             return
         if len(self.server.actions) >= self.server.pause_after:
@@ -64,6 +65,14 @@ class Backend(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         method = request["method"]
+        if method in ("ui.findElement", "ui.getInteractiveElements"):
+            self.server.inspections.append((method, request["params"]))
+            replies = self.server.inspection_replies
+            reply = replies.pop(0) if len(replies) > 1 else replies[0]
+            self.send_json({"jsonrpc": "2.0", "id": request["id"], **reply})
+            if len(self.server.inspections) == 2:
+                self.server.second_poll.set()
+            return
         if method in MUTATIONS:
             self.server.actions.append((method, request["params"]))
             if self.hold_response("action"):
@@ -110,6 +119,143 @@ class Backend(http.server.BaseHTTPRequestHandler):
 def fixture_executable(path, body):
     path.write_text("#!/bin/sh\n" + body)
     path.chmod(0o700)
+
+
+@contextmanager
+def expect_inspection(server, method, params, *replies):
+    before = server.health_checks
+    server.inspections.clear()
+    server.second_poll.clear()
+    server.inspection_replies = list(replies)
+    yield
+    assert server.health_checks == before + 1, server.health_checks - before
+    assert server.inspections == [(method, params)] * len(replies), server.inspections
+
+
+def tool_call(request_id, name, arguments):
+    return (json.dumps({
+        "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    }) + "\n").encode()
+
+
+def check_inspection(cli, platform, server):
+    ios = platform == "ios"
+    scope = {"bundleId": "example.app"} if ios else {}
+    options = ("-p", platform) + (("--bundle-id", "example.app") if ios else ())
+    selector = {"resourceId": "save", **scope}
+    find = "ui.findElement"
+    interactive = "ui.getInteractiveElements"
+    present = {"result": {"found": True, "text": "Save", "extra": 7}}
+    raw = {"jsonrpc": "2.0", "id": 1, **present}
+    absent = {"result": {"found": False}}
+    error = {"error": {"code": -32000, "message": "Lookup failed"}}
+    geometry = {"bounds": "[0,0][10,10]", "centerX": 5, "centerY": 5}
+    elements = [
+        {"className": "Button", "resourceId": "save", "isEnabled": False, **geometry},
+        {"className": "Button", "resourceId": "save", "centerX": 10, "centerY": 5},
+        {"className": "Label", **geometry},
+    ]
+    full = {"result": {"success": True, "count": 3, "elements": elements}}
+    compact = {
+        "success": True, "format": "compact-v1", "count": 1, "observedCount": 3,
+        "elements": [{
+            "selector": {"resourceId": "save"}, "selectorMatches": 2,
+            "type": "Button", "enabled": False, **geometry,
+        }],
+    }
+
+    def mcp(name, args):
+        payload = tool_call(1, ("ios_" if ios else "") + name, args)
+        result = cli("serve", input_data=payload)
+        assert result.returncode == 0, result
+        return json.loads(result.stdout)["result"]["content"][0]["text"]
+
+    before = server.health_checks
+    server.inspections.clear()
+    for mode in ((), ("--standalone",)):
+        for args in [
+            ("find_element",),
+            ("wait_for_element", "--text", "Save", "--timeout", "0"),
+            ("get_interactive_elements", "--region", "0,0,10,10"),
+        ]:
+            invalid = cli(*mode, *args, *options)
+            assert invalid.returncode == 2 and not invalid.stdout, invalid
+    assert "ERR_INVALID_ARG" in mcp("find_element", scope)
+    assert "ERR_INVALID_ARG" in mcp("wait_for_element", {**selector, "timeoutMs": 30001})
+    assert "ERR_INVALID_ARG" in mcp("get_interactive_elements", {"type": "Button"})
+    assert server.health_checks == before and not server.inspections
+
+    for mode in ((), ("--standalone",)):
+        wait = (*mode, "wait_for_element", *options, "--resource-id", "save")
+        with expect_inspection(server, find, selector, present):
+            result = cli(*mode, "find_element", *options, "--resource-id", "save")
+            assert result.returncode == 0 and json.loads(result.stdout) == raw, result
+        for reply, expected in [(present, present["result"]), (error, error)]:
+            with expect_inspection(server, find, selector, reply):
+                result = cli(*mode, "find_element", *options, "--resource-id", "save", "--json")
+                assert result.returncode == 0 and json.loads(result.stdout) == expected, result
+        with expect_inspection(server, interactive, scope, full):
+            result = cli(*mode, "get_interactive_elements", *options, "--json")
+            assert result.returncode == 0 and json.loads(result.stdout) == full["result"], result
+        with expect_inspection(server, interactive, {**scope, "includeDisabled": True}, full):
+            result = cli(*mode, "get_interactive_elements", *options, "--include-disabled",
+                         "--compact", "--type", "Button", "--region", "0,0,10,10", "--include-bounds")
+            assert result.returncode == 0 and json.loads(result.stdout) == compact, result
+        with expect_inspection(server, find, selector, absent, present):
+            result = cli(*wait)
+            assert result.returncode == 0 and result.stdout == b"Element appeared.\n", result
+        with expect_inspection(server, find, selector, present, absent):
+            result = cli(*wait, "--gone", "--json")
+            assert result.returncode == 0 and json.loads(result.stdout) == {
+                "found": False, "condition": "gone", "satisfied": True,
+            }, result
+        with expect_inspection(server, find, selector, error):
+            result = cli(*wait, "--gone")
+            assert result.returncode == 1 and not result.stdout and b"Lookup failed" in result.stderr, result
+        with expect_inspection(server, find, selector, absent):
+            result = cli(*wait, "--timeout", "300")
+            assert result.returncode == 1 and not result.stdout, result
+            assert b"not found" in result.stderr and b"waited up to 300ms" in result.stderr, result
+
+    with expect_inspection(server, find, selector, present):
+        assert json.loads(mcp("find_element", selector)) == raw
+    with expect_inspection(server, interactive, {**scope, "includeDisabled": True}, full):
+        assert json.loads(mcp("get_interactive_elements", {
+            **scope, "includeDisabled": True, "compact": True,
+            "type": "Button", "region": "0,0,10,10", "includeBounds": True,
+        })) == compact
+    with expect_inspection(server, find, selector, absent, present):
+        assert json.loads(mcp("wait_for_element", selector)) == raw
+    with expect_inspection(server, find, selector, present, absent):
+        description = "resourceId='save'" + (", bundleId='example.app'" if ios else "")
+        assert mcp("wait_until_gone", selector) == f"Element is no longer present ({description})."
+    with expect_inspection(server, find, selector, present, {"result": {"found": "false"}}):
+        message = mcp("wait_until_gone", selector)
+        assert "ERR_CMD_FAILED" in message and "boolean 'found'" in message, message
+    with expect_inspection(server, find, selector, present):
+        message = mcp("wait_until_gone", {**selector, "timeoutMs": 300})
+        assert "ERR_TIMEOUT" in message and "still present" in message, message
+
+
+def check_wait_cancellation(binary, env, root, platform, server):
+    absent = {"result": {"found": False}}
+    selector = {"text": "Missing"}
+    name = "ios_wait_for_element" if platform == "ios" else "wait_for_element"
+    with expect_inspection(server, "ui.findElement", selector, absent, absent), subprocess.Popen(
+        [binary, "serve"], env=env, cwd=root, stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as client:
+        try:
+            client.stdin.write(tool_call(1, name, selector))
+            client.stdin.flush()
+            assert server.second_poll.wait(timeout=5), "wait did not poll twice"
+            cancel = b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}\n'
+            output, errors = client.communicate(cancel, timeout=3)
+            assert client.returncode == 0 and not output, (output, errors)
+        finally:
+            if client.poll() is None:
+                client.kill()
 
 
 def check_step_timeouts(cli, ios):
@@ -247,6 +393,10 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         for port in (9008, 9009):
             server = stack.enter_context(http.server.ThreadingHTTPServer(("127.0.0.1", port), Backend))
             servers[port] = server
+            server.health_checks = 0
+            server.inspections = []
+            server.inspection_replies = [{"result": {"found": False}}]
+            server.second_poll = threading.Event()
             server.hierarchy_requests = []
             server.hierarchy = "<hierarchy/>"
             server.actions = []
@@ -295,7 +445,8 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         assert mcp.returncode == 0, mcp
         responses = {message["id"]: message for message in map(json.loads, mcp.stdout.splitlines())}
         assert responses[1]["result"]["serverInfo"]["name"] == "vision-test", responses
-        assert len(responses[2]["result"]["tools"]) == 19, responses
+        tools = responses[2]["result"]["tools"]
+        assert len(tools) == 27, [tool["name"] for tool in tools]
         for request_id in (5, 6):
             assert json.loads(responses[request_id]["result"]["content"][0]["text"])["result"]["hierarchy"] == "<hierarchy/>"
         assert responses[7]["result"]["content"][0]["text"] == (
@@ -325,6 +476,9 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
 
         android = servers[9008]
         ios = servers[9009]
+        for platform, backend in (("android", android), ("ios", ios)):
+            check_inspection(cli, platform, backend)
+            check_wait_cancellation(binary, env, root, platform, backend)
         timeout_env = dict(env, VISIONTEST_DAEMON_DIR=str(root / "timeout-daemon"))
 
         def timeout_cli(*args):

@@ -1,3 +1,4 @@
+use crate::actions::has_reserved_number_key;
 use crate::compact::Compact;
 use crate::read_operations::{Platform, RpcOutcome, parse_automation_response};
 use anyhow::{Context, Result, bail, ensure};
@@ -98,6 +99,14 @@ fn integer(value: &Value) -> Option<i32> {
     i32::try_from(value.as_i64()?).ok()
 }
 
+fn parse_inspection_response(response: &[u8]) -> Result<RpcOutcome> {
+    ensure!(
+        !has_reserved_number_key(response),
+        "Reserved JSON number key"
+    );
+    parse_automation_response(response)
+}
+
 impl Inspection {
     pub(crate) fn new(
         platform: Platform,
@@ -190,15 +199,22 @@ impl Inspection {
     }
 
     pub(crate) fn match_wait(&self, response: &[u8], gone: bool) -> Result<Option<String>> {
-        let mut result = match parse_automation_response(response)? {
+        let mut result = match parse_inspection_response(response)? {
             RpcOutcome::Error(error) => bail!("Automation server returned an error: {error}"),
             RpcOutcome::Result(result) => result,
         };
         let found = result["found"].as_bool().with_context(|| {
-            format!(
-                "findElement response has no boolean 'found' field: {}",
-                String::from_utf8_lossy(response)
-            )
+            let prefix = &response[..response.len().min(4096)];
+            let text = prefix
+                .utf8_chunks()
+                .next()
+                .map_or("", |chunk| chunk.valid());
+            let suffix = if text.len() < response.len() {
+                "…"
+            } else {
+                ""
+            };
+            format!("findElement response has no boolean 'found' field: {text}{suffix}")
         })?;
         if found == gone {
             return Ok(None);
@@ -232,7 +248,7 @@ impl Inspection {
         {
             return Ok(String::from_utf8_lossy(response).into());
         }
-        let result = match parse_automation_response(response)? {
+        let result = match parse_inspection_response(response)? {
             RpcOutcome::Error(error) => return Ok(json!({"error":error}).to_string()),
             RpcOutcome::Result(result) => result,
         };

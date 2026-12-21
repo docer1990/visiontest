@@ -274,6 +274,57 @@ fn inspection_preserves_raw_or_validates_unwrapped_native_results() {
 }
 
 #[test]
+fn inspection_rejects_reserved_number_keys_only_when_decoding_responses() {
+    let elements = ["get_interactive_elements", "-p", "ios", "--json"];
+    let compact = ["get_interactive_elements", "-p", "ios", "--compact"];
+    let find = ["find_element", "-p", "android", "--text=x", "--json"];
+    let wait = ["wait_for_element", "-p", "android", "--text=x", "--gone"];
+    let rpc_error = r#"{"error":{"code":{"$serde_json::private::Number":"1"},"message":"bad"}}"#;
+    for (args, raw) in [
+        (
+            &elements[..],
+            r#"{"result":{"success":true,"count":{"$serde_json::private::Number":"1"},"elements":[]}}"#,
+        ),
+        (
+            &compact,
+            r#"{"result":{"success":true,"count":1,"elements":[{"centerX":{"\u0024serde_json::private::Number":"1"}}]}}"#,
+        ),
+        (&find, rpc_error),
+        (
+            &wait,
+            r#"{"result":{"found":false,"extra":{"\u0024serde_json::private::Number":"1"}}}"#,
+        ),
+    ] {
+        assert!(render(args, raw).is_err(), "{raw}");
+    }
+    assert_eq!(render(&find[..4], rpc_error).unwrap(), rpc_error);
+    assert_eq!(
+        render(
+            &find,
+            r#"{"result":{"found":true,"text":"$serde_json::private::Number"}}"#
+        )
+        .unwrap(),
+        r#"{"found":true,"text":"$serde_json::private::Number"}"#
+    );
+}
+
+#[test]
+fn malformed_wait_found_diagnostic_limits_the_response_at_a_utf8_boundary() {
+    let wait = ["wait_for_element", "-p", "android", "--text=x"];
+    let prefix = "findElement response has no boolean 'found' field: ";
+    let short = r#"{"result":{"found":"yes"}}"#;
+    assert_eq!(
+        render(&wait, short).unwrap_err().to_string(),
+        format!("{prefix}{short}")
+    );
+    let mut excerpt = String::from(r#"{"result":{"found":null,"text":""#);
+    excerpt.push_str(&"a".repeat(4095 - excerpt.len()));
+    let long = format!("{excerpt}🙂tail\"}}}}");
+    let error = render(&wait, &long).unwrap_err().to_string();
+    assert_eq!(error, format!("{prefix}{excerpt}…"));
+}
+
+#[test]
 fn compact_options_are_host_only_and_require_valid_region_and_type() {
     let get = ["get_interactive_elements", "-p", "android"];
     for invalid in [

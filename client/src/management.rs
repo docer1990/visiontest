@@ -66,6 +66,14 @@ fn failure(message: impl Into<String>) -> OperationFailure {
     }
 }
 
+fn uncertain(mut error: OperationFailure) -> OperationFailure {
+    error.uncertain = true;
+    error
+        .message
+        .push_str("; action outcome is uncertain, do not replay");
+    error
+}
+
 fn no_device(message: impl Into<String>) -> OperationFailure {
     OperationFailure {
         code: 4,
@@ -263,10 +271,7 @@ impl Context<'_> {
             .min(Instant::now() + Duration::from_secs(timeout));
         let output = collect_output(&mut child, deadline, self.cancelled).map_err(|e| {
             if mutation {
-                OperationFailure {
-                    uncertain: true,
-                    ..failure(format!("{e}; action outcome is uncertain, do not replay"))
-                }
+                uncertain(failure(e.to_string()))
             } else {
                 failure(e.to_string())
             }
@@ -276,17 +281,8 @@ impl Context<'_> {
             return Ok(stdout);
         }
         if output.status.code().is_none() {
-            return Err(OperationFailure {
-                uncertain: mutation,
-                ..failure(if mutation {
-                    format!(
-                        "Command terminated by {}; action outcome is uncertain, do not replay",
-                        output.status
-                    )
-                } else {
-                    format!("Command terminated by {}", output.status)
-                })
-            });
+            let error = failure(format!("Command terminated by {}", output.status));
+            return Err(if mutation { uncertain(error) } else { error });
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         Err(OperationFailure {

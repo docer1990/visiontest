@@ -815,10 +815,11 @@ Options:
   Get interactive UI elements
 
 iOS app scope:
-  --bundle-id=<text>  Target app bundle ID on iOS; omit only for Springboard
+  --bundle-id=<text>  Inspect this app (default: foreground app, then SpringBoard)
 
 Compact inspection:
-  --compact         Return compact-v1 JSON
+  --compact         Return compact-v1 JSON with selectors instead of native fields
+                    and omit geometry unless --include-bounds is set
   --type=<text>     Exact native class name; requires --compact
   --region=<text>   Center region x,y,width,height in native units; requires
                     --compact
@@ -827,7 +828,7 @@ Compact inspection:
 Options:
   -p, --platform=(android|ios)  Target platform: android or ios
   --include-disabled            Include disabled elements
-  --json                        Print a structured JSON object
+  --json                        Print full native fields unless --compact is set
   -h, --help                    Show this message and exit
 "
         }

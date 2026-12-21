@@ -403,7 +403,7 @@ class IOSAutomationToolRegistrar internal constructor(
                 Inspect native UI candidates. The automation server must be running.
                 Set compact for compact-v1 JSON; type, region and includeBounds require compact.
                 Region uses screen points and matches centers in a half-open rectangle.
-                Provide bundleId for app content; omit for Springboard.
+                Defaults to the foreground app, then SpringBoard. Set bundleId to select an app.
                 Selectors describe observed elements; actions resolve targets again.
                 Prefer ios_tap_on_element with a stable selector. Use coordinates only when
                 coordinates are the intended target.

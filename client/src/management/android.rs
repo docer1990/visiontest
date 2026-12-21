@@ -1,4 +1,4 @@
-use super::{Context, Operation, Result, failure};
+use super::{Context, Operation, Result, failure, uncertain};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -161,8 +161,8 @@ fn start(
     adb(ctx, device, &["forward", ENDPOINT, ENDPOINT])?;
     ensure_instrumentation(ctx, device)?;
     for _ in 0..10 {
-        ctx.sleep(POLL)?;
-        if probe()? {
+        ctx.sleep(POLL).map_err(uncertain)?;
+        if probe().map_err(uncertain)? {
             return Ok(format!(
                 "Automation server started successfully on device {device}. Server is listening on localhost:9008"
             ));
@@ -405,6 +405,48 @@ mod tests {
             assert_eq!(
                 result,
                 "Automation server stopped successfully. Port forwarding for tcp:9008 removed. Use 'start_automation_server' to start it again."
+            );
+        });
+    }
+
+    #[test]
+    fn interrupted_startup_poll_is_uncertain_after_instrumentation() {
+        with_adb("exit 0", |ctx| {
+            let mut initial = true;
+            let error = start(ctx, "probe-cancel", || {
+                if !initial {
+                    ctx.cancelled
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                initial = false;
+                ctx.check()?;
+                Ok(false)
+            })
+            .unwrap_err();
+            assert!(
+                error.uncertain && error.message.contains("do not replay"),
+                "{error:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn interrupted_startup_sleep_is_uncertain_after_instrumentation() {
+        with_adb("exit 0", |ctx| {
+            let calls = ctx.cwd.join("calls");
+            let connected = || {
+                !fs::read_to_string(&calls)
+                    .unwrap_or_default()
+                    .contains("am instrument")
+            };
+            let local = Context {
+                can_send: &connected,
+                ..*ctx
+            };
+            let error = start(&local, "sleep-cancel", || Ok(false)).unwrap_err();
+            assert!(
+                error.uncertain && error.message.contains("do not replay"),
+                "{error:?}"
             );
         });
     }

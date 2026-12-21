@@ -1,9 +1,8 @@
-use super::{Context, Operation, Result, failure};
+use super::{Context, Operation, Result, failure, uncertain};
 use crate::host_process::normalize;
 use crate::read_operations::Platform;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::{LazyLock, Mutex};
@@ -180,25 +179,27 @@ fn launch(
         let child = owned.insert(child);
         let polls = if prebuilt { 30 } else { 60 };
         for _ in 0..polls {
-            ctx.sleep(Duration::from_secs(2))?;
+            ctx.sleep(Duration::from_secs(2)).map_err(uncertain)?;
             if let Some(status) = child
                 .try_wait()
-                .map_err(|error| failure(error.to_string()))?
+                .map_err(|error| uncertain(failure(error.to_string())))?
             {
                 *owned = None;
+                let Some(code) = status.code() else {
+                    return Err(uncertain(failure(format!(
+                        "xcodebuild ({label}) terminated by {status}"
+                    ))));
+                };
                 if attempts.peek().is_some() {
                     continue 'launch;
                 }
-                let code = status
-                    .code()
-                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
                 return Ok(format!(
                     "xcodebuild ({label}) exited with code {code} before the server started. Run manually to see errors:\n{}",
                     manual_command(&command)
                 ));
             }
             let healthy = ctx.healthy();
-            ctx.check()?;
+            ctx.check().map_err(uncertain)?;
             if healthy {
                 return Ok(format!(
                     "iOS automation server started successfully ({label}). Server is listening on localhost:9009"
@@ -297,6 +298,43 @@ mod tests {
             warn: &|_| {},
             can_send: &|| true,
             mode: super::super::Mode::Daemon,
+        }
+    }
+
+    #[test]
+    fn interrupted_startup_does_not_retry_xcodebuild() {
+        for script in ["kill -TERM $$", "exec /bin/sleep 10"] {
+            let cwd =
+                std::env::temp_dir().join(format!("visiontest-xcode-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&cwd).unwrap();
+            let executable = cwd.join("xcodebuild");
+            fs::write(
+                &executable,
+                format!("#!/bin/sh\necho $1 >> attempts\n{script}\n"),
+            )
+            .unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            let env = [("PATH".into(), cwd.display().to_string())].into();
+            let mut ctx = context(&cwd, &env);
+            let connected = || !script.contains("sleep") || !cwd.join("attempts").exists();
+            ctx.can_send = &connected;
+            let mut owned = None;
+            let result = launch(
+                &ctx,
+                &mut owned,
+                "Phone",
+                Some(Path::new("A.xctestrun")),
+                Some(Path::new("A.xcodeproj")),
+            );
+            stop(&mut owned).unwrap();
+            let attempts = fs::read_to_string(cwd.join("attempts")).unwrap();
+            fs::remove_dir_all(cwd).unwrap();
+            assert_eq!(attempts, "test-without-building\n");
+            let error = result.unwrap_err();
+            assert!(
+                error.uncertain && error.message.contains("do not replay"),
+                "{error:?}"
+            );
         }
     }
 

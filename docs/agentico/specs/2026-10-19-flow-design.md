@@ -63,8 +63,8 @@ Screenshot and hierarchy artifacts have absolute host paths. No image base64 is
 included. Interactive elements use the validated inspection schema. Each observation
 reports its own status, result and error. The outer iOS `--bundle-id` scopes
 hierarchy and element observations, including evidence, through existing registrar
-arguments. It does not supply step scope. Without it, queries retain the existing
-SpringBoard default. Android rejects this flag during preflight. Preflight errors write only stderr.
+arguments. It does not supply step scope. Without it, hierarchy targets SpringBoard and
+interactive elements use the foreground app when available. Android rejects this flag during preflight. Preflight errors write only stderr.
 Once execution starts, JSON mode writes exactly one complete report object and a
 newline, even on failure. Diagnostics go to stderr. The report includes schema
 version, platform, overall success and exit code, steps, failed-step id, skipped

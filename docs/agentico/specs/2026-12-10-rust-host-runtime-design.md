@@ -45,6 +45,8 @@ defines the shipped tool set. These are the comparison inventories for the port.
 
 ## Experimental host flow and dispatch safeguards
 
+- Root `--help` and `-h` group commands by task and show one command with
+  a short description per line.
 - Handle command help and validate arguments, including inline flow steps
   and daemon subcommands, before opening the executable or initializing the
   daemon runtime. An invalid daemon directory must not override local help
@@ -174,6 +176,10 @@ Keep mobile RPCs unchanged. Flow integration belongs to step 4.
 - `get_interactive_elements` uses `ui.getInteractiveElements`. Apply
   [compact-v1](2026-10-20-compact-inspection-design.md) on the host per TD-017.
   Validate all entries and count duplicate selectors before filtering.
+  On iOS, the native server honors an explicit bundle ID first. Otherwise it
+  uses the discovered foreground app, a cached foreground app, then SpringBoard.
+  This applies to interactive elements only. The request and response schemas
+  stay unchanged, including omission of `bundleId` for an unscoped request.
 - [Element waits](element-waits.md) poll on the host per TD-006. Check health
   once. Bound each poll and interruptible delay by cancellation and the deadline.
   CLI uses `--gone` and [symmetric output](2026-10-22-wait-output-design.md).
@@ -212,7 +218,10 @@ Keep [target admission](2026-10-26-persistent-cli-daemon-design.md) unchanged
 until #42 defines explicit device selection. Diagnostics select the first usable
 device or probe health. A daemon mutation must use the admitted target. If a
 launched command loses its result, report uncertainty and fence further
-mutations on that platform. Never replay it.
+mutations on that platform. Never replay it. Check client connectivity after
+inventory and before changing retained session state, including cleanup on
+admission failure. Cancellation or deadline expiry during startup polling
+after launching instrumentation or Xcode leaves the outcome uncertain.
 
 Follow [artifact discovery](artifact-discovery.md) and
 [server lifecycle](server-lifecycle.md). Use the Rust executable directory for
@@ -224,6 +233,7 @@ instrumentation is still starting must not accumulate ADB processes or
 waiter threads. Closing the host leaves Android instrumentation running.
 
 iOS prefers a prebuilt test bundle and can fall back to source after an
-early exit. Stop only the retained startup child. The daemon can stop that
+early normal exit. Signal termination leaves startup uncertain and must
+never trigger a source retry. Stop only the retained startup child. The daemon can stop that
 child after simulator disconnection. Closing the daemon or MCP session
 releases it. Standalone commands have separate process lifetimes.

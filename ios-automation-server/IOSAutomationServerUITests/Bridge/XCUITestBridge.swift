@@ -481,10 +481,10 @@ class XCUITestBridge {
 
     /// Collects interactive elements using snapshot API for speed.
     /// Takes a single snapshot of the entire tree, then filters in-memory.
-    /// - Parameter bundleId: Bundle ID of the app to query. If nil, queries springboard.
+    /// - Parameter bundleId: Bundle ID of the app to query. Defaults to the foreground app, then SpringBoard.
     func getInteractiveElements(includeDisabled: Bool = false, bundleId: String? = nil) -> InteractiveElementsResult {
         do {
-            let target = queryTarget(bundleId: bundleId)
+            let target = interactionTarget(bundleId: bundleId)
             let snapshot = try target.snapshot()
             var elements: [InteractiveElement] = []
             collectInteractiveFromSnapshot(snapshot, elements: &elements, includeDisabled: includeDisabled)

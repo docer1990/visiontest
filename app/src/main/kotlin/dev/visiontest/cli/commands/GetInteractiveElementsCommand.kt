@@ -23,11 +23,11 @@ class GetInteractiveElementsCommand(
 
     private val platform by platformOption()
     private val includeDisabled by option("--include-disabled", help = "Include disabled elements").flag()
-    private val appScope by IosAppScopeOptions()
+    private val appScope by IosAppScopeOptions("Inspect this app (default: foreground app, then SpringBoard)")
 
     private val compactInspection by CompactInspectionCliOptions()
 
-    private val json by option("--json", help = "Print a structured JSON object").flag()
+    private val json by option("--json", help = "Print full native fields unless --compact is set").flag()
 
     override fun run() = runner {
         val options = compactInspection.options()

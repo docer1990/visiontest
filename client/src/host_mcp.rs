@@ -1147,8 +1147,7 @@ fn interactive_schema(platform: Platform) -> Value {
         "includeDisabled": {"type":"boolean", "description":"Include disabled elements (default false)"}
     });
     if matches!(platform, Platform::Ios) {
-        properties["bundleId"] =
-            json!({"type":"string", "description":"App bundle ID; omit for Springboard"});
+        properties["bundleId"] = json!({"type":"string", "description":"App bundle ID (default: foreground app, then SpringBoard)"});
     }
     json!({"type":"object","properties":properties})
 }
@@ -1306,7 +1305,7 @@ const TOOLS: [Tool; 52] = [
             "Inspect native UI candidates. The automation server must be running.\n",
             "Set compact for compact-v1 JSON; type, region and includeBounds require compact.\n",
             "Region uses screen points and matches centers in a half-open rectangle.\n",
-            "Provide bundleId for app content; omit for Springboard.\n",
+            "Defaults to the foreground app, then SpringBoard. Set bundleId to select an app.\n",
             "Selectors describe observed elements; actions resolve targets again.\n",
             "Prefer ios_tap_on_element with a stable selector. Use coordinates only when\n",
             "coordinates are the intended target.",

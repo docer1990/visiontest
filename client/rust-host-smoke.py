@@ -263,6 +263,17 @@ def check_inspection(cli, platform, server):
         with expect_inspection(server, interactive, scope, full):
             result = cli(*mode, "get_interactive_elements", *options, "--json")
             assert result.returncode == 0 and json.loads(result.stdout) == full["result"], result
+        for flags in [("--compact",), ("--compact", "--json")]:
+            with expect_inspection(server, interactive, scope, full):
+                result = cli(*mode, "get_interactive_elements", *options, *flags)
+                assert result.returncode == 0, result
+                projected = json.loads(result.stdout)
+                assert projected["format"] == "compact-v1"
+                assert projected["count"] == projected["observedCount"] == len(elements)
+                assert projected["elements"][0] == {
+                    "selector": {"resourceId": "save"}, "selectorMatches": 2,
+                    "type": "Button", "enabled": False,
+                }
         with expect_inspection(server, interactive, {**scope, "includeDisabled": True}, full):
             result = cli(*mode, "get_interactive_elements", *options, "--include-disabled",
                          "--compact", "--type", "Button", "--region", "0,0,10,10", "--include-bounds")

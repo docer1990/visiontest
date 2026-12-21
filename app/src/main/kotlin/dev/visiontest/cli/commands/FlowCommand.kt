@@ -46,7 +46,8 @@ internal class FlowCommand(
     Set --platform only on flow. Final observations run after successful steps and use the
     remaining overall budget. No observations are collected unless requested. The outer
     --bundle-id scopes only iOS hierarchy and interactive-element observations and evidence;
-    each step keeps its own scope. Omitted iOS observation scope targets Springboard.
+    each step keeps its own scope. By default, hierarchy targets SpringBoard and interactive
+    elements use the foreground app when available.
     Screenshots always capture the full display. Observation artifacts use flow-artifacts/<invocation>/.
 
     The earliest operation, step, or overall deadline wins. Overall time includes component
@@ -54,7 +55,7 @@ internal class FlowCommand(
     total budget after an action or final-observation failure and preserves its exit code.
 """.trimIndent()) {
     private val platform by platformOption()
-    private val appScope by IosAppScopeOptions()
+    private val appScope by IosAppScopeOptions("Target app for hierarchy and interactive-element observations")
     private val compactInspection by CompactInspectionCliOptions()
     private val observe by option("--observe",
         help = "Final observation: screenshot, hierarchy, interactive-elements").multiple()

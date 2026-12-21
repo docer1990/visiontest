@@ -148,11 +148,11 @@ fn with_warnings(
 
 fn finish_admission(
     admission: Result<Option<String>, AdmissionError>,
-    cancelled: &AtomicBool,
+    request: &Request,
     accepted: impl FnOnce(&Option<String>),
     cleanup: impl FnOnce(),
 ) -> Result<Option<String>, AdmissionError> {
-    if cancelled.load(Ordering::Acquire) {
+    if !request.can_send() {
         return Err(AdmissionError::Rejected("Request cancelled".into()));
     }
     admission.inspect(accepted).inspect_err(|_| cleanup())
@@ -228,7 +228,7 @@ fn dispatch(
         };
         finish_admission(
             admission,
-            cancelled,
+            request,
             |target| {
                 management::check_config(cwd, &environment);
                 if let Some(target) = target {
@@ -361,26 +361,46 @@ fn command_output(stdout: String, action: bool, limit: usize) -> (u8, String, St
 #[cfg(test)]
 mod tests {
     #[test]
+    fn disconnected_admission_skips_session_updates_and_cleanup() {
+        let (request, client) = Request::test_pair();
+        drop(client);
+        assert!(!request.cancelled.load(Ordering::Acquire));
+        for admission in [
+            Ok(Some("A".into())),
+            Err(AdmissionError::Rejected("failed".into())),
+        ] {
+            let result = finish_admission(
+                admission,
+                &request,
+                |_| panic!("updated"),
+                || panic!("cleaned"),
+            );
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
     fn cancelled_admission_skips_session_updates_and_cleanup() {
-        let cancelled = AtomicBool::new(true);
+        let (request, _client) = Request::test_pair();
+        request.cancelled.store(true, Ordering::Release);
         assert!(
             finish_admission(
                 Err(AdmissionError::Rejected("cancelled".into())),
-                &cancelled,
+                &request,
                 |_| panic!(),
                 || panic!()
             )
             .is_err()
         );
         assert!(
-            finish_admission(Ok(Some("A".into())), &cancelled, |_| panic!(), || panic!()).is_err()
+            finish_admission(Ok(Some("A".into())), &request, |_| panic!(), || panic!()).is_err()
         );
-        cancelled.store(false, Ordering::Release);
+        request.cancelled.store(false, Ordering::Release);
         let mut cleaned = false;
         assert!(
             finish_admission(
                 Err(AdmissionError::Rejected("failed".into())),
-                &cancelled,
+                &request,
                 |_| panic!(),
                 || cleaned = true
             )

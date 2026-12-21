@@ -30,7 +30,7 @@ internal fun compactInspectionProperties(ios: Boolean): JsonObject = buildJsonOb
     }
     if (ios) putJsonObject("bundleId") {
         put("type", "string")
-        put("description", "App bundle ID; omit for Springboard")
+        put("description", "App bundle ID (default: foreground app, then SpringBoard)")
     }
 }
 

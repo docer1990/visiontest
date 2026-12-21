@@ -52,8 +52,8 @@ stderr and terminals with `TERM=dumb` receive the usual command output.
 | `input_text` | Both | `text`, `--bundle-id`, `--target-text`, `--target-text-contains`, `--target-resource-id`, `--target-class-name`, `--target-content-description`, `--timeout`, `--json` | Text / JSON |
 | `press_key` | Android | `key`, `--json` | Text / JSON |
 | `clear_text` | Android | `--json` | Text / JSON |
-| `long_press` | Both | `--text`, `--text-contains`, `--resource-id`, `--class-name`, `--content-description`, `--timeout`, `--bundle-id`, `--json` | Text / JSON |
-| `double_tap` | Both | `--text`, `--text-contains`, `--resource-id`, `--class-name`, `--content-description`, `--timeout`, `--bundle-id`, `--json` | Text / JSON |
+| `long_press` | Both | `--x`, `--y`, `--text`, `--text-contains`, `--resource-id`, `--class-name`, `--content-description`, `--timeout`, `--bundle-id`, `--json` | Text / JSON |
+| `double_tap` | Both | `--x`, `--y`, `--text`, `--text-contains`, `--resource-id`, `--class-name`, `--content-description`, `--timeout`, `--bundle-id`, `--json` | Text / JSON |
 | `dismiss_keyboard` | iOS | `--bundle-id`, `--json` | Text / JSON |
 | `handle_alert` | iOS | `action`, `--bundle-id`, `--json`, `--button-label` | Text / JSON |
 | `swipe_direction` | Both | `direction`, `--json`, `--distance`, `--speed` | Text / JSON |

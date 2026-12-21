@@ -35,6 +35,7 @@ defines the shipped tool set. These are the comparison inventories for the port.
 | `press_back`, `clear_text`, `press_key` | Android, CLI text and JSON, MCP, and flows | Wire fixtures verify platform rejection, key validation, and returned failures |
 | `dismiss_keyboard`, `handle_alert` | iOS, CLI text and JSON, MCP, and flows | Wire fixtures verify app scoping and alert parameters |
 | `flow` | Daemon and standalone execution of the ported actions, with `--step`, `--file`, and `--stdin`, per-step and total deadlines, and text or JSON reports | Wire fixtures verify demand-driven stdin, full preflight, and a controlled disconnect after the first POST |
+| `tap_on_element`, `input_text`, `long_press`, `double_tap`, `swipe_on_element` | Android and iOS, daemon and standalone CLI text and JSON, ten MCP tools and flow steps | Fixtures verify targeting, validation, confirmed failures and no replay after disconnection or cancellation |
 | Remaining device CLI commands and MCP tools | Kotlin distribution | Port and verify against the contract inventories above |
 | Installer and release | Kotlin distribution | Java-free install and upgrade checks remain open |
 
@@ -100,7 +101,8 @@ defines the shipped tool set. These are the comparison inventories for the port.
   buffered by the reader. Each reply stays on its own JSON line. Send the
   batch before reading more input. If another slot is needed while all ten
   are occupied, abort the session and cancel queued work.
-  Once admitted, an action gets a fresh ten seconds to execute.
+  Once admitted, element taps, text input, long presses and double taps get
+  45 seconds to execute. Other actions get ten seconds.
 - An uncertain MCP action fences that platform for the remaining session,
   even when cancellation suppresses the reply. Reads and actions on the
   other platform remain available. Cancellation before dispatch does not

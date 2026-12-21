@@ -30,6 +30,14 @@ by type and region, and `wait_for_element --gone` to wait for disappearance.
 MCP exposes separate `wait_for_element` and `wait_until_gone` tools.
 The iOS tools use the `ios_` prefix and accept an optional `bundleId`.
 
+For element actions, use `tap_on_element`, `swipe_on_element`, `long_press`,
+`double_tap` and `input_text` from either CLI mode, MCP or a flow.
+Long presses and double taps accept either selectors or both `--x` and `--y`.
+For input, use `--target-text` or another target selector to focus a field,
+or omit the target to type into the focused field. An empty string is valid.
+Tap, targeted input and selector gestures accept `--timeout` from 1 to 30,000 ms
+(default 10,000). Native servers resolve the target and act in one request.
+
 For manual development, set `VISIONTEST_EXPERIMENTAL_RUST_HOST=1` and set
 `VISIONTEST_DAEMON_DIR` to an isolated absolute path. Start the native automation
 server separately. Run `visiontest --help` for the ported commands
@@ -68,7 +76,8 @@ platform for the rest of the session if an action has an uncertain outcome,
 including cancellation after dispatch. Reads and the other platform remain
 available. Inspect the UI and restart the native backend and MCP session
 before resuming actions. An MCP action can wait up to ten seconds in the
-queue and has ten seconds to execute once it starts. Keep reading MCP
+queue. Once started, element taps, text input, long presses and double taps
+have 45 seconds to execute. Other actions have ten seconds. Keep reading MCP
 stdout while sending requests. The server discards an input line over
 8 MiB and resumes at the next line. Queued actions can expire while output
 is blocked. Each of the ten pending output slots can hold one tool result

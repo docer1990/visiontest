@@ -497,3 +497,233 @@ fn element_help_is_local_and_distinguishes_option_values() {
         }
     }
 }
+
+#[test]
+fn element_actions_build_one_native_request_for_each_target() {
+    use serde_json::json;
+    for platform in ["android", "ios"] {
+        for (args, method, params) in [
+            (
+                &["tap_on_element", "--text=Save"][..],
+                "ui.tapOnElement",
+                json!({"text":"Save","timeoutMs":10000}),
+            ),
+            (
+                &["long_press", "--x", "0", "--y=2147483647"],
+                "ui.longPress",
+                json!({"x":0,"y":2147483647}),
+            ),
+            (
+                &["double_tap", "--class-name=Button", "--timeout=30000"],
+                "ui.doubleTap",
+                json!({"className":"Button","timeoutMs":30000}),
+            ),
+            (&["input_text", ""], "ui.inputText", json!({"text":""})),
+            (
+                &[
+                    "input_text",
+                    " New ",
+                    "--target-text=Old",
+                    "--target-text-contains=o",
+                    "--target-resource-id=id",
+                    "--target-class-name=Field",
+                    "--target-content-description=Name",
+                    "--timeout=1",
+                ],
+                "ui.inputText",
+                json!({"text":" New ","targetText":"Old","targetTextContains":"o","targetResourceId":"id","targetClassName":"Field","targetContentDescription":"Name","timeoutMs":1}),
+            ),
+            (
+                &["swipe_on_element", "left", "--resource-id=card"],
+                "ui.swipeOnElement",
+                json!({"direction":"left","speed":"normal","resourceId":"card"}),
+            ),
+        ] {
+            let cmd = parse(&[args, &["-p", platform, "--json"]].concat()).unwrap();
+            assert!(cmd.is_action());
+            assert_eq!(
+                cmd.request(),
+                json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+            );
+        }
+    }
+    for (args, params) in [
+        (
+            &[
+                "tap_on_element",
+                "--text-contains=Go",
+                "--content-description=Save",
+            ][..],
+            json!({"textContains":"Go","contentDescription":"Save","timeoutMs":10000}),
+        ),
+        (
+            &["long_press", "--text=Go"],
+            json!({"text":"Go","timeoutMs":10000}),
+        ),
+        (
+            &["double_tap", "--resource-id=go"],
+            json!({"resourceId":"go","timeoutMs":10000}),
+        ),
+        (
+            &["input_text", "--target-text=Name", "--", "--help"],
+            json!({"text":"--help","targetText":"Name","timeoutMs":10000}),
+        ),
+        (&["input_text", ""], json!({"text":""})),
+        (
+            &["swipe_on_element", "right", "--text=Go", "--speed=fast"],
+            json!({"text":"Go","direction":"right","speed":"fast"}),
+        ),
+    ] {
+        let mut expected = params;
+        expected["bundleId"] = json!("app");
+        let args = [&args[..1], &["-p", "ios", "--bundle-id=app"], &args[1..]].concat();
+        assert_eq!(parse(&args).unwrap().request()["params"], expected);
+    }
+}
+
+#[test]
+fn element_actions_reject_invalid_targets_before_dispatch() {
+    for name in [
+        "tap_on_element",
+        "long_press",
+        "double_tap",
+        "swipe_on_element",
+        "input_text",
+    ] {
+        let valid = match name {
+            "input_text" => vec![name, "abc", "--target-text=Go"],
+            "swipe_on_element" => vec![name, "up", "--text=Go"],
+            _ => vec![name, "--text=Go"],
+        };
+        for invalid in [
+            &["-p", "android", "--bundle-id=app"][..],
+            &["-p", "ios", "--bundle-id= "],
+            &["-p", "ios", "--timeout=30001"],
+            &["-p", "android", "--timeout=0"],
+            &["-p", "android", "--timeout=1.5"],
+        ] {
+            let error = parse(&[&valid, invalid].concat()).unwrap_err();
+            assert!(
+                error.contains("bundle-id") || error.contains("timeout"),
+                "{name}: {error}"
+            );
+        }
+    }
+    for name in ["long_press", "double_tap"] {
+        for (args, expected) in [
+            (&[][..], "exactly one target"),
+            (&["--x=1"], "Both x and y"),
+            (&["--x=0", "--y=-1"], "nonnegative"),
+            (&["--x=0", "--y=2147483648"], "integer"),
+            (&["--x=0", "--y=1", "--text=Go"], "exactly one target"),
+            (
+                &["--x=0", "--y=1", "--timeout=1"],
+                "only valid with selectors",
+            ),
+            (
+                &["--x=0", "--y=1", "--bundle-id=app"],
+                "only valid with selectors",
+            ),
+            (&["--text= "], "blank"),
+        ] {
+            let error = parse(&[&[name, "-p", "ios"][..], args].concat()).unwrap_err();
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+    }
+    for args in [
+        &["tap_on_element", "--bundle-id=app"][..],
+        &["tap_on_element", "--text=x", "--class-name= "],
+        &["swipe_on_element", "left", "--bundle-id=app"],
+        &["swipe_on_element", "UP", "--text=Go"],
+        &["swipe_on_element", "left", "--speed=FAST", "--text=Go"],
+        &["swipe_on_element", "left", "--timeout=10", "--text=Go"],
+        &["input_text", "hi", "--timeout=1"],
+        &["input_text", "hi", "--target-text= "],
+        &["input_text", "hi", "--text=Go"],
+        &["input_text", "hi", "--x=1", "--y=2"],
+        &["input_text", "--target-resource-id=go"],
+        &["input_text", "hello", "extra"],
+    ] {
+        let error = parse(&[args, &["-p", "ios"]].concat()).unwrap_err();
+        assert!(!error.contains("no such command"), "{error}");
+    }
+}
+
+#[test]
+fn element_action_help_respects_selector_values_and_literal_input() {
+    use visiontest::host_cli::command_help;
+    for name in [
+        "tap_on_element",
+        "input_text",
+        "long_press",
+        "double_tap",
+        "swipe_on_element",
+    ] {
+        let help = command_help(&[name.into(), "--help".into()]).unwrap();
+        assert!(help.starts_with(&format!("Usage: visiontest {name} [<options>]")));
+        assert!(
+            help.contains("--bundle-id")
+                && help.contains("--json")
+                && help.contains("--platform=(android|ios)")
+        );
+        assert_eq!(help.contains("--target-text"), name == "input_text");
+        assert_eq!(
+            help.contains("--x="),
+            matches!(name, "long_press" | "double_tap")
+        );
+        assert_eq!(help.contains("--speed="), name == "swipe_on_element");
+        assert_eq!(help.contains("--timeout="), name != "swipe_on_element");
+        let selector = if name == "input_text" {
+            "--target-text"
+        } else {
+            "--text"
+        };
+        assert!(command_help(&[name.into(), selector.into(), "--help".into()]).is_none());
+    }
+    assert!(command_help(&["input_text".into(), "--".into(), "--help".into()]).is_none());
+}
+
+#[test]
+fn element_tap_text_requires_confirmed_success_but_json_preserves_returned_failures() {
+    let args = ["tap_on_element", "-p", "ios", "--text=Go"];
+    let success = r#" {"jsonrpc":"2.0","id":1,"result":{"success":true,"extra":42}}"#;
+    assert_eq!(render(&args, success).unwrap(), success);
+    for (field, message, result) in [
+        (
+            r#""result":{"success":false,"error":"blocked","extra":42}"#,
+            "blocked",
+            r#"{"error":"blocked","extra":42,"success":false}"#,
+        ),
+        (
+            r#""error":{"code":-32601,"message":"missing","data":1}"#,
+            "missing",
+            r#"{"error":{"code":-32601,"data":1,"message":"missing"}}"#,
+        ),
+        (
+            r#""result":{"success":false}"#,
+            "automation server reported an unsuccessful operation",
+            r#"{"success":false}"#,
+        ),
+    ] {
+        let raw = format!(r#"{{"jsonrpc":"2.0","id":1,{field}}}"#);
+        assert_eq!(
+            render(&args, &raw).unwrap_err().to_string(),
+            format!("Element tap failed: {message}")
+        );
+        assert_eq!(
+            render(&[&args[..], &["--json"]].concat(), &raw).unwrap(),
+            result
+        );
+        for other in [
+            &["input_text", "hi"][..],
+            &["long_press", "--text=go"],
+            &["double_tap", "--x=1", "--y=2"],
+            &["swipe_on_element", "left", "--text=go"],
+        ] {
+            let mut other = [other, &["-p", "android"]].concat();
+            assert_eq!(render(&other, &raw).unwrap(), raw);
+            other.push("--json");
+            assert_eq!(render(&other, &raw).unwrap(), result);
+        }
+    }
+}

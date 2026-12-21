@@ -5,8 +5,25 @@ use serde_json::{Map, Value, json};
 
 const ACTION_ID: u64 = 1;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionOutput {
+    Text,
+    Json,
+    Mcp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElementAction {
+    Tap,
+    InputText,
+    LongPress,
+    DoubleTap,
+    Swipe,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
+    Element(ElementAction),
     Tap,
     Swipe,
     SwipeDirection,
@@ -21,6 +38,11 @@ pub enum Action {
 impl Action {
     pub fn from_command(command: &str) -> Option<Self> {
         Some(match command {
+            "tap_on_element" => Self::Element(ElementAction::Tap),
+            "long_press" => Self::Element(ElementAction::LongPress),
+            "double_tap" => Self::Element(ElementAction::DoubleTap),
+            "input_text" => Self::Element(ElementAction::InputText),
+            "swipe_on_element" => Self::Element(ElementAction::Swipe),
             "tap_by_coordinates" => Self::Tap,
             "swipe" => Self::Swipe,
             "swipe_direction" => Self::SwipeDirection,
@@ -51,6 +73,11 @@ impl Action {
 
     pub fn request(self, params: Value) -> Value {
         let method = match self {
+            Self::Element(ElementAction::Tap) => "ui.tapOnElement",
+            Self::Element(ElementAction::InputText) => "ui.inputText",
+            Self::Element(ElementAction::LongPress) => "ui.longPress",
+            Self::Element(ElementAction::DoubleTap) => "ui.doubleTap",
+            Self::Element(ElementAction::Swipe) => "ui.swipeOnElement",
             Self::Tap => "ui.tapByCoordinates",
             Self::Swipe => "ui.swipe",
             Self::SwipeDirection => "ui.swipeByDirection",

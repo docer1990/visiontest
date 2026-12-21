@@ -772,7 +772,7 @@ fn prepare_call(id: Value, params: &Value) -> Dispatch {
                     platform: tool.platform,
                     action,
                     params,
-                    json: false,
+                    output: visiontest::actions::ActionOutput::Mcp,
                 },
                 10_000,
             )

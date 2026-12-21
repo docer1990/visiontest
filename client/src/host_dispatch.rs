@@ -216,10 +216,21 @@ pub fn run_operation(
     cancelled: &AtomicBool,
     can_send: impl Fn() -> bool,
 ) -> Result<String, OperationFailure> {
+    let budget = if matches!(
+        command,
+        HostCommand::Action {
+            action: visiontest::actions::Action::Element(_),
+            ..
+        }
+    ) {
+        45
+    } else {
+        35
+    };
     execute_operation_if(
         command,
         cwd,
-        Instant::now() + Duration::from_secs(35),
+        Instant::now() + Duration::from_secs(budget),
         cancelled,
         can_send,
     )

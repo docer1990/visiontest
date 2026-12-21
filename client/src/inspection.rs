@@ -1,17 +1,10 @@
 use crate::actions::has_reserved_number_key;
 use crate::compact::Compact;
 use crate::read_operations::{Platform, RpcOutcome, parse_automation_response};
+use crate::targets::{Arguments, MISSING_SELECTORS, SELECTORS, integer};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::time::Duration;
-
-const SELECTORS: [&str; 5] = [
-    "text",
-    "textContains",
-    "resourceId",
-    "className",
-    "contentDescription",
-];
 
 #[derive(Debug, Clone, Copy)]
 pub enum InspectionKind {
@@ -42,63 +35,6 @@ pub(crate) enum Operation {
     Interactive(Option<Compact>),
 }
 
-pub(crate) struct Arguments<'a>(Option<&'a Value>);
-
-impl<'a> Arguments<'a> {
-    fn get(&self, key: &str) -> Option<&'a Value> {
-        self.0?.get(key)
-    }
-
-    pub(crate) fn string(&self, key: &str) -> Result<Option<&'a str>, String> {
-        self.get(key)
-            .map(|value| {
-                value
-                    .as_str()
-                    .ok_or_else(|| format!("Parameter '{key}' must be a string"))
-            })
-            .transpose()
-    }
-
-    pub(crate) fn flag(&self, key: &str) -> Result<bool, String> {
-        self.get(key).map_or(Ok(false), |value| {
-            value.as_bool().ok_or_else(|| {
-                format!(
-                    "Parameter '{key}' must be true or false, got '{}'",
-                    shown(value)
-                )
-            })
-        })
-    }
-
-    fn timeout(&self) -> Result<i32, String> {
-        let Some(value) = self.get("timeoutMs") else {
-            return Ok(10_000);
-        };
-        let timeout = integer(value).ok_or_else(|| {
-            format!(
-                "Parameter 'timeoutMs' must be an integer, got '{}'",
-                shown(value)
-            )
-        })?;
-        if !(1..=30_000).contains(&timeout) {
-            return Err(format!(
-                "timeoutMs must be between 1 and 30000, got {timeout}"
-            ));
-        }
-        Ok(timeout)
-    }
-}
-
-fn shown(value: &Value) -> String {
-    value
-        .as_str()
-        .map_or_else(|| value.to_string(), str::to_owned)
-}
-
-fn integer(value: &Value) -> Option<i32> {
-    i32::try_from(value.as_i64()?).ok()
-}
-
 fn parse_inspection_response(response: &[u8]) -> Result<RpcOutcome> {
     ensure!(
         !has_reserved_number_key(response),
@@ -123,29 +59,13 @@ impl Inspection {
             }
             Operation::Interactive(compact)
         } else {
-            let mut present = false;
-            let mut blank = false;
-            for key in SELECTORS {
-                if let Some(value) = args.string(key)? {
-                    let empty = value.trim().is_empty();
-                    blank |= empty;
-                    present |= !empty || output == InspectionOutput::Mcp;
-                    params[key] = json!(value);
-                }
-            }
-            if !present {
-                let message = if matches!(kind, InspectionKind::Find)
-                    && output != InspectionOutput::Mcp
-                {
-                    "At least one element selector is required"
-                } else {
-                    "At least one selector required (text, textContains, resourceId, className, or contentDescription)"
-                };
-                return Err(message.into());
-            }
-            if blank {
-                return Err("Element selectors must not be blank".into());
-            }
+            let missing = if matches!(kind, InspectionKind::Find) && output != InspectionOutput::Mcp
+            {
+                "At least one element selector is required"
+            } else {
+                MISSING_SELECTORS
+            };
+            params = args.required_selectors(missing, output == InspectionOutput::Mcp)?;
             if let InspectionKind::Wait { gone } = kind {
                 Operation::Wait {
                     gone,
@@ -155,20 +75,7 @@ impl Inspection {
                 Operation::Find
             }
         };
-        if let Some(bundle) = args.string("bundleId")? {
-            let option = if output == InspectionOutput::Mcp {
-                "bundleId"
-            } else {
-                "--bundle-id"
-            };
-            if matches!(platform, Platform::Android) {
-                return Err(format!("{option} is only supported on iOS"));
-            }
-            if bundle.trim().is_empty() {
-                return Err(format!("{option} must not be blank"));
-            }
-            params["bundleId"] = json!(bundle);
-        }
+        args.scope(&mut params, platform, output == InspectionOutput::Mcp)?;
         Ok(Self {
             platform,
             operation,

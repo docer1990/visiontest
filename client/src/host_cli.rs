@@ -1,5 +1,6 @@
 use crate::actions::{
-    Action, DIRECTIONS, DISTANCES, SPEEDS, alert_action, key_params, render_action_json,
+    Action, ActionOutput, DIRECTIONS, DISTANCES, ElementAction, SPEEDS, alert_action, key_params,
+    render_action_json,
 };
 use crate::inspection::{Inspection, InspectionKind, InspectionOutput};
 use crate::read_operations::Platform;
@@ -12,7 +13,7 @@ pub enum HostCommand {
         platform: Platform,
         action: Action,
         params: Value,
-        json: bool,
+        output: ActionOutput,
     },
     DeviceInfo {
         platform: Platform,
@@ -112,13 +113,13 @@ fn parse(
         if flow_platform.is_some() && matches!(option, "--platform" | "-p" | "--json") {
             return Err(format!("Flow steps cannot specify {option}").into());
         }
-        if let Some(key) = inspection_value(inspection, option) {
+        if let Some(key) = element_option(inspection, action, option) {
             let value = inline
                 .or_else(|| options.next())
                 .ok_or_else(|| format!("option {option} requires a value"))?;
-            arguments[key] = if key == "timeoutMs" {
+            arguments[key] = if matches!(key, "timeoutMs" | "x" | "y") {
                 json!(value.parse::<i32>().map_err(|_| format!(
-                    "invalid value for --timeout: {value} is not a valid integer"
+                    "invalid value for {option}: {value} is not a valid integer"
                 ))?)
             } else {
                 json!(value)
@@ -236,6 +237,34 @@ fn parse(
                 message: message.into(),
             });
         }
+        let output = if json {
+            ActionOutput::Json
+        } else {
+            ActionOutput::Text
+        };
+        if let Action::Element(kind) = action {
+            match (kind, positional.as_slice()) {
+                (ElementAction::InputText, [text]) => arguments["text"] = json!(text),
+                (ElementAction::Swipe, [direction]) => {
+                    arguments["direction"] = json!(choice("<DIRECTION>", direction, &DIRECTIONS)?);
+                    if let Some(speed) = arguments["speed"].as_str() {
+                        choice("--speed", speed, &SPEEDS)?;
+                    }
+                }
+                (ElementAction::InputText, []) => return Err("missing argument text".into()),
+                (ElementAction::Swipe, []) => return Err("missing argument direction".into()),
+                (_, []) => (),
+                (_, extras) => {
+                    return Err(format!("unexpected argument {}", extras.last().unwrap()).into());
+                }
+            }
+            return Ok(HostCommand::element_action(
+                platform,
+                kind,
+                Some(&arguments),
+                output,
+            )?);
+        }
         let mut params = action_params(action, &positional, steps, bundle_id, button_label)?;
         if matches!(action, Action::SwipeDirection) {
             let (distance, speed) = swipe.unwrap_or(("medium", "normal"));
@@ -246,7 +275,7 @@ fn parse(
             platform,
             action,
             params,
-            json,
+            output,
         });
     }
     Ok(match command {
@@ -278,18 +307,49 @@ fn inspection_kind(command: &str) -> Option<InspectionKind> {
     }
 }
 
-fn inspection_value(kind: Option<InspectionKind>, option: &str) -> Option<&'static str> {
-    match (kind?, option) {
-        (_, "--bundle-id") => Some("bundleId"),
-        (InspectionKind::Interactive, "--type") => Some("type"),
-        (InspectionKind::Interactive, "--region") => Some("region"),
-        (InspectionKind::Interactive, _) => None,
-        (InspectionKind::Wait { .. }, "--timeout") => Some("timeoutMs"),
-        (_, "--text") => Some("text"),
-        (_, "--text-contains") => Some("textContains"),
-        (_, "--resource-id") => Some("resourceId"),
-        (_, "--class-name") => Some("className"),
-        (_, "--content-description") => Some("contentDescription"),
+fn element_option(
+    inspection: Option<InspectionKind>,
+    action: Option<Action>,
+    option: &str,
+) -> Option<&'static str> {
+    match (inspection, action, option) {
+        (None, Some(Action::Element(_)), "--bundle-id") => Some("bundleId"),
+        (_, Some(Action::Element(ElementAction::Swipe)), "--speed") => Some("speed"),
+        (_, Some(Action::Element(ElementAction::Swipe)), "--timeout") => None,
+        (_, Some(Action::Element(_)), "--timeout") => Some("timeoutMs"),
+        (_, Some(Action::Element(ElementAction::LongPress | ElementAction::DoubleTap)), "--x") => {
+            Some("x")
+        }
+        (_, Some(Action::Element(ElementAction::LongPress | ElementAction::DoubleTap)), "--y") => {
+            Some("y")
+        }
+        (_, Some(Action::Element(ElementAction::InputText)), _) => match option {
+            "--target-text" => Some("targetText"),
+            "--target-text-contains" => Some("targetTextContains"),
+            "--target-resource-id" => Some("targetResourceId"),
+            "--target-class-name" => Some("targetClassName"),
+            "--target-content-description" => Some("targetContentDescription"),
+            _ => None,
+        },
+        (_, Some(Action::Element(_)), _) => selector_option(option),
+        _ => match (inspection?, option) {
+            (_, "--bundle-id") => Some("bundleId"),
+            (InspectionKind::Interactive, "--type") => Some("type"),
+            (InspectionKind::Interactive, "--region") => Some("region"),
+            (InspectionKind::Interactive, _) => None,
+            (InspectionKind::Wait { .. }, "--timeout") => Some("timeoutMs"),
+            _ => selector_option(option),
+        },
+    }
+}
+
+fn selector_option(option: &str) -> Option<&'static str> {
+    match option {
+        "--text" => Some("text"),
+        "--text-contains" => Some("textContains"),
+        "--resource-id" => Some("resourceId"),
+        "--class-name" => Some("className"),
+        "--content-description" => Some("contentDescription"),
         _ => None,
     }
 }
@@ -384,7 +444,31 @@ fn action_params(
     Ok(Value::Object(params))
 }
 
+#[derive(Debug)]
+pub(crate) struct ConfirmedTapFailure(String);
+impl std::fmt::Display for ConfirmedTapFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Element tap failed: {}", self.0)
+    }
+}
+impl std::error::Error for ConfirmedTapFailure {}
+
 impl HostCommand {
+    pub fn element_action(
+        platform: Platform,
+        kind: ElementAction,
+        arguments: Option<&Value>,
+        output: ActionOutput,
+    ) -> Result<Self, String> {
+        let params = crate::targets::Arguments(arguments).action_params(platform, kind, output)?;
+        Ok(Self::Action {
+            platform,
+            action: Action::Element(kind),
+            params,
+            output,
+        })
+    }
+
     pub fn inspection(
         platform: Platform,
         kind: InspectionKind,
@@ -425,9 +509,23 @@ impl HostCommand {
         use crate::read_operations::{RpcOutcome, device_info, save_screenshot};
         match self {
             Self::Inspection(operation) => operation.render(response),
-            Self::Action { json: true, .. } => render_action_json(response),
-            Self::Action { json: false, .. } => {
-                crate::actions::action_response(response)?;
+            Self::Action {
+                output: ActionOutput::Json,
+                ..
+            } => render_action_json(response),
+            Self::Action { action, .. } => {
+                let outcome = crate::actions::action_response(response)?;
+                if matches!(action, Action::Element(ElementAction::Tap)) {
+                    let reason = match &outcome {
+                        RpcOutcome::Result(value) if value["success"] == true => {
+                            return Ok(String::from_utf8_lossy(response).into_owned());
+                        }
+                        RpcOutcome::Result(value) => value["error"].as_str(),
+                        RpcOutcome::Error(value) => value["message"].as_str(),
+                    }
+                    .unwrap_or("automation server reported an unsuccessful operation");
+                    return Err(ConfirmedTapFailure(reason.to_owned()).into());
+                }
                 Ok(String::from_utf8_lossy(response).into())
             }
             Self::DeviceInfo { json: false, .. } | Self::Hierarchy { .. } => {
@@ -497,7 +595,7 @@ pub fn command_help(arguments: &[String]) -> Option<String> {
     loop {
         match options.next()? {
             "-h" | "--help" => break,
-            option if inspection_value(inspection, option).is_some() => {
+            option if element_option(inspection, action, option).is_some() => {
                 options.next();
             }
             "-p" | "--platform" => {
@@ -576,6 +674,7 @@ fn action_help(command: &str, action: Action) -> String {
     }
     let (positionals, description, arguments) = match action {
         Action::SwipeDirection => unreachable!(),
+        Action::Element(kind) => return element_help(command, kind),
         Action::Tap => (
             " <x> <y>",
             "Tap at screen coordinates",
@@ -698,4 +797,72 @@ Options:
 "
         }
     }
+}
+
+fn element_help(command: &str, kind: ElementAction) -> String {
+    let (positional, description) = match kind {
+        ElementAction::Tap => ("", "Tap a selected UI element"),
+        ElementAction::InputText => (" <text>", "Type text into the focused or selected element"),
+        ElementAction::LongPress => ("", "Long press at coordinates or on a selected element"),
+        ElementAction::DoubleTap => ("", "Double tap at coordinates or on a selected element"),
+        ElementAction::Swipe => (" <direction>", "Swipe inside a selected UI element"),
+    };
+    let target = match kind {
+        ElementAction::Tap | ElementAction::Swipe => {
+            "Element selectors:
+  --text=<text>                 Exact text match
+  --text-contains=<text>        Partial text match
+  --resource-id=<text>          Resource ID (Android) / accessibility
+                                identifier (iOS)
+  --class-name=<text>           Class name (Android) / element type (iOS)
+  --content-description=<text>  Content description (Android) / label (iOS)
+
+iOS app scope:
+  --bundle-id=<text>  Target app bundle ID on iOS; omit only for Springboard"
+        }
+        ElementAction::InputText => {
+            "iOS app scope:
+  --bundle-id=<text>  Target app bundle ID on iOS; omit only for Springboard
+
+Input target selectors:
+  --target-text=<text>           Exact target text match
+  --target-text-contains=<text>  Partial target text match
+  --target-resource-id=<text>    Resource ID / accessibility identifier
+  --target-class-name=<text>     Class name / element type
+  --target-content-description=<text>
+                                 Content description / label
+  --timeout=<int>                Selector wait in milliseconds (default 10000,
+                                 range 1..30000)"
+        }
+        ElementAction::LongPress | ElementAction::DoubleTap => {
+            "Interaction target:
+  --text=<text>                 Exact target text match
+  --text-contains=<text>        Partial target text match
+  --resource-id=<text>          Resource ID / accessibility identifier
+  --class-name=<text>           Class name / element type
+  --content-description=<text>  Content description / label
+  --timeout=<int>               Selector wait in milliseconds (default 10000,
+                                range 1..30000)
+  --x=<int>                     Screen X coordinate
+  --y=<int>                     Screen Y coordinate
+  --bundle-id=<text>            Target app bundle ID on iOS (selector targets
+                                only)"
+        }
+    };
+    let options = match kind {
+        ElementAction::Tap => {
+            "  --timeout=<int>               Max wait in milliseconds (default 10000, max
+                                30000)\n"
+        }
+        ElementAction::Swipe => "  --speed=(slow|normal|fast)    Swipe speed\n",
+        _ => "",
+    };
+    let arguments = if kind == ElementAction::InputText {
+        "\nArguments:\n  <text>  Text to type\n"
+    } else {
+        ""
+    };
+    format!(
+        "Usage: visiontest {command} [<options>]{positional}\n\n  {description}\n\n{target}\n\nOptions:\n  --json                        Output one unwrapped JSON result object\n  -p, --platform=(android|ios)  Target platform: android or ios\n{options}  -h, --help                    Show this message and exit\n{arguments}"
+    )
 }

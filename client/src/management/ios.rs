@@ -71,6 +71,12 @@ fn start(ctx: &Context<'_>) -> Result<String> {
         .environment
         .get("VISION_TEST_IOS_PROJECT_PATH")
         .map(|path| normalize(&ctx.cwd.join(path)));
+    if let Some(path) = override_path.as_ref().filter(|path| !valid_project(path)) {
+        (ctx.warn)(&format!(
+            "VISION_TEST_IOS_PROJECT_PATH is not a valid .xcodeproj directory: {}",
+            path.display()
+        ));
+    }
     let source = project(
         [
             override_path,
@@ -258,11 +264,13 @@ fn bundle(install: &Path) -> Option<PathBuf> {
 }
 
 fn project(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
-    candidates.into_iter().find(|path| {
-        path.file_name()
-            .is_some_and(|name| name.as_encoded_bytes().ends_with(b".xcodeproj"))
-            && path.is_dir()
-    })
+    candidates.into_iter().find(|path| valid_project(path))
+}
+
+fn valid_project(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().ends_with(b".xcodeproj"))
+        && path.is_dir()
 }
 
 #[cfg(test)]
@@ -285,6 +293,8 @@ mod tests {
             target: Some("A"),
             deadline: Instant::now() + Duration::from_secs(10),
             cancelled: &CANCELLED,
+            fenced: false,
+            warn: &|_| {},
             can_send: &|| true,
             mode: super::super::Mode::Daemon,
         }

@@ -461,6 +461,11 @@ def check_management(cli, binary, env, root, servers):
     calls = log.read_text()
     assert calls.count("monkey -p dev.demo") == calls.count("simctl launch fixture dev.demo") == 3, calls
     assert calls.count("install -r") == 6 and calls.count("forward --remove tcp:9008") == 3, calls
+    fallback = dict(env, VISIONTEST_DIR=str(root), VISION_TEST_APK_PATH="missing.apk")
+    for mode in ((), ("--standalone",)):
+        installed = cli(*mode, "install_automation_server", "-p", "android", environment=fallback)
+        assert installed.returncode == 0 and b"installed successfully" in installed.stdout, installed
+        assert b"missing.apk" in installed.stderr and b"missing.apk" not in installed.stdout, installed
     bundle = root / "ios-automation-server"
     bundle.mkdir()
     (bundle / "fixture.xctestrun").touch()
@@ -468,10 +473,11 @@ def check_management(cli, binary, env, root, servers):
 echo "$*" > xcode-args
 exec /bin/sleep 30
 """)
-    ios_env = dict(env, VISIONTEST_DIR=str(root))
+    ios_env = dict(env, VISIONTEST_DIR=str(root), VISION_TEST_IOS_PROJECT_PATH="missing.xcodeproj")
     servers[9009].unavailable_once = True
     started = cli("start_automation_server", "-p", "ios", environment=ios_env)
     assert b"started successfully (pre-built bundle)" in started.stdout, started
+    assert b"missing.xcodeproj" in started.stderr and b"missing.xcodeproj" not in started.stdout, started
     assert (root / "xcode-args").read_text().startswith("test-without-building -xctestrun ")
     inventory = root / "bin/xcrun"
     original = inventory.read_text()

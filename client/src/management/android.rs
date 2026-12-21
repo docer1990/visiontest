@@ -1,5 +1,8 @@
 use super::{Context, Operation, Result, failure};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::Mutex;
 use std::time::Duration;
 
 const GRADLE_APK: &str =
@@ -58,6 +61,12 @@ fn install(ctx: &Context<'_>, device: &str) -> Result<String> {
         .environment
         .get("VISION_TEST_APK_PATH")
         .map(|path| crate::host_process::normalize(&ctx.cwd.join(path)));
+    if let Some(path) = explicit.as_ref().filter(|path| !path.is_file()) {
+        (ctx.warn)(&format!(
+            "VISION_TEST_APK_PATH set but file not found: {}",
+            path.display()
+        ));
+    }
     let roots = [
         Some(ctx.cwd.to_owned()),
         super::code_root(),
@@ -106,6 +115,41 @@ fn apk_argument(path: &Path) -> Result<&str> {
     Ok(path)
 }
 
+// ADB may outlive the daemon. Only explicit device teardown terminates a live client.
+static INSTRUMENTATION: Mutex<BTreeMap<String, Child>> = Mutex::new(BTreeMap::new());
+
+fn ensure_instrumentation(ctx: &Context<'_>, device: &str) -> Result<()> {
+    let mut children = INSTRUMENTATION.lock().unwrap();
+    if let Some(child) = children.get_mut(device)
+        && child
+            .try_wait()
+            .map_err(|e| failure(e.to_string()))?
+            .is_none()
+    {
+        return Ok(());
+    }
+    let child = ctx.spawn_adb(&[
+        "-s", device, "shell", "am", "instrument", "-w", "-e", "port", "9008", "-e", "class",
+        "dev.visiontest.automationserver.AutomationServerTest#runAutomationServer",
+        "dev.visiontest.automationserver.test/dev.visiontest.automationserver.AutomationInstrumentationRunner",
+    ])?;
+    let first = children.is_empty();
+    children.insert(device.to_owned(), child);
+    if first {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(POLL);
+                let mut children = INSTRUMENTATION.lock().unwrap();
+                children.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
+                if children.is_empty() {
+                    break;
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
 fn start(
     ctx: &Context<'_>,
     device: &str,
@@ -115,15 +159,7 @@ fn start(
         return Ok("Automation server is already running on localhost:9008".into());
     }
     adb(ctx, device, &["forward", ENDPOINT, ENDPOINT])?;
-    let mut child = ctx.spawn_adb(&[
-        "-s", device, "shell", "am", "instrument", "-w", "-e", "port", "9008", "-e", "class",
-        "dev.visiontest.automationserver.AutomationServerTest#runAutomationServer",
-        "dev.visiontest.automationserver.test/dev.visiontest.automationserver.AutomationInstrumentationRunner",
-    ])?;
-    // The instrumentation may outlive this request and the host daemon.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    ensure_instrumentation(ctx, device)?;
     for _ in 0..10 {
         ctx.sleep(POLL)?;
         if probe()? {
@@ -143,6 +179,16 @@ fn stop(
     let was_running = probe()?;
     for package in [TEST_PACKAGE, PACKAGE] {
         adb(ctx, device, &["shell", "am", "force-stop", package])?;
+    }
+    if let Some(child) = INSTRUMENTATION.lock().unwrap().get_mut(device) {
+        if child
+            .try_wait()
+            .map_err(|e| failure(e.to_string()))?
+            .is_none()
+        {
+            child.kill().map_err(|e| failure(e.to_string()))?;
+        }
+        child.wait().map_err(|e| failure(e.to_string()))?;
     }
     if let Err(removal) = adb(ctx, device, &["forward", "--remove", ENDPOINT]) {
         if removal.http_status.is_none() {
@@ -171,14 +217,8 @@ fn test_apk(
     roots: impl IntoIterator<Item = PathBuf>,
     install: PathBuf,
 ) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        if path.is_file() {
-            return Some(path);
-        }
-        eprintln!(
-            "VISION_TEST_APK_PATH set but file not found: {}",
-            path.display()
-        );
+    if let Some(path) = explicit.filter(|path| path.is_file()) {
+        return Some(path);
     }
     roots
         .into_iter()
@@ -243,6 +283,8 @@ mod tests {
             target: Some("emulator"),
             deadline: Instant::now() + Duration::from_secs(5),
             cancelled: &AtomicBool::new(false),
+            fenced: false,
+            warn: &|_| {},
             can_send: &|| true,
             mode: Mode::Daemon,
         });
@@ -365,6 +407,31 @@ mod tests {
                 "Automation server stopped successfully. Port forwarding for tcp:9008 removed. Use 'start_automation_server' to start it again."
             );
         });
+    }
+
+    #[test]
+    fn pending_instrumentation_is_reused_until_stop() {
+        with_adb(
+            r#"case "$*" in *"am instrument"*) exec /bin/sleep 8;; esac"#,
+            |ctx| {
+                ctx.target = Some("pending-device");
+                let starts = || {
+                    fs::read_to_string(ctx.cwd.join("calls"))
+                        .unwrap()
+                        .matches("am instrument")
+                        .count()
+                };
+                for expected in [1, 1, 2] {
+                    if expected == 2 {
+                        lifecycle(ctx, &Operation::Stop, || false).unwrap();
+                    }
+                    let mut health = [false, true].into_iter();
+                    lifecycle(ctx, &Operation::Start, || health.next().unwrap()).unwrap();
+                    assert_eq!(starts(), expected);
+                }
+                lifecycle(ctx, &Operation::Stop, || false).unwrap();
+            },
+        );
     }
 
     #[test]

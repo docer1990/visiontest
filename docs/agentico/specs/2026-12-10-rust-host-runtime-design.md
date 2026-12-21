@@ -26,6 +26,9 @@ defines the shipped tool set. These are the comparison inventories for the port.
 | `screenshot` | Android and iOS, default or explicit host output path, daemon and standalone | Wire fixtures, atomic writes, real-target PNG |
 | `android_get_device_info`, `ios_get_device_info`, `android_screenshot`, `ios_screenshot` | MCP stdio with Kotlin tool schemas and cancellation | Real-target stdio, wire fixtures, and request cancellation tests |
 | `get_ui_hierarchy`, `ios_get_ui_hierarchy` | CLI daemon and standalone on Android and iOS, plus both MCP tools. Uses the native server response as text. The CLI accepts `--bundle-id` on iOS, and the iOS MCP tool accepts `bundleId`. | Java-free wire smoke covers all entry points, app scoping, and validation before dispatch |
+| `find_element`, `ios_find_element` | Android and iOS, daemon and standalone CLI text and JSON, MCP raw response | Wire fixtures verify selector forwarding, iOS scope, returned RPC errors and validation before dispatch |
+| `get_interactive_elements`, `ios_get_interactive_elements` | Both CLI modes and MCP on both platforms, full inspection and compact-v1 | Wire fixtures verify disabled elements, type and region filters, bounds and duplicate counts before filtering |
+| `wait_for_element`, `ios_wait_for_element`, `wait_until_gone`, `ios_wait_until_gone` | Both CLI modes use `--gone` for disappearance. MCP exposes separate tools on both platforms. | Wire fixtures verify one health check per wait, polling transitions, timeouts, protocol failures and MCP cancellation |
 | `daemon start`, `daemon status`, `daemon stop` | Shared local protocol and POSIX lease | Registry, queue, disconnect and control tests |
 | `init` | Offline embedded skill for Claude, OpenCode, and Codex | Kotlin CLI and generated file comparison |
 | `tap_by_coordinates`, `swipe`, `swipe_direction`, `press_home` | Android and iOS, CLI text and JSON, MCP, and flows | Wire fixtures verify arguments, structured output, and a single dispatch |
@@ -144,3 +147,25 @@ defines the shipped tool set. These are the comparison inventories for the port.
   on otherwise successful completion. The Rust completion frame carries
   `receivedActionReply` so clients can warn against replay after confirmed
   replies without claiming uncertainty on an admission rejection.
+
+## Element inspection and waits (issue #92, step 1)
+
+Use the shared Rust operation path (TD-003) for daemon CLI, standalone CLI
+and MCP. Follow [the CLI inventory](native-cli.md) and Kotlin tool descriptions
+and schemas for both platforms. Validate selectors, app scope, wait budgets and
+inspection filters before device access. An iOS bundle ID alone selects no element.
+Keep mobile RPCs unchanged. Flow integration belongs to step 4.
+
+- `find_element` uses `ui.findElement`. Return raw text by default and validate
+  the platform result in structured mode. Preserve returned RPC errors per TD-011.
+- `get_interactive_elements` uses `ui.getInteractiveElements`. Apply
+  [compact-v1](2026-10-20-compact-inspection-design.md) on the host per TD-017.
+  Validate all entries and count duplicate selectors before filtering.
+- [Element waits](element-waits.md) poll on the host per TD-006. Check health
+  once. Bound each poll and interruptible delay by cancellation and the deadline.
+  CLI uses `--gone` and [symmetric output](2026-10-22-wait-output-design.md).
+  MCP exposes separate appear and gone tools with a 35-second wrapper timeout.
+  Transport and protocol errors never confirm disappearance.
+
+Use Rust TDD and Java-free loopback smoke tests on both platforms. Compare
+requests, CLI output, invalid arguments, MCP schemas and results against Kotlin.

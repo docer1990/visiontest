@@ -16,6 +16,7 @@ use visiontest::actions::{
 };
 use visiontest::host_cli::HostCommand;
 use visiontest::host_operations::{OperationFailure, execute_operation_if};
+use visiontest::inspection::{InspectionKind, InspectionOutput};
 use visiontest::read_operations::Platform;
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -705,6 +706,22 @@ fn prepare_call(id: Value, params: &Value) -> Dispatch {
     let invalid_argument_reply =
         |message: &str| Dispatch::Reply(success(&id, invalid_argument(message)));
     let (command, timeout_ms) = match tool.operation {
+        ToolOperation::Inspection(kind) => {
+            let command = match HostCommand::inspection(
+                tool.platform,
+                kind,
+                arguments,
+                InspectionOutput::Mcp,
+            ) {
+                Ok(command) => command,
+                Err(message) => return invalid_argument_reply(&message),
+            };
+            let timeout_ms = match kind {
+                InspectionKind::Wait { .. } => 35_000,
+                InspectionKind::Find | InspectionKind::Interactive => 30_000,
+            };
+            (command, timeout_ms)
+        }
         ToolOperation::Screenshot => {
             let output = match optional_string("outputPath") {
                 Ok(Some(path)) if path.contains('\0') => {
@@ -929,6 +946,7 @@ enum ToolOperation {
     DeviceInfo,
     Screenshot,
     Hierarchy,
+    Inspection(InspectionKind),
     Action(Action),
 }
 
@@ -951,6 +969,9 @@ impl Tool {
         };
         let schema = match self.operation {
             ToolOperation::Action(action) => action_schema(action),
+            ToolOperation::Inspection(InspectionKind::Interactive) => {
+                interactive_schema(self.platform)
+            }
             ToolOperation::Hierarchy if matches!(self.platform, Platform::Ios) => {
                 json!({"type":"object","properties":{"bundleId":{"type":"string"}}})
             }
@@ -963,7 +984,22 @@ impl Tool {
     }
 }
 
-const TOOLS: [Tool; 19] = [
+fn interactive_schema(platform: Platform) -> Value {
+    let mut properties = json!({
+        "compact": {"type":"boolean", "description":"Return compact-v1 JSON (default false)"},
+        "type": {"type":"string", "description":"Exact native className; requires compact"},
+        "region": {"type":"string", "description":"Center region x,y,width,height in native units; requires compact"},
+        "includeBounds": {"type":"boolean", "description":"Retain native bounds and centers; requires compact"},
+        "includeDisabled": {"type":"boolean", "description":"Include disabled elements (default false)"}
+    });
+    if matches!(platform, Platform::Ios) {
+        properties["bundleId"] =
+            json!({"type":"string", "description":"App bundle ID; omit for Springboard"});
+    }
+    json!({"type":"object","properties":properties})
+}
+
+const TOOLS: [Tool; 27] = [
     Tool {
         name: "android_get_device_info",
         platform: Platform::Android,
@@ -1053,6 +1089,165 @@ const TOOLS: [Tool; 19] = [
             "- bundleId: Bundle ID of the app to query (e.g., \"com.apple.Preferences\").\n",
             "  If not provided, queries springboard (which only shows system UI, not app content).\n",
             "  ALWAYS provide bundleId when inspecting an app's UI.",
+        ),
+    },
+    Tool {
+        name: "find_element",
+        platform: Platform::Android,
+        operation: ToolOperation::Inspection(InspectionKind::Find),
+        description: concat!(
+            "Finds a UI element on the current screen of the connected Android device.\n",
+            "Returns element info including bounds, text, and properties if found.\n",
+            "The automation server must be running first (use start_automation_server).\n",
+            "\n",
+            "Provide at least ONE of these parameters:\n",
+            "- text: Exact text match\n",
+            "- textContains: Partial text match\n",
+            "- resourceId: Resource ID (e.g., \"com.example:id/button\")\n",
+            "- className: Class name (e.g., \"android.widget.Button\")\n",
+            "- contentDescription: Accessibility content description\n",
+            "\n",
+            "FLUTTER APP TIP: Flutter apps expose text labels via 'contentDescription' instead of 'text'.\n",
+            "If you cannot find an element by 'text', retry using 'contentDescription' with the same value.",
+        ),
+    },
+    Tool {
+        name: "get_interactive_elements",
+        platform: Platform::Android,
+        operation: ToolOperation::Inspection(InspectionKind::Interactive),
+        description: concat!(
+            "Inspect native UI candidates. The automation server must be running.\n",
+            "Set compact for compact-v1 JSON; type, region and includeBounds require compact.\n",
+            "Region uses display pixels and matches centers in a half-open rectangle.\n",
+            "Set includeDisabled to include disabled candidates.\n",
+            "Selectors describe observed elements; actions resolve targets again.\n",
+            "Prefer tap_on_element with a stable selector. Use coordinates only when\n",
+            "coordinates are the intended target.",
+        ),
+    },
+    Tool {
+        name: "ios_find_element",
+        platform: Platform::Ios,
+        operation: ToolOperation::Inspection(InspectionKind::Find),
+        description: concat!(
+            "Finds a UI element on the current iOS simulator screen.\n",
+            "Returns element info including bounds, text, and properties if found.\n",
+            "The iOS automation server must be running first (use ios_start_automation_server).\n",
+            "\n",
+            "Provide at least ONE of these parameters:\n",
+            "- text: Exact text match\n",
+            "- textContains: Partial text match\n",
+            "- resourceId: Accessibility identifier\n",
+            "- className: Element type name (e.g., \"Button\", \"TextField\")\n",
+            "- contentDescription: Accessibility label\n",
+            "- bundleId: Bundle ID of the app to search in (e.g., \"com.apple.Preferences\").\n",
+            "  If not provided, searches springboard. ALWAYS provide bundleId when searching in an app.",
+        ),
+    },
+    Tool {
+        name: "ios_get_interactive_elements",
+        platform: Platform::Ios,
+        operation: ToolOperation::Inspection(InspectionKind::Interactive),
+        description: concat!(
+            "Inspect native UI candidates. The automation server must be running.\n",
+            "Set compact for compact-v1 JSON; type, region and includeBounds require compact.\n",
+            "Region uses screen points and matches centers in a half-open rectangle.\n",
+            "Provide bundleId for app content; omit for Springboard.\n",
+            "Selectors describe observed elements; actions resolve targets again.\n",
+            "Prefer ios_tap_on_element with a stable selector. Use coordinates only when\n",
+            "coordinates are the intended target.",
+        ),
+    },
+    Tool {
+        name: "wait_for_element",
+        platform: Platform::Android,
+        operation: ToolOperation::Inspection(InspectionKind::Wait { gone: false }),
+        description: concat!(
+            "Waits for a UI element to appear on the current screen, polling every\n",
+            "500ms until it is found or the timeout elapses.\n",
+            "The automation server must be running first (use start_automation_server).\n",
+            "\n",
+            "PREFER THIS over calling 'find_element' in a loop after taps or navigation —\n",
+            "one call absorbs the whole wait.\n",
+            "\n",
+            "Provide at least ONE selector (same as find_element):\n",
+            "- text, textContains, resourceId, className, contentDescription\n",
+            "\n",
+            "OPTIONAL PARAMETERS:\n",
+            "- timeoutMs: Max wait in milliseconds (default 10000,\n",
+            "  max 30000)\n",
+            "\n",
+            "RETURNS: The element info (same shape as find_element) as soon as it appears.\n",
+            "Fails with a timeout error naming the selectors if it never appears.",
+        ),
+    },
+    Tool {
+        name: "wait_until_gone",
+        platform: Platform::Android,
+        operation: ToolOperation::Inspection(InspectionKind::Wait { gone: true }),
+        description: concat!(
+            "Waits for a UI element to disappear from the current screen, polling every\n",
+            "500ms until it is gone or the timeout elapses.\n",
+            "The automation server must be running first (use start_automation_server).\n",
+            "\n",
+            "USE CASES: loading spinners, dialogs being dismissed, splash screens.\n",
+            "\n",
+            "Provide at least ONE selector (same as find_element):\n",
+            "- text, textContains, resourceId, className, contentDescription\n",
+            "\n",
+            "OPTIONAL PARAMETERS:\n",
+            "- timeoutMs: Max wait in milliseconds (default 10000,\n",
+            "  max 30000)\n",
+            "\n",
+            "Fails with a timeout error if the element is still present at the deadline.\n",
+            "A server failure is reported as an error, never as \"gone\".",
+        ),
+    },
+    Tool {
+        name: "ios_wait_for_element",
+        platform: Platform::Ios,
+        operation: ToolOperation::Inspection(InspectionKind::Wait { gone: false }),
+        description: concat!(
+            "Waits for a UI element to appear on the current iOS simulator screen, polling every\n",
+            "500ms until it is found or the timeout elapses.\n",
+            "The iOS automation server must be running first (use ios_start_automation_server).\n",
+            "\n",
+            "PREFER THIS over calling 'ios_find_element' in a loop after taps or navigation —\n",
+            "one call absorbs the whole wait.\n",
+            "\n",
+            "Provide at least ONE selector (same as ios_find_element):\n",
+            "- text, textContains, resourceId, className, contentDescription\n",
+            "\n",
+            "OPTIONAL PARAMETERS:\n",
+            "- bundleId: Bundle ID of the app to search in. ALWAYS provide it when waiting in an app.\n",
+            "- timeoutMs: Max wait in milliseconds (default 10000,\n",
+            "  max 30000)\n",
+            "\n",
+            "RETURNS: The element info (same shape as ios_find_element) as soon as it appears.\n",
+            "Fails with a timeout error naming the selectors if it never appears.",
+        ),
+    },
+    Tool {
+        name: "ios_wait_until_gone",
+        platform: Platform::Ios,
+        operation: ToolOperation::Inspection(InspectionKind::Wait { gone: true }),
+        description: concat!(
+            "Waits for a UI element to disappear from the current iOS simulator screen, polling every\n",
+            "500ms until it is gone or the timeout elapses.\n",
+            "The iOS automation server must be running first (use ios_start_automation_server).\n",
+            "\n",
+            "USE CASES: loading spinners, sheets being dismissed, splash screens.\n",
+            "\n",
+            "Provide at least ONE selector (same as ios_find_element):\n",
+            "- text, textContains, resourceId, className, contentDescription\n",
+            "\n",
+            "OPTIONAL PARAMETERS:\n",
+            "- bundleId: Bundle ID of the app to search in. ALWAYS provide it when waiting in an app.\n",
+            "- timeoutMs: Max wait in milliseconds (default 10000,\n",
+            "  max 30000)\n",
+            "\n",
+            "Fails with a timeout error if the element is still present at the deadline.\n",
+            "A server failure is reported as an error, never as \"gone\".",
         ),
     },
     Tool {
@@ -1406,6 +1601,14 @@ mod tests {
                 "ios_screenshot",
                 "get_ui_hierarchy",
                 "ios_get_ui_hierarchy",
+                "find_element",
+                "get_interactive_elements",
+                "ios_find_element",
+                "ios_get_interactive_elements",
+                "wait_for_element",
+                "wait_until_gone",
+                "ios_wait_for_element",
+                "ios_wait_until_gone",
                 "android_tap_by_coordinates",
                 "android_swipe",
                 "android_press_back",
@@ -1431,6 +1634,158 @@ mod tests {
                 .take(5)
                 .all(|tool| tool["inputSchema"] == json!({"properties": {}, "type":"object"}))
         );
+        for prefix in ["", "ios_"] {
+            let tool = |name: &str| {
+                tools
+                    .iter()
+                    .find(|t| t["name"] == format!("{prefix}{name}"))
+                    .unwrap()
+            };
+            for name in ["find_element", "wait_for_element", "wait_until_gone"] {
+                assert_eq!(
+                    tool(name)["inputSchema"],
+                    json!({"type":"object","properties":{}})
+                );
+            }
+            let interactive = tool("get_interactive_elements");
+            let props = &interactive["inputSchema"]["properties"];
+            for key in ["compact", "includeBounds", "includeDisabled"] {
+                assert_eq!(props[key]["type"], "boolean");
+            }
+            for key in ["type", "region"] {
+                assert_eq!(props[key]["type"], "string");
+            }
+            assert_eq!(props.get("bundleId").is_some(), prefix == "ios_");
+            let units = if prefix.is_empty() {
+                "display pixels"
+            } else {
+                "screen points"
+            };
+            assert!(interactive["description"].as_str().unwrap().contains(units));
+        }
+    }
+
+    #[test]
+    fn invalid_inspection_arguments_reply_before_queueing() {
+        for (name, arguments, reason) in [
+            (
+                "find_element",
+                json!({"text":true}),
+                "Parameter 'text' must be a string",
+            ),
+            (
+                "ios_find_element",
+                json!({"bundleId":"app"}),
+                "At least one selector required (text, textContains, resourceId, className, or contentDescription)",
+            ),
+            (
+                "get_interactive_elements",
+                json!({"region":"0,0,1,1"}),
+                "type, region and includeBounds require compact",
+            ),
+            (
+                "ios_get_interactive_elements",
+                json!({"bundleId":" "}),
+                "bundleId must not be blank",
+            ),
+            (
+                "wait_for_element",
+                json!({"text":"Save", "timeoutMs":0}),
+                "timeoutMs must be between 1 and 30000, got 0",
+            ),
+            (
+                "ios_wait_until_gone",
+                json!({"bundleId":"app", "resourceId":" "}),
+                "Element selectors must not be blank",
+            ),
+        ] {
+            let Dispatch::Reply(reply) =
+                prepare_call(json!(1), &json!({"name":name,"arguments":arguments}))
+            else {
+                panic!("{name} queued invalid arguments");
+            };
+            assert_eq!(reply["result"], invalid_argument(reason), "{name}");
+        }
+    }
+
+    #[test]
+    fn inspection_calls_prepare_native_requests_with_kotlin_budgets() {
+        for prefix in ["", "ios_"] {
+            for (name, arguments, method, params) in [
+                (
+                    "find_element",
+                    json!({"text":"Save"}),
+                    "ui.findElement",
+                    json!({"text":"Save"}),
+                ),
+                (
+                    "get_interactive_elements",
+                    json!({"compact":true,"type":"Button","includeDisabled":true}),
+                    "ui.getInteractiveElements",
+                    json!({"includeDisabled":true}),
+                ),
+            ] {
+                let name = format!("{prefix}{name}");
+                let Dispatch::ToolCall(_, call) =
+                    prepare_call(json!(1), &json!({"name":name,"arguments":arguments}))
+                else {
+                    panic!("{name} did not queue");
+                };
+                assert_eq!(call.timeout_ms, 30_000);
+                assert_eq!(
+                    matches!(call.command.platform(), Platform::Ios),
+                    prefix == "ios_"
+                );
+                let request = call.command.request();
+                assert_eq!(request["method"], method);
+                assert_eq!(request["params"], params);
+            }
+        }
+    }
+
+    #[test]
+    fn wait_tools_preserve_raw_appearance_and_describe_disappearance() {
+        let found = r#"{"jsonrpc":"2.0", "id":1, "result":{"found":true, "extra":42}}"#;
+        let absent = r#"{"jsonrpc":"2.0", "id":1, "result":{"found":false}}"#;
+        for (prefix, selectors, gone) in [
+            (
+                "",
+                json!({"text":"Save"}),
+                "Element is no longer present (text='Save').",
+            ),
+            (
+                "ios_",
+                json!({"text":"Save","bundleId":"app"}),
+                "Element is no longer present (text='Save', bundleId='app').",
+            ),
+        ] {
+            for (name, raw, expected) in [
+                ("wait_for_element", found, found),
+                ("wait_until_gone", absent, gone),
+            ] {
+                let mut arguments = selectors.clone();
+                arguments["timeoutMs"] = json!(150);
+                let name = format!("{prefix}{name}");
+                let Dispatch::ToolCall(_, call) =
+                    prepare_call(json!(1), &json!({"name":name,"arguments":arguments}))
+                else {
+                    panic!("{name} did not queue");
+                };
+                assert_eq!(call.timeout_ms, 35_000);
+                let result = call.run(
+                    &mut |command, _, _| {
+                        assert_eq!(command.request()["method"], "ui.findElement");
+                        assert_eq!(command.request()["params"], selectors);
+                        Ok(command
+                            .render(raw.as_bytes(), std::path::Path::new("."))
+                            .unwrap())
+                    },
+                    &AtomicBool::new(false),
+                    &Fences::default(),
+                );
+                assert_eq!(result, text_result(expected), "{name}");
+            }
+        }
     }
 
     #[test]

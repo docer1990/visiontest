@@ -103,3 +103,397 @@ fn action_help_identifies_supported_platforms_and_default_app_scope() {
         assert!(help.contains("--platform=android") && !help.contains("android|ios"));
     }
 }
+
+#[test]
+fn element_commands_forward_only_native_parameters() {
+    for name in ["find_element", "wait_for_element"] {
+        let mut args = vec![
+            name,
+            "-p",
+            "ios",
+            "--text",
+            "Go",
+            "--text-contains=o",
+            "--resource-id=submit",
+            "--class-name=Button",
+            "--content-description=Send",
+            "--bundle-id=app",
+            "--json",
+        ];
+        if name == "wait_for_element" {
+            args.extend(["--timeout=30000", "--gone"]);
+        }
+        let command = parse(&args).unwrap();
+        assert_eq!(
+            command.request(),
+            serde_json::json!({
+                "jsonrpc":"2.0", "id":1, "method":"ui.findElement",
+                "params":{"text":"Go", "textContains":"o", "resourceId":"submit",
+                    "className":"Button", "contentDescription":"Send", "bundleId":"app"}
+            })
+        );
+        assert!(!command.is_action());
+    }
+    let elements = parse(&[
+        "get_interactive_elements",
+        "-p",
+        "ios",
+        "--bundle-id",
+        "app",
+        "--include-disabled",
+        "--json",
+    ])
+    .unwrap();
+    assert_eq!(
+        elements.request(),
+        serde_json::json!({
+            "jsonrpc":"2.0", "id":1, "method":"ui.getInteractiveElements",
+            "params":{"includeDisabled":true, "bundleId":"app"}
+        })
+    );
+    assert_eq!(
+        parse(&["get_interactive_elements", "-p", "android"])
+            .unwrap()
+            .request()["params"],
+        serde_json::json!({})
+    );
+}
+
+#[test]
+fn element_commands_reject_bad_selectors_scopes_and_timeout_before_dispatch() {
+    for name in ["find_element", "wait_for_element"] {
+        for args in [
+            &["-p", "ios", "--bundle-id=app"][..],
+            &["-p", "ios", "--text=x", "--class-name= "],
+            &["-p", "ios", "--text=x", "--bundle-id= "],
+            &["-p", "android", "--text=x", "--bundle-id=app"],
+        ] {
+            let error = parse(&[&[name][..], args].concat()).unwrap_err();
+            assert!(
+                error.contains("selector") || error.contains("--bundle-id"),
+                "{error}"
+            );
+        }
+    }
+    for value in ["-1", "0", "30001", "xyz", "2147483648"] {
+        let error = parse(&[
+            "wait_for_element",
+            "-p",
+            "android",
+            "--text=x",
+            "--timeout",
+            value,
+        ])
+        .unwrap_err();
+        assert!(error.contains("timeout"), "{error}");
+    }
+    assert!(parse(&["find_element", "-p", "ios", "--text=x", "--gone"]).is_err());
+    assert!(
+        parse(&[
+            "get_interactive_elements",
+            "-p",
+            "android",
+            "--bundle-id=app"
+        ])
+        .is_err()
+    );
+    for name in [
+        "find_element",
+        "wait_for_element",
+        "get_interactive_elements",
+    ] {
+        let error = visiontest::host_cli::parse_flow_step(
+            name,
+            &[],
+            visiontest::read_operations::Platform::Ios,
+        )
+        .unwrap_err();
+        assert_eq!(error.message, format!("no such command {name}"));
+    }
+}
+
+fn render(args: &[&str], body: &str) -> anyhow::Result<String> {
+    parse(args)
+        .unwrap()
+        .render(body.as_bytes(), std::path::Path::new("."))
+}
+
+#[test]
+fn inspection_preserves_raw_or_validates_unwrapped_native_results() {
+    for name in ["find_element", "get_interactive_elements"] {
+        let mut args = vec![name, "-p", "android"];
+        if name == "find_element" {
+            args.push("--text=x");
+        }
+        assert_eq!(
+            render(&args, "  raw response  ").unwrap(),
+            "  raw response  "
+        );
+        args.push("--json");
+        let rpc = r#"{"id":1,"error":{"code":-32601,"message":"unknown","data":[1]}}"#;
+        assert_eq!(
+            render(&args, rpc).unwrap(),
+            r#"{"error":{"code":-32601,"data":[1],"message":"unknown"}}"#
+        );
+        assert!(render(&args, r#"{"error":{"code":"1","message":"bad"}}"#).is_err());
+    }
+    let find = ["find_element", "-p", "android", "--text=x", "--json"];
+    assert_eq!(
+        render(
+            &find,
+            r#"{"result":{"found":false,"error":"returned","extra":3}}"#
+        )
+        .unwrap(),
+        r#"{"error":"returned","extra":3,"found":false}"#
+    );
+    for invalid in [
+        r#"{"found":"true"}"#,
+        r#"{"found":true,"text":null}"#,
+        r#"{"found":false,"isClickable":1}"#,
+        r#"{"found":true,"error":false}"#,
+    ] {
+        assert!(render(&find, &format!(r#"{{"result":{invalid}}}"#)).is_err());
+    }
+    let elements = ["get_interactive_elements", "-p", "ios", "--json"];
+    for invalid in [
+        r#"{"success":true,"count":2147483648,"elements":[]}"#,
+        r#"{"success":true,"count":1,"elements":[{"value":2}]}"#,
+        r#"{"success":false,"count":1,"elements":[null]}"#,
+        r#"{"success":true,"count":1,"elements":[{"centerX":0.5}]}"#,
+    ] {
+        assert!(render(&elements, &format!(r#"{{"result":{invalid}}}"#)).is_err());
+    }
+    assert_eq!(
+        render(
+            &elements,
+            r#"{"result":{"success":false,"count":0,"elements":[],"error":"returned"}}"#
+        )
+        .unwrap(),
+        r#"{"count":0,"elements":[],"error":"returned","success":false}"#
+    );
+}
+
+#[test]
+fn inspection_rejects_reserved_number_keys_only_when_decoding_responses() {
+    let elements = ["get_interactive_elements", "-p", "ios", "--json"];
+    let compact = ["get_interactive_elements", "-p", "ios", "--compact"];
+    let find = ["find_element", "-p", "android", "--text=x", "--json"];
+    let wait = ["wait_for_element", "-p", "android", "--text=x", "--gone"];
+    let rpc_error = r#"{"error":{"code":{"$serde_json::private::Number":"1"},"message":"bad"}}"#;
+    for (args, raw) in [
+        (
+            &elements[..],
+            r#"{"result":{"success":true,"count":{"$serde_json::private::Number":"1"},"elements":[]}}"#,
+        ),
+        (
+            &compact,
+            r#"{"result":{"success":true,"count":1,"elements":[{"centerX":{"\u0024serde_json::private::Number":"1"}}]}}"#,
+        ),
+        (&find, rpc_error),
+        (
+            &wait,
+            r#"{"result":{"found":false,"extra":{"\u0024serde_json::private::Number":"1"}}}"#,
+        ),
+    ] {
+        assert!(render(args, raw).is_err(), "{raw}");
+    }
+    assert_eq!(render(&find[..4], rpc_error).unwrap(), rpc_error);
+    assert_eq!(
+        render(
+            &find,
+            r#"{"result":{"found":true,"text":"$serde_json::private::Number"}}"#
+        )
+        .unwrap(),
+        r#"{"found":true,"text":"$serde_json::private::Number"}"#
+    );
+}
+
+#[test]
+fn malformed_wait_found_diagnostic_limits_the_response_at_a_utf8_boundary() {
+    let wait = ["wait_for_element", "-p", "android", "--text=x"];
+    let prefix = "findElement response has no boolean 'found' field: ";
+    let short = r#"{"result":{"found":"yes"}}"#;
+    assert_eq!(
+        render(&wait, short).unwrap_err().to_string(),
+        format!("{prefix}{short}")
+    );
+    let mut excerpt = String::from(r#"{"result":{"found":null,"text":""#);
+    excerpt.push_str(&"a".repeat(4095 - excerpt.len()));
+    let long = format!("{excerpt}🙂tail\"}}}}");
+    let error = render(&wait, &long).unwrap_err().to_string();
+    assert_eq!(error, format!("{prefix}{excerpt}…"));
+}
+
+#[test]
+fn compact_options_are_host_only_and_require_valid_region_and_type() {
+    let get = ["get_interactive_elements", "-p", "android"];
+    for invalid in [
+        &["--include-bounds"][..],
+        &["--type=Button"],
+        &["--region=0,0,1,1"],
+        &["--compact", "--type= "],
+        &["--compact", "--region=1,2,3"],
+        &["--compact", "--region=1,-1,2,3"],
+        &["--compact", "--region=1,2,3,0"],
+        &["--compact", "--region=2147483647,0,1,1"],
+        &["--compact", "--region=0,1,1,2147483647"],
+    ] {
+        assert!(parse(&[&get[..], invalid].concat()).is_err());
+    }
+    let args = [
+        &get[..],
+        &[
+            "--compact",
+            "--include-bounds",
+            "--region=0, 0,10,10",
+            "--type=Button",
+        ],
+    ]
+    .concat();
+    assert_eq!(
+        parse(&args).unwrap().request()["params"],
+        serde_json::json!({})
+    );
+    let response = r#"{"result":{"success":true,"count":3,"elements":[
+        {"text":"Save","resourceId":"save","className":"Button","centerX":0,"centerY":9,
+        "bounds":"[0,0]","isEnabled":false,"isClickable":true,"isCheckable":false,"isLongClickable":false,"isScrollable":true},
+        {"resourceId":"save","className":"Button","centerX":10,"centerY":0},
+        {"resourceId":"save","className":"Other","centerX":5,"centerY":5}
+    ]}}"#;
+    let value: serde_json::Value = serde_json::from_str(&render(&args, response).unwrap()).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"success":true,"format":"compact-v1","count":1,"observedCount":3,
+        "elements":[{"selector":{"resourceId":"save"},"selectorMatches":3,"type":"Button","centerX":0,
+        "centerY":9,"bounds":"[0,0]","label":"Save","enabled":false,"clickable":true,
+        "checkable":false,"longClickable":false,"scrollable":true}]})
+    );
+}
+
+#[test]
+fn compact_checks_excluded_entries_and_preserves_returned_failures() {
+    let args = [
+        "get_interactive_elements",
+        "-p",
+        "ios",
+        "--compact",
+        "--json",
+        "--type=Button",
+        "--region=0,0,1,1",
+    ];
+    for element in [
+        r#"{"centerX":1}"#,
+        r#"{"centerX":1,"centerY":2,"value":null}"#,
+    ] {
+        assert!(
+            render(
+                &args,
+                &format!(r#"{{"result":{{"success":true,"count":1,"elements":[{element}]}}}}"#)
+            )
+            .is_err()
+        );
+    }
+    for failure in [
+        r#"{"error":{"code":-1,"message":"failed"}}"#,
+        r#"{"result":{"count":0,"elements":[],"error":"failed","success":false}}"#,
+    ] {
+        let v: serde_json::Value = serde_json::from_str(&render(&args, failure).unwrap()).unwrap();
+        assert!(v.get("error").is_some());
+        assert!(v.get("format").is_none());
+    }
+}
+
+#[test]
+fn ios_compact_matches_identifier_label_or_value_once_per_element() {
+    let args = ["get_interactive_elements", "-p", "ios", "--compact"];
+    let result = render(
+        &args,
+        r#"{"result":{"success":true,"count":4,"elements":[
+        {"resourceId":"A","contentDescription":"A","text":"A","value":"A"},
+        {"text":"B","contentDescription":"A","value":"C"},
+        {"text":"C","resourceId":"","value":"C"},
+        {"bounds":"","text":""}
+    ]}}"#,
+    )
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(
+        value["elements"],
+        serde_json::json!([
+            {"selector":{"resourceId":"A"},"selectorMatches":2,"label":"A"},
+            {"selector":{"contentDescription":"A"},"selectorMatches":2,"label":"B","contentDescription":"A","value":"C"},
+            {"selector":{"text":"C"},"selectorMatches":2,"label":"C"},
+            {"selector":null}
+        ])
+    );
+}
+
+#[test]
+fn wait_reports_the_matching_condition_and_validates_final_results() {
+    for (gone, condition) in [(true, "gone"), (false, "appeared")] {
+        let mut args = vec!["wait_for_element", "-p", "ios", "--text=x"];
+        if gone {
+            args.push("--gone");
+        }
+        let response =
+            serde_json::json!({"result":{"found":!gone, "error":"returned", "extra":42}})
+                .to_string();
+        assert_eq!(
+            render(&args, &response).unwrap(),
+            format!("Element {condition}.")
+        );
+        let invalid = serde_json::json!({"result":{"found":!gone, "value":3}}).to_string();
+        assert!(render(&args, &invalid).is_err());
+        args.push("--json");
+        let value: serde_json::Value =
+            serde_json::from_str(&render(&args, &response).unwrap()).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"found":!gone,"error":"returned","extra":42,
+            "condition":condition,"satisfied":true})
+        );
+    }
+}
+
+#[test]
+fn gone_never_accepts_a_missing_or_malformed_found_flag_or_an_rpc_error() {
+    let args = ["wait_for_element", "-p", "android", "--text=x", "--gone"];
+    for invalid in [
+        "bad",
+        "{}",
+        r#"{"result":{}}"#,
+        r#"{"result":{"found":"false"}}"#,
+        r#"{"error":{"code":-1,"message":"offline"}}"#,
+        r#"{"result":{"found":false},"error":{}}"#,
+    ] {
+        assert!(render(&args, invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn element_help_is_local_and_distinguishes_option_values() {
+    for (name, values) in [
+        (
+            "find_element",
+            &[
+                "--text",
+                "--text-contains",
+                "--resource-id",
+                "--class-name",
+                "--content-description",
+            ][..],
+        ),
+        ("get_interactive_elements", &["--type", "--region"]),
+        ("wait_for_element", &["--text", "--timeout"]),
+    ] {
+        let help = visiontest::host_cli::command_help(&[name.into(), "--help".into()]).unwrap();
+        assert!(help.contains("--platform") && help.contains("--json"));
+        for option in values.iter().chain(["--bundle-id"].iter()) {
+            assert!(help.contains(option));
+            assert!(
+                visiontest::host_cli::command_help(&[name.into(), (*option).into(), "-h".into()])
+                    .is_none()
+            );
+        }
+    }
+}

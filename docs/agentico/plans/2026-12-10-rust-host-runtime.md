@@ -39,3 +39,48 @@ Artifact record: <git-common-dir>/agentico/artifacts/2026-12-10-rust-host-runtim
 - [x] Add a standalone flow that validates all steps before dispatch and performs a mutation against a controlled backend. Record that the backend received the request, then close the connection before responding. Assert that the flow reports uncertain outcome, stops at that step, and records exactly one dispatch.
 
 The remaining CLI and MCP port, artifacts and tracing, and release cutover follow these gates. The acceptance criteria are recorded in [the design](../specs/2026-12-10-rust-host-runtime-design.md).
+
+## Step 1 of the remaining work for #92
+
+**Branch:** `feat/rust-element-inspection` off `main`. Local commits only.
+**Decisions:** TD-003, TD-006, TD-011, TD-017. Keep the existing artifact context.
+
+The Rust library owns validation, RPC construction, projection and polling.
+CLI and MCP adapt arguments to the same operation. The Python fixture exercises
+both mobile protocols without Java. Follow the element inspection section of
+the linked design, element-waits.md and the compact inspection contract.
+
+### 1. Shared element operations and CLI
+
+**Review:** checkpoint
+
+- [x] In `client/src/inspection.rs`, `compact.rs`, `lib.rs`, `host_cli.rs`,
+  `host_operations.rs` and `main.rs`, implement the three CLI commands, local
+  help and a reusable inspection constructor for MCP. Validate the complete
+  native result for JSON, preserve raw output and distinguish returned errors.
+  Test selector and scope validation, compact duplicates before filtering,
+  invalid elements, deadlines, cancellation, and both wait conditions in
+  Rust unit tests and `client/tests/host_cli.rs`. Keep flow preflight unchanged.
+  Run `cargo test -q --locked --manifest-path client/Cargo.toml --lib --test host_cli`
+  and expect zero failures.
+
+### 2. MCP adapters
+
+**Review:** checkpoint
+
+- [x] In `client/src/host_mcp.rs`, add the eight Android/iOS tools, matching
+  Kotlin descriptions, schemas, timeouts and results. Test inventory, bad
+  inputs before queueing, raw appearance and descriptive disappearance.
+  Run `cargo test -q --locked --manifest-path client/Cargo.toml host_mcp`
+  and expect zero failures.
+
+### 3. Java-free integration and parity tracking
+
+**Review:** checkpoint
+
+- [x] Extend `client/rust-host-smoke.py` for both platforms, daemon, standalone
+  and MCP. Exercise filters, polling transitions, protocol errors, timeout,
+  cancellation and invalid input without dispatch. Update CONTRIBUTING.md
+  and the Rust host design parity table. Run `cargo build --locked --manifest-path client/Cargo.toml`
+  then `python3 client/rust-host-smoke.py client/target/debug/visiontest`.
+  Expect exit 0. Run the repository native CLI checks before final review.

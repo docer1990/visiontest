@@ -1,11 +1,13 @@
 use crate::actions::{
     Action, DIRECTIONS, DISTANCES, SPEEDS, alert_action, key_params, render_action_json,
 };
+use crate::inspection::{Inspection, InspectionKind, InspectionOutput};
 use crate::read_operations::Platform;
 use serde_json::{Map, Value, json};
 
 #[derive(Debug)]
 pub enum HostCommand {
+    Inspection(Inspection),
     Action {
         platform: Platform,
         action: Action,
@@ -70,7 +72,14 @@ fn parse(
     flow_platform: Option<Platform>,
 ) -> Result<HostCommand, ParseFailure> {
     let action = Action::from_command(command);
+    let mut inspection = if flow_platform.is_none() {
+        inspection_kind(command)
+    } else {
+        None
+    };
+    let mut arguments = json!({});
     if action.is_none()
+        && inspection.is_none()
         && !matches!(
             command,
             "get_device_info" | "screenshot" | "get_ui_hierarchy"
@@ -103,6 +112,19 @@ fn parse(
         if flow_platform.is_some() && matches!(option, "--platform" | "-p" | "--json") {
             return Err(format!("Flow steps cannot specify {option}").into());
         }
+        if let Some(key) = inspection_value(inspection, option) {
+            let value = inline
+                .or_else(|| options.next())
+                .ok_or_else(|| format!("option {option} requires a value"))?;
+            arguments[key] = if key == "timeoutMs" {
+                json!(value.parse::<i32>().map_err(|_| format!(
+                    "invalid value for --timeout: {value} is not a valid integer"
+                ))?)
+            } else {
+                json!(value)
+            };
+            continue;
+        }
         match option {
             "-p" | "--platform" => {
                 let value = inline
@@ -118,8 +140,26 @@ fn parse(
                     }
                 });
             }
-            "--json" if (command == "get_device_info" || action.is_some()) && inline.is_none() => {
+            "--json"
+                if (command == "get_device_info" || action.is_some() || inspection.is_some())
+                    && inline.is_none() =>
+            {
                 json = true
+            }
+            "--gone"
+                if matches!(inspection, Some(InspectionKind::Wait { .. })) && inline.is_none() =>
+            {
+                inspection = Some(InspectionKind::Wait { gone: true });
+            }
+            "--include-disabled" | "--include-bounds" | "--compact"
+                if matches!(inspection, Some(InspectionKind::Interactive)) && inline.is_none() =>
+            {
+                let key = match option {
+                    "--include-disabled" => "includeDisabled",
+                    "--include-bounds" => "includeBounds",
+                    _ => "compact",
+                };
+                arguments[key] = json!(true);
             }
             "--output" if command == "screenshot" => {
                 let value = inline
@@ -176,6 +216,19 @@ fn parse(
         }
     }
     let platform = platform.ok_or("missing option --platform")?;
+    if let Some(kind) = inspection {
+        let output = if json {
+            InspectionOutput::Json
+        } else {
+            InspectionOutput::Text
+        };
+        return Ok(HostCommand::inspection(
+            platform,
+            kind,
+            Some(&arguments),
+            output,
+        )?);
+    }
     if let Some(action) = action {
         if let Some(message) = action.platform_error(platform) {
             return Err(ParseFailure {
@@ -214,6 +267,31 @@ fn parse(
         }
         _ => HostCommand::DeviceInfo { platform, json },
     })
+}
+
+fn inspection_kind(command: &str) -> Option<InspectionKind> {
+    match command {
+        "find_element" => Some(InspectionKind::Find),
+        "get_interactive_elements" => Some(InspectionKind::Interactive),
+        "wait_for_element" => Some(InspectionKind::Wait { gone: false }),
+        _ => None,
+    }
+}
+
+fn inspection_value(kind: Option<InspectionKind>, option: &str) -> Option<&'static str> {
+    match (kind?, option) {
+        (_, "--bundle-id") => Some("bundleId"),
+        (InspectionKind::Interactive, "--type") => Some("type"),
+        (InspectionKind::Interactive, "--region") => Some("region"),
+        (InspectionKind::Interactive, _) => None,
+        (InspectionKind::Wait { .. }, "--timeout") => Some("timeoutMs"),
+        (_, "--text") => Some("text"),
+        (_, "--text-contains") => Some("textContains"),
+        (_, "--resource-id") => Some("resourceId"),
+        (_, "--class-name") => Some("className"),
+        (_, "--content-description") => Some("contentDescription"),
+        _ => None,
+    }
 }
 
 fn choice<'a>(name: &str, value: &'a str, choices: &[&str]) -> Result<&'a str, String> {
@@ -307,8 +385,18 @@ fn action_params(
 }
 
 impl HostCommand {
+    pub fn inspection(
+        platform: Platform,
+        kind: InspectionKind,
+        arguments: Option<&Value>,
+        output: InspectionOutput,
+    ) -> Result<Self, String> {
+        Inspection::new(platform, kind, arguments, output).map(Self::Inspection)
+    }
+
     pub fn platform(&self) -> Platform {
         match self {
+            Self::Inspection(operation) => operation.platform,
             Self::Action { platform, .. }
             | Self::DeviceInfo { platform, .. }
             | Self::Screenshot { platform, .. }
@@ -323,6 +411,7 @@ impl HostCommand {
     pub fn request(&self) -> serde_json::Value {
         use crate::read_operations::ReadOperation;
         match self {
+            Self::Inspection(operation) => operation.request(),
             Self::Action { action, params, .. } => action.request(params.clone()),
             Self::DeviceInfo { .. } => ReadOperation::DeviceInfo.request(),
             Self::Screenshot { .. } => ReadOperation::Screenshot.request(),
@@ -335,6 +424,7 @@ impl HostCommand {
     pub fn render(self, response: &[u8], cwd: &std::path::Path) -> anyhow::Result<String> {
         use crate::read_operations::{RpcOutcome, device_info, save_screenshot};
         match self {
+            Self::Inspection(operation) => operation.render(response),
             Self::Action { json: true, .. } => render_action_json(response),
             Self::Action { json: false, .. } => {
                 crate::actions::action_response(response)?;
@@ -401,11 +491,15 @@ fn default_screenshot_name(platform: Platform) -> anyhow::Result<String> {
 
 pub fn command_help(arguments: &[String]) -> Option<String> {
     let (command, options) = arguments.split_first()?;
+    let inspection = inspection_kind(command);
     let action = Action::from_command(command);
     let mut options = options.iter().map(String::as_str);
     loop {
         match options.next()? {
             "-h" | "--help" => break,
+            option if inspection_value(inspection, option).is_some() => {
+                options.next();
+            }
             "-p" | "--platform" => {
                 options.next();
             }
@@ -429,6 +523,9 @@ pub fn command_help(arguments: &[String]) -> Option<String> {
             }
             _ => (),
         }
+    }
+    if let Some(kind) = inspection {
+        return Some(inspection_help(kind).into());
     }
     if let Some(action) = action {
         return Some(action_help(command, action));
@@ -530,4 +627,75 @@ fn action_help(command: &str, action: Action) -> String {
     format!(
         "Usage: visiontest {command} [<options>]{positionals}\n\n  {description}\n\n{scope}Options:\n  --json                        Output one unwrapped JSON result object\n  -p, {platform}\n{extra_option}  -h, --help                    Show this message and exit\n{arguments}"
     )
+}
+
+fn inspection_help(kind: InspectionKind) -> &'static str {
+    match kind {
+        InspectionKind::Find => {
+            "Usage: visiontest find_element [<options>]
+
+  Find a UI element by selectors
+
+Element selectors:
+  --text=<text>                 Exact text match
+  --text-contains=<text>        Partial text match
+  --resource-id=<text>          Resource ID (Android) / accessibility
+                                identifier (iOS)
+  --class-name=<text>           Class name (Android) / element type (iOS)
+  --content-description=<text>  Content description (Android) / label (iOS)
+
+iOS app scope:
+  --bundle-id=<text>  Target app bundle ID on iOS; omit only for Springboard
+
+Options:
+  -p, --platform=(android|ios)  Target platform: android or ios
+  --json                        Print a structured JSON object
+  -h, --help                    Show this message and exit
+"
+        }
+        InspectionKind::Interactive => {
+            "Usage: visiontest get_interactive_elements [<options>]
+
+  Get interactive UI elements
+
+iOS app scope:
+  --bundle-id=<text>  Target app bundle ID on iOS; omit only for Springboard
+
+Compact inspection:
+  --compact         Return compact-v1 JSON
+  --type=<text>     Exact native class name; requires --compact
+  --region=<text>   Center region x,y,width,height in native units; requires
+                    --compact
+  --include-bounds  Keep bounds and centers; requires --compact
+
+Options:
+  -p, --platform=(android|ios)  Target platform: android or ios
+  --include-disabled            Include disabled elements
+  --json                        Print a structured JSON object
+  -h, --help                    Show this message and exit
+"
+        }
+        InspectionKind::Wait { .. } => {
+            "Usage: visiontest wait_for_element [<options>]
+
+  Wait for a UI element to appear (or disappear with --gone)
+
+Options:
+  -p, --platform=(android|ios)  Target platform: android or ios
+  --text=<text>                 Exact text match
+  --text-contains=<text>        Partial text match
+  --resource-id=<text>          Resource ID (Android) / accessibility
+                                identifier (iOS)
+  --class-name=<text>           Class name (Android) / element type (iOS)
+  --content-description=<text>  Content description (Android) / accessibility
+                                label (iOS)
+  --bundle-id=<text>            Bundle ID of the app to search in (iOS only)
+  --timeout=<int>               Max wait in milliseconds (default 10000, max
+                                30000)
+  --gone                        Wait for the element to disappear instead
+  --json                        Output the wait result as JSON
+  -h, --help                    Show this message and exit
+"
+        }
+    }
 }

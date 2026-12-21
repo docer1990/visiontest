@@ -214,7 +214,7 @@ pub fn run_operation(
     command: HostCommand,
     cwd: &Path,
     cancelled: &AtomicBool,
-    can_send: impl FnOnce() -> bool,
+    can_send: impl Fn() -> bool,
 ) -> Result<String, OperationFailure> {
     execute_operation_if(
         command,

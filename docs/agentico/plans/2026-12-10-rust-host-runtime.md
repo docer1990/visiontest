@@ -84,3 +84,49 @@ the linked design, element-waits.md and the compact inspection contract.
   and the Rust host design parity table. Run `cargo build --locked --manifest-path client/Cargo.toml`
   then `python3 client/rust-host-smoke.py client/target/debug/visiontest`.
   Expect exit 0. Run the repository native CLI checks before final review.
+
+## Step 2 of the remaining work for #92
+
+**Branch:** `feat/rust-element-actions` off `feat/rust-element-inspection`.
+Local commits only. Same artifact context. TD-003, TD-008, TD-010, TD-012, TD-016.
+
+The action library owns targeting and request construction. CLI and MCP
+adapt their inputs to those operations. Follow the design's element actions
+section and linked contracts. Use Rust TDD for each change.
+
+### 1. Shared actions, CLI and flows
+
+**Review:** checkpoint
+
+- [ ] Extend client/src/actions.rs, host_cli.rs, main.rs and the shared
+  operation, dispatch and flow paths. Factor target validation into a focused
+  Rust module and reuse selector handling. Add tap_on_element, input_text,
+  long_press, double_tap and swipe_on_element with Kotlin help, platform
+  validation, native request shapes, timeouts, text and JSON results. Keep
+  one dispatch and preserve uncertainty handling. Test parsing, rendering,
+  native deadlines, flow preflight and returned failures in client/tests/host_cli.rs
+  and affected modules. Verify zero failures with
+  `cargo test -q --locked --manifest-path client/Cargo.toml --lib --test host_cli`
+  and `cargo test -q --locked --manifest-path client/Cargo.toml host_flow`.
+
+### 2. MCP element actions
+
+**Review:** checkpoint
+
+- [ ] Add ten Android and iOS tools in client/src/host_mcp.rs and a focused
+  registration module as needed. Match Kotlin schemas, descriptions, tool
+  budgets and output. Reuse shared validation and uncertainty fencing.
+  Test inventory, arguments before queueing, timeouts and returned failures.
+  Run `cargo test -q --locked --manifest-path client/Cargo.toml host_mcp`
+  and expect zero failures.
+
+### 3. Wire coverage and docs
+
+**Review:** checkpoint
+
+- [ ] Exercise both platforms and all five actions in client/rust-host-smoke.py
+  across both CLI modes, MCP and flows. Check single dispatch, invalid
+  arguments, cancellation and controlled disconnect without replay. Update
+  CONTRIBUTING.md and the design parity table. Verify
+  `cargo build --locked --manifest-path client/Cargo.toml` and
+  `python3 client/rust-host-smoke.py client/target/debug/visiontest` exit 0.

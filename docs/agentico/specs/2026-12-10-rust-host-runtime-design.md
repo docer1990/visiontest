@@ -169,3 +169,21 @@ Keep mobile RPCs unchanged. Flow integration belongs to step 4.
 
 Use Rust TDD and Java-free loopback smoke tests on both platforms. Compare
 requests, CLI output, invalid arguments, MCP schemas and results against Kotlin.
+
+## Element actions (issue #92, step 2)
+
+Share validated actions across daemon, standalone, MCP and prepared flow steps
+(TD-003, TD-008, TD-010, TD-012 and TD-016). Follow [element tap](element-tap.md),
+[element swipe](element-swipe.md), [interaction targets](missing-interactions.md)
+and [action output](2026-10-22-action-json-design.md). No mobile RPC changes.
+
+- Use one native action request. Never pre-query the UI or replay a request
+  after a disconnect. Keep confirmed failures separate from uncertain results.
+- Validate scope, selectors, coordinate pairs, input targets and timeouts
+  before device access. Preserve empty text, focused input, iOS app scope
+  and the distinction between text to enter and text used as a selector.
+- Honor the native timeout and transport grace within the caller's deadline.
+  Keep queue time separate from MCP execution time. Shorter flow limits win.
+- Preserve Kotlin tap presentation separately from structured and flow results.
+  Verify all five commands and ten MCP tools with Rust tests and Java-free
+  Android and iOS wire fixtures, including failure and cancellation paths.

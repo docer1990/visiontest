@@ -246,10 +246,19 @@ fn parse(
             match (kind, positional.as_slice()) {
                 (ElementAction::InputText, [text]) => arguments["text"] = json!(text),
                 (ElementAction::Swipe, [direction]) => {
-                    arguments["direction"] = json!(choice("<DIRECTION>", direction, &DIRECTIONS)?);
-                    if let Some(speed) = arguments["speed"].as_str() {
-                        choice("--speed", speed, &SPEEDS)?;
+                    let errors = [
+                        choice("<DIRECTION>", direction, &DIRECTIONS).err(),
+                        arguments["speed"]
+                            .as_str()
+                            .and_then(|speed| choice("--speed", speed, &SPEEDS).err()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>();
+                    if !errors.is_empty() {
+                        return Err(errors.join("\n").into());
                     }
+                    arguments["direction"] = json!(direction);
                 }
                 (ElementAction::InputText, []) => return Err("missing argument text".into()),
                 (ElementAction::Swipe, []) => return Err("missing argument direction".into()),

@@ -49,6 +49,7 @@ impl Job {
                     Err(OperationFailure {
                         code: 1,
                         http_status: None,
+                        received_reply: false,
                         uncertain: false,
                         message: message.into(),
                     })
@@ -68,6 +69,7 @@ pub fn prepare(
     let invalid = || OperationFailure {
         code: 1,
         http_status: None,
+        received_reply: false,
         uncertain: false,
         message: "Invalid daemon execution request".into(),
     };
@@ -100,6 +102,7 @@ pub fn prepare(
             code: host_flow::preflight_code(&error),
             message: format!("{error:#}"),
             http_status: None,
+            received_reply: false,
             uncertain: false,
         };
         let mut flow = host_flow::parse(&args).map_err(usage)?;
@@ -111,6 +114,7 @@ pub fn prepare(
             code: error.code,
             message: error.message,
             http_status: None,
+            received_reply: false,
             uncertain: false,
         })?)
     };
@@ -123,12 +127,15 @@ pub fn prepare(
 }
 
 pub fn execute(job: Job, request: &Request, fences: &Fences) -> ExecutionOutput {
-    match dispatch(job, request, fences) {
-        Ok(result) => result,
-        Err(error) => ExecutionOutput {
+    dispatch(job, request, fences).unwrap_or_else(ExecutionOutput::from)
+}
+
+impl From<OperationFailure> for ExecutionOutput {
+    fn from(error: OperationFailure) -> Self {
+        Self {
             streams: (error.code, String::new(), error.message),
-            received_reply: false,
-        },
+            received_reply: error.received_reply,
+        }
     }
 }
 
@@ -154,7 +161,7 @@ fn dispatch(
         if mutation && fence.load(Ordering::Acquire) {
             return Err(OperationFailure {
                 message: "Platform fenced after an uncertain action. Restart the native backend and daemon before further actions.".into(),
-                code: 1, http_status: None, uncertain: false,
+                code: 1, http_status: None, received_reply: false, uncertain: false,
             });
         }
         admit_target(platform, cwd, &environment, &routing, |program, args| {
@@ -181,6 +188,7 @@ fn dispatch(
         .map_err(|error| OperationFailure {
             code: error.exit_code(),
             http_status: None,
+            received_reply: false,
             uncertain: false,
             message: error.to_string(),
         })

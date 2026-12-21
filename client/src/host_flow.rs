@@ -760,6 +760,7 @@ mod tests {
             deadline,
             || {
                 Err(visiontest::host_operations::OperationFailure {
+                    received_reply: false,
                     code: 4,
                     message: "No available simulator".into(),
                     http_status: None,
@@ -911,6 +912,7 @@ mod tests {
             || {
                 thread::sleep(deadline.saturating_duration_since(Instant::now()));
                 Err(visiontest::host_operations::OperationFailure {
+                    received_reply: false,
                     code: 4,
                     message: "No available simulator".into(),
                     http_status: None,

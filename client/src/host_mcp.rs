@@ -11,8 +11,8 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use visiontest::actions::{
-    Action, DIRECTIONS, DISTANCES, KEY_ACTIONS, SPEEDS, alert_action, has_reserved_number_key,
-    key_params,
+    Action, DIRECTIONS, DISTANCES, ElementAction, KEY_ACTIONS, SPEEDS, alert_action,
+    has_reserved_number_key, key_params,
 };
 use visiontest::host_cli::HostCommand;
 use visiontest::host_operations::{OperationFailure, execute_operation_if};
@@ -358,7 +358,7 @@ fn serve_stream(
                         &job.id,
                         text_result(&PreparedCall::timeout_message(
                             job.call.name,
-                            job.call.timeout_ms,
+                            PreparedCall::queue_budget_ms(&job.call.command, job.call.timeout_ms),
                         )),
                     );
                     if let Err(error) = enqueue_reply(&expiry_output, reply, None) {
@@ -629,6 +629,14 @@ struct PreparedCall {
 }
 
 impl PreparedCall {
+    fn queue_budget_ms(command: &HostCommand, timeout_ms: u64) -> u64 {
+        if command.is_action() {
+            10_000
+        } else {
+            timeout_ms
+        }
+    }
+
     fn timeout_message(name: &str, timeout_ms: u64) -> String {
         format!(
             "Operation timed out: Tool '{name}' timed out after {timeout_ms}ms [Code: ERR_TIMEOUT]"
@@ -647,7 +655,10 @@ impl PreparedCall {
         let text = if action && fence.load(Ordering::Acquire) {
             "Platform fenced after an uncertain action. Inspect the UI and restart the native backend and MCP session before further actions.".into()
         } else if started >= self.queue_deadline {
-            Self::timeout_message(self.name, self.timeout_ms)
+            Self::timeout_message(
+                self.name,
+                Self::queue_budget_ms(&self.command, self.timeout_ms),
+            )
         } else {
             // Record dispatch uncertainty even when the worker suppresses a cancelled reply.
             let deadline = if action {
@@ -762,6 +773,25 @@ fn prepare_call(id: Value, params: &Value) -> Dispatch {
                 30_000,
             )
         }
+        ToolOperation::Action(Action::Element(kind)) => {
+            let command = match HostCommand::element_action(
+                tool.platform,
+                kind,
+                arguments,
+                visiontest::actions::ActionOutput::Mcp,
+            ) {
+                Ok(command) => command,
+                Err(message) => return invalid_argument_reply(&message),
+            };
+            (
+                command,
+                if kind == ElementAction::Swipe {
+                    10_000
+                } else {
+                    45_000
+                },
+            )
+        }
         ToolOperation::Action(action) => {
             let params = match action_arguments(action, arguments) {
                 Ok(params) => params,
@@ -785,13 +815,14 @@ fn prepare_call(id: Value, params: &Value) -> Dispatch {
             10_000,
         ),
     };
+    let queue_ms = PreparedCall::queue_budget_ms(&command, timeout_ms);
     Dispatch::ToolCall(
         id,
         PreparedCall {
             command,
             name: tool.name,
             timeout_ms,
-            queue_deadline: Instant::now() + Duration::from_millis(timeout_ms),
+            queue_deadline: Instant::now() + Duration::from_millis(queue_ms),
         },
     )
 }
@@ -968,6 +999,7 @@ impl Tool {
             self.description.to_owned()
         };
         let schema = match self.operation {
+            ToolOperation::Action(Action::Element(kind)) => element_schema(kind, self.platform),
             ToolOperation::Action(action) => action_schema(action),
             ToolOperation::Inspection(InspectionKind::Interactive) => {
                 interactive_schema(self.platform)
@@ -982,6 +1014,52 @@ impl Tool {
             "inputSchema": schema
         })
     }
+}
+
+fn element_schema(kind: ElementAction, platform: Platform) -> Value {
+    let mut schema = json!({"type":"object","properties":{}});
+    if kind == ElementAction::Swipe {
+        schema["required"] = json!(["direction"]);
+        if matches!(platform, Platform::Android) {
+            return schema;
+        }
+        schema["properties"]["direction"] = json!({"type":"string","enum":DIRECTIONS});
+        schema["properties"]["speed"] = json!({"type":"string","enum":SPEEDS,"default":"normal"});
+    } else {
+        schema["properties"]["timeoutMs"] =
+            json!({"type":"integer","minimum":1,"maximum":30000,"default":10000});
+    }
+    let fields = if kind == ElementAction::InputText {
+        schema["required"] = json!(["text"]);
+        schema["properties"]["text"] = json!({"type":"string"});
+        [
+            "targetText",
+            "targetTextContains",
+            "targetResourceId",
+            "targetClassName",
+            "targetContentDescription",
+        ]
+    } else {
+        [
+            "text",
+            "textContains",
+            "resourceId",
+            "className",
+            "contentDescription",
+        ]
+    };
+    for key in fields {
+        schema["properties"][key] = json!({"type":"string"});
+    }
+    if matches!(platform, Platform::Ios) {
+        schema["properties"]["bundleId"] = json!({"type":"string"});
+    }
+    if matches!(kind, ElementAction::LongPress | ElementAction::DoubleTap) {
+        for key in ["x", "y"] {
+            schema["properties"][key] = json!({"type":"integer","minimum":0});
+        }
+    }
+    schema
 }
 
 fn interactive_schema(platform: Platform) -> Value {
@@ -999,7 +1077,7 @@ fn interactive_schema(platform: Platform) -> Value {
     json!({"type":"object","properties":properties})
 }
 
-const TOOLS: [Tool; 27] = [
+const TOOLS: [Tool; 37] = [
     Tool {
         name: "android_get_device_info",
         platform: Platform::Android,
@@ -1462,6 +1540,106 @@ const TOOLS: [Tool; 27] = [
             "- \"right\" → Finger moves right (previous item)",
         ),
     },
+    Tool {
+        name: "android_swipe_on_element",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::Element(ElementAction::Swipe)),
+        description: r#"Swipe on a specific UI element in a direction.
+The automation server must be running first (use start_automation_server).
+
+PERFECT FOR:
+- Carousels and horizontal scrollers
+- ViewPagers and tab swiping
+- Sliders and seek bars
+- Any scrollable element that isn't full-screen
+
+PARAMETERS:
+- direction (required): "up", "down", "left", "right"
+- At least ONE selector (to find the element):
+  - resourceId: e.g., "com.example:id/carousel"
+  - text: Exact text match
+  - textContains: Partial text match
+  - className: e.g., "androidx.recyclerview.widget.RecyclerView"
+  - contentDescription: Accessibility label
+- speed (optional): "slow", "normal" (default), "fast"
+
+HOW IT WORKS:
+1. Finds the element using the provided selector
+2. Calculates swipe coordinates within the element's bounds
+3. Performs the swipe (70% of element dimension)
+
+EXAMPLES:
+- Carousel next: resourceId="carousel", direction="left"
+- Carousel previous: resourceId="carousel", direction="right"
+- Scroll list in container: className="RecyclerView", direction="up"
+
+USE 'android_swipe_direction' for full-screen scrolling.
+USE 'android_swipe' for precise coordinate control."#,
+    },
+    Tool {
+        name: "tap_on_element",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::Element(ElementAction::Tap)),
+        description: r#"Waits until a matching Android element is actionable, then taps it. Requires a selector; timeoutMs defaults to 10000ms and has a 30000ms maximum. Does not auto-scroll."#,
+    },
+    Tool {
+        name: "android_long_press",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::Element(ElementAction::LongPress)),
+        description: r#"Long-presses exactly one Android target: coordinates or selectors. Selector targets wait until actionable."#,
+    },
+    Tool {
+        name: "android_double_tap",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::Element(ElementAction::DoubleTap)),
+        description: r#"Double-taps exactly one Android target: coordinates or selectors. Selector targets wait until actionable."#,
+    },
+    Tool {
+        name: "android_input_text",
+        platform: Platform::Android,
+        operation: ToolOperation::Action(Action::Element(ElementAction::InputText)),
+        description: r#"Types text into the focused element or an optional selector target.
+Selector targets wait until editable and focused.
+
+WORKFLOW: Prefer tap_on_element with a stable selector to focus a text field,
+then call this tool to type text into it. Use android_tap_by_coordinates only when
+coordinates are the intended target."#,
+    },
+    Tool {
+        name: "ios_swipe_on_element",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::Element(ElementAction::Swipe)),
+        description: r#"Swipe within a matching iOS element. Requires at least one selector. bundleId scopes the app and is not a selector; defaults to Springboard. resourceId is the accessibility identifier, className the element type, and contentDescription the accessibility label. The automation server must be running."#,
+    },
+    Tool {
+        name: "ios_tap_on_element",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::Element(ElementAction::Tap)),
+        description: r#"Waits until a matching iOS element is actionable, then taps it. Requires a selector; bundleId scopes the app and is not a selector. timeoutMs defaults to 10000ms and has a 30000ms maximum. Does not auto-scroll."#,
+    },
+    Tool {
+        name: "ios_long_press",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::Element(ElementAction::LongPress)),
+        description: r#"Long-presses exactly one iOS target: coordinates or selectors. Selector targets wait until actionable."#,
+    },
+    Tool {
+        name: "ios_double_tap",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::Element(ElementAction::DoubleTap)),
+        description: r#"Double-taps exactly one iOS target: coordinates or selectors. Selector targets wait until actionable."#,
+    },
+    Tool {
+        name: "ios_input_text",
+        platform: Platform::Ios,
+        operation: ToolOperation::Action(Action::Element(ElementAction::InputText)),
+        description: r#"Types text into the focused element or an optional selector target.
+Selector targets wait until editable and focused.
+
+WORKFLOW: Prefer ios_tap_on_element with a stable selector to focus a text field,
+then call this tool to type text into it. Use ios_tap_by_coordinates only when
+coordinates are the intended target."#,
+    },
 ];
 
 #[cfg(test)]
@@ -1622,6 +1800,16 @@ mod tests {
                 "ios_handle_alert",
                 "android_swipe_direction",
                 "ios_swipe_direction",
+                "android_swipe_on_element",
+                "tap_on_element",
+                "android_long_press",
+                "android_double_tap",
+                "android_input_text",
+                "ios_swipe_on_element",
+                "ios_tap_on_element",
+                "ios_long_press",
+                "ios_double_tap",
+                "ios_input_text",
             ]
         );
         assert_eq!(
@@ -1662,6 +1850,40 @@ mod tests {
                 "screen points"
             };
             assert!(interactive["description"].as_str().unwrap().contains(units));
+        }
+    }
+
+    #[test]
+    fn element_action_budgets_and_validation() {
+        for (name, args, ms) in [
+            ("ios_tap_on_element", json!({"text":"Go"}), 45000),
+            ("android_input_text", json!({"text":""}), 45000),
+            (
+                "android_swipe_on_element",
+                json!({"text":"Go","direction":"left"}),
+                10000,
+            ),
+        ] {
+            let Dispatch::ToolCall(_, call) =
+                prepare_call(json!(1), &json!({"name":name,"arguments":args}))
+            else {
+                panic!("{name}")
+            };
+            assert_eq!(call.timeout_ms, ms);
+            assert!(call.queue_deadline <= Instant::now() + Duration::from_secs(10));
+            assert!(call.command.is_action());
+        }
+        for (name, args) in [
+            ("ios_long_press", json!({"x":1})),
+            ("android_double_tap", json!({"x":1,"y":1,"text":"Go"})),
+            ("ios_input_text", json!({"text":"","timeoutMs":5})),
+        ] {
+            let Dispatch::Reply(reply) =
+                prepare_call(json!(1), &json!({"name":name,"arguments":args}))
+            else {
+                panic!("{name}")
+            };
+            assert!(reply.to_string().contains("ERR_INVALID_ARG"));
         }
     }
 
@@ -1835,7 +2057,7 @@ mod tests {
             ),
             |_, _| {
                 calls += 1;
-                Err(OperationFailure { code: 3, http_status: None, uncertain: false, message: "iOS automation server is not running. Use 'ios_start_automation_server' first.".into() })
+                Err(OperationFailure { code: 3, http_status: None, received_reply: false, uncertain: false, message: "iOS automation server is not running. Use 'ios_start_automation_server' first.".into() })
             },
         );
         assert_eq!(calls, 1);
@@ -2241,6 +2463,7 @@ mod tests {
                     return Err(OperationFailure {
                         code: 1,
                         http_status: None,
+                        received_reply: false,
                         uncertain: true,
                         message: "interrupted".into(),
                     });

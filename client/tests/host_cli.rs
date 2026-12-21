@@ -727,3 +727,28 @@ fn element_tap_text_requires_confirmed_success_but_json_preserves_returned_failu
         }
     }
 }
+
+#[test]
+fn element_action_combined_errors_follow_cli_order() {
+    let bad = parse(&[
+        "swipe_on_element",
+        "RIGHT",
+        "--text=go",
+        "--speed=FAST",
+        "-p",
+        "android",
+    ])
+    .unwrap_err();
+    assert!(bad.contains("<DIRECTION>") && bad.contains("--speed"));
+    let bad = parse(&[
+        "long_press",
+        "--x=0",
+        "--y=1",
+        "--bundle-id=app",
+        "--timeout=100",
+        "-p",
+        "ios",
+    ])
+    .unwrap_err();
+    assert_eq!(bad, "timeoutMs is only valid with selectors");
+}

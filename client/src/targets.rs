@@ -163,6 +163,9 @@ impl Arguments<'_> {
                 if x < 0 || y < 0 {
                     return Err("Coordinates must be nonnegative".into());
                 }
+                if self.get("timeoutMs").is_some() {
+                    return Err("timeoutMs is only valid with selectors".into());
+                }
                 if params.get("bundleId").is_some() {
                     let option = if mcp { "bundleId" } else { "--bundle-id" };
                     return Err(format!("{option} is only valid with selectors"));

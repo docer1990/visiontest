@@ -12,6 +12,7 @@ pub struct OperationFailure {
     pub http_status: Option<u16>,
     pub message: String,
     pub uncertain: bool,
+    pub received_reply: bool,
 }
 
 pub fn execute_operation_if(
@@ -36,6 +37,7 @@ pub fn execute_operation_if(
         return Err(OperationFailure {
             code: 3,
             http_status: None,
+            received_reply: false,
             uncertain: false,
             message: match platform {
                 Platform::Android => {
@@ -59,6 +61,7 @@ fn failure(message: String) -> OperationFailure {
         code: 1,
         message,
         http_status: None,
+        received_reply: false,
         uncertain: false,
     }
 }
@@ -76,6 +79,7 @@ fn http_failure(error: HttpError, action: bool) -> OperationFailure {
         } else {
             error.to_string()
         },
+        received_reply: false,
         uncertain,
     }
 }
@@ -120,7 +124,10 @@ fn execute_healthy(
     match command.render(&raw, cwd) {
         Ok(result) => Ok(result),
         Err(error) if error.is::<crate::host_cli::ConfirmedTapFailure>() => {
-            protocol_failure(mcp_action, error)
+            protocol_failure(mcp_action, error).map_err(|error| OperationFailure {
+                received_reply: true,
+                ..error
+            })
         }
         Err(error) if action => Err(OperationFailure {
             uncertain: true,
@@ -419,6 +426,7 @@ mod tests {
                 } else {
                     let failure = reply.unwrap_err();
                     assert_eq!(failure.uncertain, uncertain);
+                    assert_eq!(failure.received_reply, !uncertain);
                     assert_eq!(failure.message.contains("do not replay"), uncertain);
                     if !uncertain {
                         assert_eq!(failure.message, "Element tap failed: blocked");

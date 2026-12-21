@@ -581,6 +581,40 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
+    fn confirmed_tap_failure_reaches_completion_frame() -> Result<()> {
+        let output = ExecutionOutput::from(visiontest::host_operations::OperationFailure {
+            code: 1,
+            http_status: None,
+            message: "Element tap failed: blocked".into(),
+            uncertain: false,
+            received_reply: true,
+        });
+        let (client, server) = UnixStream::pair()?;
+        let interrupted = AtomicBool::new(false);
+        let reader = Connection::new(client, &interrupted)?;
+        let writer = Connection::new(server, &interrupted)?;
+        let (code, stdout, stderr) = output.streams;
+        respond(
+            &writer,
+            "tap",
+            code,
+            &stdout,
+            &stderr,
+            output.received_reply,
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let frame = reader.receive(deadline, || Ok(()))?;
+            if frame["kind"] == "completion" {
+                assert_eq!(frame["exitCode"], 1);
+                assert_eq!(frame["receivedActionReply"], true);
+                return Ok(());
+            }
+            assert_eq!(frame["kind"], "stderr");
+        }
+    }
+
+    #[test]
     fn regression_idle_shutdown_preserves_fences_until_explicit_stop() {
         let host = test_host("test");
         host.state.lock().unwrap().last_activity = Instant::now() - IDLE;

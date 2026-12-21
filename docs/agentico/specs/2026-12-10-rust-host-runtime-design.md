@@ -35,6 +35,7 @@ defines the shipped tool set. These are the comparison inventories for the port.
 | `press_back`, `clear_text`, `press_key` | Android, CLI text and JSON, MCP, and flows | Wire fixtures verify platform rejection, key validation, and returned failures |
 | `dismiss_keyboard`, `handle_alert` | iOS, CLI text and JSON, MCP, and flows | Wire fixtures verify app scoping and alert parameters |
 | `flow` | Daemon and standalone execution of the ported actions, with `--step`, `--file`, and `--stdin`, per-step and total deadlines, and text or JSON reports | Wire fixtures verify demand-driven stdin, full preflight, and a controlled disconnect after the first POST |
+| `tap_on_element`, `input_text`, `long_press`, `double_tap`, `swipe_on_element` | Android and iOS, daemon and standalone CLI text and JSON, ten MCP tools and flow steps | Fixtures verify targeting, validation, confirmed failures and no replay after disconnection or cancellation |
 | Remaining device CLI commands and MCP tools | Kotlin distribution | Port and verify against the contract inventories above |
 | Installer and release | Kotlin distribution | Java-free install and upgrade checks remain open |
 
@@ -100,7 +101,8 @@ defines the shipped tool set. These are the comparison inventories for the port.
   buffered by the reader. Each reply stays on its own JSON line. Send the
   batch before reading more input. If another slot is needed while all ten
   are occupied, abort the session and cancel queued work.
-  Once admitted, an action gets a fresh ten seconds to execute.
+  Once admitted, element taps, text input, long presses and double taps get
+  45 seconds to execute. Other actions get ten seconds.
 - An uncertain MCP action fences that platform for the remaining session,
   even when cancellation suppresses the reply. Reads and actions on the
   other platform remain available. Cancellation before dispatch does not
@@ -169,3 +171,21 @@ Keep mobile RPCs unchanged. Flow integration belongs to step 4.
 
 Use Rust TDD and Java-free loopback smoke tests on both platforms. Compare
 requests, CLI output, invalid arguments, MCP schemas and results against Kotlin.
+
+## Element actions (issue #92, step 2)
+
+Share validated actions across daemon, standalone, MCP and prepared flow steps
+(TD-003, TD-008, TD-010, TD-012 and TD-016). Follow [element tap](element-tap.md),
+[element swipe](element-swipe.md), [interaction targets](missing-interactions.md)
+and [action output](2026-10-22-action-json-design.md). No mobile RPC changes.
+
+- Use one native action request. Never pre-query the UI or replay a request
+  after a disconnect. Keep confirmed failures separate from uncertain results.
+- Validate scope, selectors, coordinate pairs, input targets and timeouts
+  before device access. Preserve empty text, focused input, iOS app scope
+  and the distinction between text to enter and text used as a selector.
+- Honor the native timeout and transport grace within the caller's deadline.
+  Keep queue time separate from MCP execution time. Shorter flow limits win.
+- Preserve Kotlin tap presentation separately from structured and flow results.
+  Verify all five commands and ten MCP tools with Rust tests and Java-free
+  Android and iOS wire fixtures, including failure and cancellation paths.

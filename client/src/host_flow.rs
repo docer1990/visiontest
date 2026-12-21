@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use visiontest::actions::action_response;
 use visiontest::host_cli::HostCommand;
 use visiontest::host_http::{HostHttp, HttpError};
-use visiontest::host_operations::send_rpc_if;
+use visiontest::host_operations::{rpc_deadline, send_rpc_if};
 use visiontest::read_operations::{Platform, RpcOutcome};
 
 const STEP_BUDGET: Duration = Duration::from_secs(35);
@@ -602,8 +602,14 @@ fn perform_step(
             "Automation server is not running. Run 'start_automation_server' first.",
         ));
     }
-    let raw = send_rpc_if(http, &command.request(), deadline, cancelled, can_send)
-        .map_err(Failure::from_http)?;
+    let raw = send_rpc_if(
+        http,
+        &command.request(),
+        rpc_deadline(command, deadline),
+        cancelled,
+        can_send,
+    )
+    .map_err(Failure::from_http)?;
     classify_response(&raw, deadline)
 }
 
@@ -754,6 +760,7 @@ mod tests {
             deadline,
             || {
                 Err(visiontest::host_operations::OperationFailure {
+                    received_reply: false,
                     code: 4,
                     message: "No available simulator".into(),
                     http_status: None,
@@ -905,6 +912,7 @@ mod tests {
             || {
                 thread::sleep(deadline.saturating_duration_since(Instant::now()));
                 Err(visiontest::host_operations::OperationFailure {
+                    received_reply: false,
                     code: 4,
                     message: "No available simulator".into(),
                     http_status: None,

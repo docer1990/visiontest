@@ -16,6 +16,7 @@ from contextlib import ExitStack, contextmanager
 
 
 MUTATIONS = {
+    "ui.tapOnElement", "ui.inputText", "ui.longPress", "ui.doubleTap", "ui.swipeOnElement",
     "ui.tapByCoordinates", "ui.swipe", "ui.swipeByDirection", "device.pressHome",
     "device.pressBack", "ui.clearText", "ui.pressKey", "ui.dismissKeyboard", "ui.handleAlert",
 }
@@ -137,6 +138,66 @@ def tool_call(request_id, name, arguments):
         "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
         "params": {"name": name, "arguments": arguments},
     }) + "\n").encode()
+
+
+def check_element_cancellation(binary, env, root, platform, server):
+    entered, release = threading.Event(), threading.Event()
+    name = platform + "_input_text"
+    before = len(server.actions)
+    with subprocess.Popen([binary, "serve"], env=env, cwd=root, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+        server.hold = ("action", entered, release)
+        try:
+            client.stdin.write(tool_call(1, name, {"text": "first"}))
+            client.stdin.flush()
+            assert entered.wait(timeout=5)
+            cancel = b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}\n'
+            output, errors = client.communicate(cancel + tool_call(2, name, {"text": "second"}), timeout=5)
+            assert client.returncode == 0 and json.loads(output)["id"] == 2, (output, errors)
+            assert b"fenced" in output and server.actions[before:] == [("ui.inputText", {"text": "first"})]
+        finally:
+            release.set()
+            server.hold = None
+            if client.poll() is None:
+                client.kill()
+
+
+def check_element_actions(cli, platform, server):
+    prefix = platform + "_"
+    cases = [
+        ("tap_on_element", "--text Save", "ui.tapOnElement", {"text": "Save", "timeoutMs": 10000}),
+        ("input_text", "hello --target-resource-id field", "ui.inputText",
+         {"text": "hello", "targetResourceId": "field", "timeoutMs": 10000}),
+        ("long_press", "--x 0 --y 20", "ui.longPress", {"x": 0, "y": 20}),
+        ("double_tap", "--text Save --timeout 100", "ui.doubleTap", {"text": "Save", "timeoutMs": 100}),
+        ("swipe_on_element", "left --text Card", "ui.swipeOnElement",
+         {"direction": "left", "speed": "normal", "text": "Card"}),
+    ]
+    for command, options, method, params in cases:
+        for mode in ((), ("--standalone",)):
+            before = len(server.actions)
+            call = cli(*mode, command, "-p", platform, *options.split(), "--json")
+            assert call.returncode == 0 and json.loads(call.stdout)["success"], call
+            assert server.actions[before:] == [(method, params)]
+        name = command if platform == "android" and command == "tap_on_element" else prefix + command
+        before = len(server.actions)
+        reply = cli("serve", input_data=tool_call(1, name, params))
+        assert json.loads(json.loads(reply.stdout)["result"]["content"][0]["text"])["result"]["success"]
+        assert server.actions[before:] == [(method, params)]
+    before = len(server.actions)
+    steps = [arg for cmd, opts, _, _ in cases for arg in ("--step", f"{cmd} {opts}")]
+    invalid = cli("flow", "-p", platform, *steps, "--step", "double_tap --x 1")
+    assert invalid.returncode == 2 and len(server.actions) == before
+    flow = cli("flow", "-p", platform, *steps, "--json")
+    assert flow.returncode == 0 and server.actions[before:] == [(m, p) for _, _, m, p in cases], flow
+    server.action_reply = None
+    try:
+        before = len(server.actions)
+        lost = cli("--standalone", "flow", "-p", platform, *steps, "--json")
+        assert lost.returncode == 1 and b"do not replay" in lost.stderr, lost
+        assert server.actions[before:] == [(cases[0][2], cases[0][3])]
+    finally:
+        server.action_reply = {"result": {"success": True, "extra": "preserved"}}
 
 
 def check_inspection(cli, platform, server):
@@ -446,7 +507,7 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         responses = {message["id"]: message for message in map(json.loads, mcp.stdout.splitlines())}
         assert responses[1]["result"]["serverInfo"]["name"] == "vision-test", responses
         tools = responses[2]["result"]["tools"]
-        assert len(tools) == 27, [tool["name"] for tool in tools]
+        assert len(tools) == 37, [tool["name"] for tool in tools]
         for request_id in (5, 6):
             assert json.loads(responses[request_id]["result"]["content"][0]["text"])["result"]["hierarchy"] == "<hierarchy/>"
         assert responses[7]["result"]["content"][0]["text"] == (
@@ -477,6 +538,8 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         android = servers[9008]
         ios = servers[9009]
         for platform, backend in (("android", android), ("ios", ios)):
+            check_element_actions(cli, platform, backend)
+            check_element_cancellation(binary, env, root, platform, backend)
             check_inspection(cli, platform, backend)
             check_wait_cancellation(binary, env, root, platform, backend)
         timeout_env = dict(env, VISIONTEST_DAEMON_DIR=str(root / "timeout-daemon"))

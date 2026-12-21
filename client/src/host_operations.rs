@@ -12,6 +12,7 @@ pub struct OperationFailure {
     pub http_status: Option<u16>,
     pub message: String,
     pub uncertain: bool,
+    pub received_reply: bool,
 }
 
 pub fn execute_operation_if(
@@ -36,6 +37,7 @@ pub fn execute_operation_if(
         return Err(OperationFailure {
             code: 3,
             http_status: None,
+            received_reply: false,
             uncertain: false,
             message: match platform {
                 Platform::Android => {
@@ -59,6 +61,7 @@ fn failure(message: String) -> OperationFailure {
         code: 1,
         message,
         http_status: None,
+        received_reply: false,
         uncertain: false,
     }
 }
@@ -76,8 +79,23 @@ fn http_failure(error: HttpError, action: bool) -> OperationFailure {
         } else {
             error.to_string()
         },
+        received_reply: false,
         uncertain,
     }
+}
+
+pub fn rpc_deadline(command: &HostCommand, outer: Instant) -> Instant {
+    let timeout = match command {
+        HostCommand::Action {
+            action: crate::actions::Action::Element(_),
+            params,
+            ..
+        } => params["timeoutMs"]
+            .as_u64()
+            .map(|ms| Duration::from_millis(ms + 10_000)),
+        _ => None,
+    };
+    outer.min(Instant::now() + timeout.unwrap_or(Duration::from_secs(30)))
 }
 
 fn execute_healthy(
@@ -93,10 +111,24 @@ fn execute_healthy(
         return poll(inspection, gone, timeout, deadline, cancelled, send);
     }
     let action = command.is_action();
-    let raw = send(deadline).map_err(|error| http_failure(error, action))?;
+    let raw =
+        send(rpc_deadline(&command, deadline)).map_err(|error| http_failure(error, action))?;
+    let mcp_action = matches!(
+        &command,
+        HostCommand::Action {
+            output: crate::actions::ActionOutput::Mcp,
+            ..
+        }
+    );
     let mcp_inspection = matches!(&command, HostCommand::Inspection(inspection) if inspection.output == InspectionOutput::Mcp);
     match command.render(&raw, cwd) {
         Ok(result) => Ok(result),
+        Err(error) if error.is::<crate::host_cli::ConfirmedTapFailure>() => {
+            protocol_failure(mcp_action, error).map_err(|error| OperationFailure {
+                received_reply: true,
+                ..error
+            })
+        }
         Err(error) if action => Err(OperationFailure {
             uncertain: true,
             ..failure(format!(
@@ -191,7 +223,7 @@ pub fn send_rpc_if(
 ) -> Result<Vec<u8>, HttpError> {
     http.post_json_if(
         request.to_string().as_bytes(),
-        deadline.min(Instant::now() + Duration::from_secs(30)),
+        deadline,
         cancelled,
         can_send,
     )
@@ -340,6 +372,122 @@ mod tests {
             )
             .unwrap();
             assert!(output.contains(code), "{output}");
+        }
+    }
+
+    #[test]
+    fn tap_failures_only_fence_on_unconfirmed_replies() {
+        use crate::actions::{ActionOutput, ElementAction};
+        let command = |output| {
+            HostCommand::element_action(
+                Platform::Android,
+                ElementAction::Tap,
+                Some(&json!({"text":"Go"})),
+                output,
+            )
+            .unwrap()
+        };
+        for (raw, uncertain) in [
+            (
+                r#"{"jsonrpc":"2.0","id":1,"result":{"success":false,"error":"blocked"}}"#,
+                false,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"blocked"}}"#,
+                false,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":2,"result":{"success":false}}"#,
+                true,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"result":{"success":"false"}}"#,
+                true,
+            ),
+        ] {
+            for output in [ActionOutput::Text, ActionOutput::Mcp] {
+                let mut sent = 0;
+                let reply = execute_healthy(
+                    command(output),
+                    Path::new("."),
+                    Instant::now() + Duration::from_secs(45),
+                    &AtomicBool::new(false),
+                    |_| {
+                        sent += 1;
+                        Ok(raw.as_bytes().to_vec())
+                    },
+                );
+                assert_eq!(sent, 1);
+                if output == ActionOutput::Mcp && !uncertain {
+                    assert_eq!(
+                        reply.unwrap(),
+                        "Command execution failed (code: -1): Element tap failed: blocked [Code: ERR_CMD_FAILED]"
+                    );
+                } else {
+                    let failure = reply.unwrap_err();
+                    assert_eq!(failure.uncertain, uncertain);
+                    assert_eq!(failure.received_reply, !uncertain);
+                    assert_eq!(failure.message.contains("do not replay"), uncertain);
+                    if !uncertain {
+                        assert_eq!(failure.message, "Element tap failed: blocked");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn element_action_deadlines_include_native_grace_and_respect_the_outer_limit() {
+        use crate::actions::{ActionOutput, ElementAction};
+        for (kind, args, expected_ms) in [
+            (
+                ElementAction::Tap,
+                json!({"text":"Go","timeoutMs":30000}),
+                40000,
+            ),
+            (
+                ElementAction::InputText,
+                json!({"text":"","targetText":"Name","timeoutMs":1}),
+                10001,
+            ),
+            (ElementAction::LongPress, json!({"resourceId":"id"}), 20000),
+            (ElementAction::DoubleTap, json!({"x":0,"y":0}), 30000),
+            (
+                ElementAction::Swipe,
+                json!({"direction":"left","text":"Go"}),
+                30000,
+            ),
+        ] {
+            for outer in [1, 45] {
+                let command = HostCommand::element_action(
+                    Platform::Ios,
+                    kind,
+                    Some(&args),
+                    ActionOutput::Text,
+                )
+                .unwrap();
+                let started = Instant::now();
+                let limit = started + Duration::from_secs(outer);
+                let mut sent = 0;
+                execute_healthy(
+                    command,
+                    Path::new("."),
+                    limit,
+                    &AtomicBool::new(false),
+                    |deadline| {
+                        let budget = Duration::from_millis(expected_ms);
+                        assert!(deadline >= (started + budget).min(limit));
+                        assert!(
+                            deadline <= (Instant::now() + budget).min(limit),
+                            "{kind:?} {deadline:?}"
+                        );
+                        sent += 1;
+                        Ok(br#"{"jsonrpc":"2.0","id":1,"result":{"success":true}}"#.to_vec())
+                    },
+                )
+                .unwrap();
+                assert_eq!(sent, 1);
+            }
         }
     }
 }

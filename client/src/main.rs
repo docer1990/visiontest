@@ -412,7 +412,7 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
         [arg] if matches!(arg.as_str(), "--help" | "-h") => {
             writeln!(
                 io::stdout().lock(),
-                "Usage: visiontest <get_device_info|screenshot|get_ui_hierarchy|find_element|get_interactive_elements|wait_for_element|tap_by_coordinates|swipe|swipe_direction|press_home|press_back|clear_text|press_key|dismiss_keyboard|handle_alert|flow|daemon|init|serve>"
+                "Usage: visiontest <get_device_info|screenshot|get_ui_hierarchy|find_element|get_interactive_elements|wait_for_element|tap_by_coordinates|tap_on_element|input_text|long_press|double_tap|swipe|swipe_direction|swipe_on_element|press_home|press_back|clear_text|press_key|dismiss_keyboard|handle_alert|flow|daemon|init|serve>"
             )?;
             return Ok(0);
         }

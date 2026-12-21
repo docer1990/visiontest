@@ -41,6 +41,8 @@ pub enum Mode {
     Mcp,
 }
 
+pub const MCP_FENCED: &str = "Platform fenced after an uncertain action. Inspect the UI and restart the native backend and MCP session before further actions.";
+
 pub struct Context<'a> {
     pub platform: Platform,
     pub cwd: &'a Path,
@@ -48,6 +50,8 @@ pub struct Context<'a> {
     pub target: Option<&'a str>,
     pub deadline: Instant,
     pub cancelled: &'a AtomicBool,
+    pub warn: &'a dyn Fn(&str),
+    pub fenced: bool,
     pub can_send: &'a dyn Fn() -> bool,
     pub mode: Mode,
 }
@@ -66,6 +70,14 @@ fn no_device(message: impl Into<String>) -> OperationFailure {
     OperationFailure {
         code: 4,
         ..failure(message)
+    }
+}
+
+fn reported_error(ctx: &Context<'_>, message: String, prefix: &str, code: &str) -> Result<String> {
+    if ctx.mode == Mode::Mcp {
+        Ok(format!("{prefix}: {message} [Code: {code}]"))
+    } else {
+        Err(failure(message))
     }
 }
 
@@ -97,7 +109,7 @@ fn code_root() -> Option<PathBuf> {
 impl Context<'_> {
     pub fn execute(&self, op: &Operation, json: bool) -> Result<String> {
         self.check()?;
-        match op {
+        let result = match op {
             Operation::Available | Operation::List | Operation::Info(_) | Operation::Launch(_) => {
                 devices::execute(self, op, json)
             }
@@ -105,6 +117,23 @@ impl Context<'_> {
                 Platform::Android => android::execute(self, op),
                 Platform::Ios => ios::execute(self, op),
             },
+        };
+        match (self.platform, result) {
+            (Platform::Android, Err(error)) if error.message == "Unable to start ADB" => {
+                reported_error(
+                    self,
+                    error.message,
+                    "ADB initialization failed",
+                    "ERR_ADB_INIT",
+                )
+            }
+            (Platform::Ios, Err(error)) if error.http_status.is_some() => reported_error(
+                self,
+                error.message,
+                "iOS simulator error",
+                "ERR_IOS_SIMULATOR",
+            ),
+            (_, result) => result,
         }
     }
 
@@ -211,7 +240,10 @@ impl Context<'_> {
         } else {
             5
         };
-        let mutation = args.first() == Some(&"launch");
+        let mutation = matches!(args.first(), Some(&("boot" | "bootstatus" | "launch")));
+        if mutation && self.fenced {
+            return Err(failure(MCP_FENCED));
+        }
         self.output(
             self.command("xcrun")?.arg("simctl").args(args),
             mutation,

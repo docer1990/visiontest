@@ -129,7 +129,33 @@ pub fn prepare(
 }
 
 pub fn execute(job: Job, request: &Request, fences: &Fences) -> ExecutionOutput {
-    dispatch(job, request, fences).unwrap_or_else(ExecutionOutput::from)
+    with_warnings(|warn| dispatch(job, request, fences, warn))
+}
+
+fn with_warnings(
+    run: impl FnOnce(&dyn Fn(&str)) -> Result<ExecutionOutput, OperationFailure>,
+) -> ExecutionOutput {
+    let warnings = std::cell::RefCell::new(String::new());
+    let mut output = run(&|message| {
+        let mut warnings = warnings.borrow_mut();
+        warnings.push_str(message);
+        warnings.push('\n');
+    })
+    .unwrap_or_else(ExecutionOutput::from);
+    output.streams.2.insert_str(0, &warnings.into_inner());
+    output
+}
+
+fn finish_admission(
+    admission: Result<Option<String>, AdmissionError>,
+    cancelled: &AtomicBool,
+    accepted: impl FnOnce(&Option<String>),
+    cleanup: impl FnOnce(),
+) -> Result<Option<String>, AdmissionError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(AdmissionError::Rejected("Request cancelled".into()));
+    }
+    admission.inspect(accepted).inspect_err(|_| cleanup())
 }
 
 impl From<OperationFailure> for ExecutionOutput {
@@ -145,6 +171,7 @@ fn dispatch(
     job: Job,
     request: &Request,
     fences: &Fences,
+    warn: &dyn Fn(&str),
 ) -> Result<ExecutionOutput, OperationFailure> {
     let cancelled = &request.cancelled;
     let Job {
@@ -167,7 +194,6 @@ fn dispatch(
                 code: 1, http_status: None, received_reply: false, uncertain: false,
             });
         }
-        management::check_config(cwd, &environment);
         let admission = if diagnostics {
             match platform {
                 Platform::Android => {
@@ -200,20 +226,24 @@ fn dispatch(
             })
             .map(Some)
         };
-        admission
-            .inspect(|target| {
+        finish_admission(
+            admission,
+            cancelled,
+            |target| {
+                management::check_config(cwd, &environment);
                 if let Some(target) = target {
                     management::admit(platform, target)
                 }
-            })
-            .inspect_err(|_| management::cleanup())
-            .map_err(|error| OperationFailure {
-                code: error.exit_code(),
-                http_status: None,
-                received_reply: false,
-                uncertain: false,
-                message: error.to_string(),
-            })
+            },
+            management::cleanup,
+        )
+        .map_err(|error| OperationFailure {
+            code: error.exit_code(),
+            http_status: None,
+            received_reply: false,
+            uncertain: false,
+            message: error.to_string(),
+        })
     };
     Ok(match prepared {
         Prepared::Flow(flow, deadline) => flow.run(
@@ -234,8 +264,7 @@ fn dispatch(
                 cancelled,
                 || request.can_send(),
                 &environment,
-                target.as_deref(),
-                Mode::Daemon,
+                CliMode::Daemon(target.as_deref(), warn),
             )
             .inspect_err(|error| {
                 if error.uncertain {
@@ -251,14 +280,18 @@ fn dispatch(
     })
 }
 
+pub enum CliMode<'a> {
+    Standalone,
+    Daemon(Option<&'a str>, &'a dyn Fn(&str)),
+}
+
 pub fn run_operation(
     command: HostCommand,
     cwd: &Path,
     cancelled: &AtomicBool,
     can_send: impl Fn() -> bool,
     environment: &BTreeMap<String, String>,
-    target: Option<&str>,
-    mode: Mode,
+    mode: CliMode<'_>,
 ) -> Result<String, OperationFailure> {
     let budget = if matches!(
         command,
@@ -283,7 +316,16 @@ pub fn run_operation(
     } else {
         35
     };
+    let print_warning = |message: &str| {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "{message}");
+    };
+    let (mode, target, warn) = match mode {
+        CliMode::Standalone => (Mode::Standalone, None, &print_warning as &dyn Fn(&str)),
+        CliMode::Daemon(target, warn) => (Mode::Daemon, target, warn),
+    };
     let ctx = management::Context {
+        warn,
         platform: command.platform(),
         cwd,
         environment,
@@ -291,6 +333,7 @@ pub fn run_operation(
         mode,
         deadline: Instant::now() + Duration::from_secs(budget),
         cancelled,
+        fenced: false,
         can_send: &can_send,
     };
     execute_operation_if(command, &ctx).map_err(|mut error| {
@@ -317,6 +360,68 @@ fn command_output(stdout: String, action: bool, limit: usize) -> (u8, String, St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cancelled_admission_skips_session_updates_and_cleanup() {
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            finish_admission(
+                Err(AdmissionError::Rejected("cancelled".into())),
+                &cancelled,
+                |_| panic!(),
+                || panic!()
+            )
+            .is_err()
+        );
+        assert!(
+            finish_admission(Ok(Some("A".into())), &cancelled, |_| panic!(), || panic!()).is_err()
+        );
+        cancelled.store(false, Ordering::Release);
+        let mut cleaned = false;
+        assert!(
+            finish_admission(
+                Err(AdmissionError::Rejected("failed".into())),
+                &cancelled,
+                |_| panic!(),
+                || cleaned = true
+            )
+            .is_err()
+        );
+        assert!(cleaned);
+    }
+
+    #[test]
+    fn daemon_warnings_precede_errors_and_leave_stdout_intact() {
+        for code in [0, 1] {
+            let output = with_warnings(|warn| {
+                warn("missing override");
+                if code == 0 {
+                    Ok(ExecutionOutput {
+                        streams: (0, "ok".into(), String::new()),
+                        received_reply: true,
+                    })
+                } else {
+                    Err(OperationFailure {
+                        code,
+                        message: "failed".into(),
+                        uncertain: false,
+                        http_status: None,
+                        received_reply: false,
+                    })
+                }
+            });
+            assert_eq!(output.streams.0, code);
+            assert_eq!(output.streams.1, if code == 0 { "ok" } else { "" });
+            assert_eq!(
+                output.streams.2,
+                if code == 0 {
+                    "missing override\n"
+                } else {
+                    "missing override\nfailed"
+                }
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

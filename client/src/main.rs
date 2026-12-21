@@ -445,8 +445,7 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
                 &interrupted,
                 || true,
                 &caller_environment(),
-                None,
-                visiontest::management::Mode::Standalone,
+                host_dispatch::CliMode::Standalone,
             ) {
                 Ok(mut output) => {
                     output.push('\n');

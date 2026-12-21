@@ -42,7 +42,7 @@ pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
         Some(stdout.as_fd()),
         version,
         interrupted,
-        |command, deadline, cancelled| {
+        |command, deadline, cancelled, fenced| {
             let ctx = visiontest::management::Context {
                 platform: command.platform(),
                 cwd: &cwd,
@@ -51,6 +51,10 @@ pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
                 deadline,
                 cancelled,
                 mode: visiontest::management::Mode::Mcp,
+                fenced,
+                warn: &|message| {
+                    let _ = writeln!(io::stderr().lock(), "{message}");
+                },
                 can_send: &|| {
                     !interrupted.load(Ordering::Acquire) && check_reply_pipe(stdout.as_fd()).is_ok()
                 },
@@ -351,7 +355,7 @@ fn serve_stream(
     reply_fd: Option<BorrowedFd<'_>>,
     version: &str,
     interrupted: &AtomicBool,
-    mut execute: impl FnMut(HostCommand, Instant, &AtomicBool) -> Result<String, OperationFailure>
+    mut execute: impl FnMut(HostCommand, Instant, &AtomicBool, bool) -> Result<String, OperationFailure>
     + Send,
 ) -> Result<()> {
     let queue = &CallQueue::default();
@@ -659,7 +663,12 @@ impl PreparedCall {
 
     fn run(
         self,
-        execute: &mut impl FnMut(HostCommand, Instant, &AtomicBool) -> Result<String, OperationFailure>,
+        execute: &mut impl FnMut(
+            HostCommand,
+            Instant,
+            &AtomicBool,
+            bool,
+        ) -> Result<String, OperationFailure>,
         cancelled: &AtomicBool,
         fences: &Fences,
     ) -> Value {
@@ -667,8 +676,9 @@ impl PreparedCall {
         let fence = fences.platform(platform);
         let action = self.command.is_action();
         let started = Instant::now();
-        let text = if action && fence.load(Ordering::Acquire) {
-            "Platform fenced after an uncertain action. Inspect the UI and restart the native backend and MCP session before further actions.".into()
+        let fenced = fence.load(Ordering::Acquire);
+        let text = if action && fenced {
+            visiontest::management::MCP_FENCED.into()
         } else if started >= self.queue_deadline {
             Self::timeout_message(
                 self.name,
@@ -681,12 +691,15 @@ impl PreparedCall {
             } else {
                 self.queue_deadline
             };
-            let result = execute(self.command, deadline, cancelled);
+            let result = execute(self.command, deadline, cancelled, fenced);
             if result.as_ref().is_err_and(|error| error.uncertain) {
                 fence.store(true, Ordering::Release);
             }
             match result {
                 Ok(text) => text,
+                Err(error) if fenced && error.message == visiontest::management::MCP_FENCED => {
+                    error.message
+                }
                 Err(error) if !error.uncertain && Instant::now() >= deadline => {
                     Self::timeout_message(self.name, self.timeout_ms)
                 }
@@ -1883,7 +1896,7 @@ mod tests {
             None,
             "1.0.1",
             &AtomicBool::new(false),
-            |command, deadline, _| execute(command, deadline),
+            |command, deadline, _, _| execute(command, deadline),
         )
         .unwrap();
         String::from_utf8(output)
@@ -2200,7 +2213,7 @@ mod tests {
                 };
                 assert_eq!(call.timeout_ms, 35_000);
                 let result = call.run(
-                    &mut |command, _, _| {
+                    &mut |command, _, _, _| {
                         assert_eq!(command.request()["method"], "ui.findElement");
                         assert_eq!(command.request()["params"], selectors);
                         Ok(command
@@ -2367,7 +2380,7 @@ mod tests {
             None,
             "test",
             &AtomicBool::new(false),
-            |_, _, _| panic!("ping dispatched a tool"),
+            |_, _, _, _| panic!("ping dispatched a tool"),
         )
         .unwrap();
         let replies: Vec<Value> = output
@@ -2483,7 +2496,7 @@ mod tests {
         let start = Instant::now();
         let mut observed = None;
         call.run(
-            &mut |_, deadline, _| {
+            &mut |_, deadline, _, _| {
                 observed = Some(deadline);
                 Ok("ok".into())
             },
@@ -2495,7 +2508,7 @@ mod tests {
         let mut expired = prepare();
         expired.queue_deadline = Instant::now();
         let result = expired.run(
-            &mut |_, _, _| panic!("expired action dispatched"),
+            &mut |_, _, _, _| panic!("expired action dispatched"),
             &cancelled,
             &fences,
         );
@@ -2569,7 +2582,7 @@ mod tests {
             Some(writer.as_fd()),
             "test",
             &AtomicBool::new(false),
-            |_, _, _| {
+            |_, _, _, _| {
                 dispatched = true;
                 Ok("ok".into())
             },
@@ -2611,7 +2624,7 @@ mod tests {
             Some(writer.as_fd()),
             "test",
             &AtomicBool::new(false),
-            |_, _, cancelled| {
+            |_, _, cancelled, _| {
                 calls += 1;
                 started_tx.send(()).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(2);
@@ -2657,7 +2670,7 @@ mod tests {
             None,
             "test",
             &AtomicBool::new(false),
-            |command, deadline, cancelled| {
+            |command, deadline, cancelled, _| {
                 calls.push(command.request()["method"].clone());
                 if calls.len() == 1 {
                     started_tx.send(()).unwrap();
@@ -2778,7 +2791,7 @@ mod tests {
             None,
             "1.0.1",
             &AtomicBool::new(false),
-            |_, _, cancelled| {
+            |_, _, cancelled, _| {
                 started_tx.send(()).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while !cancelled.load(Ordering::Acquire) {
@@ -2841,7 +2854,7 @@ mod tests {
             None,
             "1.0.1",
             &AtomicBool::new(false),
-            |command, _, cancelled| {
+            |command, _, cancelled, _| {
                 attempts += 1;
                 if matches!(command.platform(), Platform::Android) {
                     started_tx.send(()).unwrap();

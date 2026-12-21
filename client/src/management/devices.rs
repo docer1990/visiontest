@@ -1,4 +1,4 @@
-use super::{Context, Mode, Operation, Result, failure, no_device};
+use super::{Context, Operation, Result, failure, no_device, reported_error};
 use crate::read_operations::Platform;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -8,32 +8,8 @@ use std::time::Duration;
 
 pub(super) fn execute(ctx: &Context<'_>, op: &Operation, json: bool) -> Result<String> {
     match ctx.platform {
-        Platform::Android => match android(ctx, op, json) {
-            Err(error) if error.message == "Unable to start ADB" => reported_error(
-                ctx,
-                error.message,
-                "ADB initialization failed",
-                "ERR_ADB_INIT",
-            ),
-            result => result,
-        },
-        Platform::Ios => match ios(ctx, op, json) {
-            Err(error) if error.http_status.is_some() => reported_error(
-                ctx,
-                error.message,
-                "iOS simulator error",
-                "ERR_IOS_SIMULATOR",
-            ),
-            result => result,
-        },
-    }
-}
-
-fn reported_error(ctx: &Context<'_>, message: String, prefix: &str, code: &str) -> Result<String> {
-    if ctx.mode == Mode::Mcp {
-        Ok(format!("{prefix}: {message} [Code: {code}]"))
-    } else {
-        Err(failure(message))
+        Platform::Android => android(ctx, op, json),
+        Platform::Ios => ios(ctx, op, json),
     }
 }
 
@@ -477,6 +453,7 @@ fn android_apps(raw: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::management::Mode;
     use std::{
         collections::BTreeMap,
         fs,
@@ -503,6 +480,8 @@ mod tests {
             target: None,
             deadline: Instant::now() + Duration::from_secs(5),
             cancelled: &AtomicBool::new(false),
+            fenced: false,
+            warn: &|_| {},
             can_send: &|| true,
             mode: Mode::Standalone,
         });
@@ -524,32 +503,33 @@ mod tests {
             esac"#,
             |mut ctx| {
                 assert_eq!(android_serial(&ctx).unwrap(), "B");
-                let result = execute(&ctx, &Operation::Available, true).unwrap();
+                let result = ctx.execute(&Operation::Available, true).unwrap();
                 assert_eq!(
                     result,
                     r#"{"id":"B","name":"B","type":"ANDROID","state":"DEVICE","modelName":"Pixel","osVersion":"16","sdkVersion":null}"#
                 );
                 assert_eq!(
-                    execute(&ctx, &Operation::Available, false).unwrap(),
+                    ctx.execute(&Operation::Available, false).unwrap(),
                     "Device found:\nSerial: B\nModel: Pixel\nAndroid Version: 16\nSDK Version: Unknown\nState: DEVICE"
                 );
                 ctx.mode = Mode::Daemon;
                 ctx.target = Some("C");
                 assert_eq!(
-                    execute(&ctx, &Operation::List, true).unwrap(),
+                    ctx.execute(&Operation::List, true).unwrap(),
                     r#"{"apps":["dev.demo"]}"#
                 );
                 assert_eq!(
-                    execute(&ctx, &Operation::Info("dev.demo".into()), true).unwrap(),
+                    ctx.execute(&Operation::Info("dev.demo".into()), true)
+                        .unwrap(),
                     r#"{"id":"dev.demo","rawInfo":"versionName=1"}"#
                 );
                 let launch = Operation::Launch("dev.demo".into());
-                let err = execute(&ctx, &launch, false).unwrap_err();
+                let err = ctx.execute(&launch, false).unwrap_err();
                 assert_eq!(err.message, "Error launching app: dev.demo");
                 assert!(!err.uncertain);
                 ctx.mode = Mode::Mcp;
                 assert_eq!(
-                    execute(&ctx, &launch, false).unwrap(),
+                    ctx.execute(&launch, false).unwrap(),
                     "Command execution failed (code: -1): Error launching app: dev.demo [Code: ERR_CMD_FAILED]"
                 );
             },
@@ -573,24 +553,26 @@ mod tests {
             esac"#,
             |mut ctx| {
                 assert_eq!(booted_name(&ctx).unwrap(), "Phone");
-                let raw = execute(&ctx, &Operation::Available, true).unwrap();
+                let raw = ctx.execute(&Operation::Available, true).unwrap();
                 assert_eq!(
                     raw,
                     r#"{"id":"B","name":"Phone","type":"IOS_SIMULATOR","state":"Booted","osVersion":"26.1","modelName":"Phone-1"}"#
                 );
                 assert_eq!(
-                    execute(&ctx, &Operation::List, false).unwrap(),
+                    ctx.execute(&Operation::List, false).unwrap(),
                     "Found these apps: dev.demo"
                 );
                 ctx.target = Some("C");
                 ctx.mode = Mode::Daemon;
                 assert_eq!(booted_name(&ctx).unwrap(), "Other");
                 assert_eq!(
-                    execute(&ctx, &Operation::Info("dev.demo".into()), false).unwrap(),
+                    ctx.execute(&Operation::Info("dev.demo".into()), false)
+                        .unwrap(),
                     "App Information for dev.demo:\nBundle ID: dev.demo\nContainer Path: /Apps/demo"
                 );
                 assert_eq!(
-                    execute(&ctx, &Operation::Launch("dev.demo".into()), false).unwrap(),
+                    ctx.execute(&Operation::Launch("dev.demo".into()), false)
+                        .unwrap(),
                     "Successfully launched the iOS app: dev.demo"
                 );
             },
@@ -611,12 +593,12 @@ mod tests {
             esac"#,
             |ctx| {
                 assert_eq!(
-                    execute(&ctx, &Operation::Available, false).unwrap(),
+                    ctx.execute(&Operation::Available, false).unwrap(),
                     "iOS Device found:\nID: A\nName: Unknown\nType: IOS_SIMULATOR\nState: Shutdown\nOS Version: 26\nModel: Unknown"
                 );
                 assert!(!ctx.cwd.join("boot").exists());
                 assert_eq!(
-                    execute(&ctx, &Operation::List, false).unwrap(),
+                    ctx.execute(&Operation::List, false).unwrap(),
                     "No apps found on the iOS device"
                 );
             },
@@ -631,18 +613,19 @@ mod tests {
             |mut ctx| {
                 ctx.target = Some("C");
                 let info = Operation::Info("dev.demo".into());
-                let err = execute(&ctx, &info, true).unwrap_err();
+                let err = ctx.execute(&info, true).unwrap_err();
                 assert_eq!(
                     (err.code, err.message.as_str()),
                     (1, "App not found: dev.demo")
                 );
                 ctx.mode = Mode::Mcp;
                 assert_eq!(
-                    execute(&ctx, &info, false).unwrap(),
+                    ctx.execute(&info, false).unwrap(),
                     "App not found: App not found: dev.demo [Code: ERR_APP_NOT_FOUND]"
                 );
                 assert_eq!(
-                    execute(&ctx, &Operation::Launch("dev.demo".into()), false).unwrap(),
+                    ctx.execute(&Operation::Launch("dev.demo".into()), false)
+                        .unwrap(),
                     "iOS simulator error: Failed to launch app: not installed [Code: ERR_IOS_SIMULATOR]"
                 );
             },
@@ -657,8 +640,9 @@ mod tests {
                 "echo launch >> calls; kill -TERM $$",
                 |mut ctx| {
                     ctx.target = Some("device");
-                    let err =
-                        execute(&ctx, &Operation::Launch("dev.demo".into()), false).unwrap_err();
+                    let err = ctx
+                        .execute(&Operation::Launch("dev.demo".into()), false)
+                        .unwrap_err();
                     assert!(err.uncertain, "{err:?}");
                     assert!(err.message.contains("do not replay"));
                     assert_eq!(
@@ -673,11 +657,11 @@ mod tests {
     #[test]
     fn missing_adb_preserves_initialization_error() {
         with_tool(Platform::Android, "exit 1", |mut ctx| {
-            let err = execute(&ctx, &Operation::Available, false).unwrap_err();
+            let err = ctx.execute(&Operation::Available, false).unwrap_err();
             assert_eq!(err.message, "Unable to start ADB");
             ctx.mode = Mode::Mcp;
             assert_eq!(
-                execute(&ctx, &Operation::Available, false).unwrap(),
+                ctx.execute(&Operation::Available, false).unwrap(),
                 "ADB initialization failed: Unable to start ADB [Code: ERR_ADB_INIT]"
             );
         });

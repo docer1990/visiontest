@@ -144,3 +144,25 @@ defines the shipped tool set. These are the comparison inventories for the port.
   on otherwise successful completion. The Rust completion frame carries
   `receivedActionReply` so clients can warn against replay after confirmed
   replies without claiming uncertainty on an admission rejection.
+
+## Element inspection and waits (issue #92, step 1)
+
+Use the shared Rust operation path (TD-003) for daemon CLI, standalone CLI
+and MCP. Follow [the CLI inventory](native-cli.md) and Kotlin tool descriptions
+and schemas for both platforms. Validate selectors, app scope, wait budgets and
+inspection filters before device access. An iOS bundle ID alone selects no element.
+Keep mobile RPCs unchanged. Flow integration belongs to step 4.
+
+- `find_element` uses `ui.findElement`. Return raw text by default and validate
+  the platform result in structured mode. Preserve returned RPC errors per TD-011.
+- `get_interactive_elements` uses `ui.getInteractiveElements`. Apply
+  [compact-v1](2026-10-20-compact-inspection-design.md) on the host per TD-017.
+  Validate all entries and count duplicate selectors before filtering.
+- [Element waits](element-waits.md) poll on the host per TD-006. Check health
+  once. Bound each poll and interruptible delay by cancellation and the deadline.
+  CLI uses `--gone` and [symmetric output](2026-10-22-wait-output-design.md).
+  MCP exposes separate appear and gone tools with a 35-second wrapper timeout.
+  Transport and protocol errors never confirm disappearance.
+
+Use Rust TDD and Java-free loopback smoke tests on both platforms. Compare
+requests, CLI output, invalid arguments, MCP schemas and results against Kotlin.

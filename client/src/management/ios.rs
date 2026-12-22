@@ -8,16 +8,71 @@ use std::process::{Child, Command};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+struct Startup {
+    process: Child,
+    confirmed: bool,
+}
+
 #[derive(Default)]
 struct Session {
-    child: Option<Child>,
+    child: Option<Startup>,
+    interrupted: Option<std::process::ExitStatus>,
     config: BTreeMap<String, String>,
     targets: [Option<String>; 2],
 }
 
 impl Session {
+    // A health timeout leaves the child pending. Keep its signal exit even if
+    // target admission invalidates the session before the next start.
+    fn refresh(&mut self) -> std::io::Result<()> {
+        if let Some(child) = &mut self.child
+            && let Some(status) = child.process.try_wait()?
+        {
+            if !child.confirmed && status.code().is_none() {
+                self.interrupted = Some(status);
+            }
+            self.child = None;
+        }
+        Ok(())
+    }
+
+    fn retire(&mut self) -> std::io::Result<bool> {
+        self.refresh()?;
+        let Some(child) = &mut self.child else {
+            return Ok(false);
+        };
+        child.process.kill()?;
+        child.process.wait()?;
+        self.child = None;
+        Ok(true)
+    }
+
+    fn stop(&mut self) -> std::io::Result<bool> {
+        let stopped = self.retire()?;
+        self.interrupted = None;
+        Ok(stopped)
+    }
+
+    fn prepare_start(&mut self, healthy: bool) -> Result<()> {
+        if healthy {
+            self.refresh()
+        } else {
+            self.retire().map(|_| ())
+        }
+        .map_err(|error| uncertain(failure(error.to_string())))?;
+        if let Some(status) = self.interrupted.take() {
+            return Err(uncertain(failure(format!(
+                "xcodebuild terminated by {status} before startup was confirmed"
+            ))));
+        }
+        if let Some(child) = &mut self.child {
+            child.confirmed = true;
+        }
+        Ok(())
+    }
+
     fn invalidate(&mut self) {
-        let _ = stop(&mut self.child);
+        let _ = self.retire();
         self.targets = [None, None];
     }
 }
@@ -30,7 +85,7 @@ pub(super) fn execute(ctx: &Context<'_>, op: &Operation) -> Result<String> {
         let mut session = SESSION.lock().unwrap();
         ctx.check()?;
         return Ok(
-            if stop(&mut session.child).map_err(|error| failure(error.to_string()))? {
+            if session.stop().map_err(|error| failure(error.to_string()))? {
                 "iOS automation server stopped successfully."
             } else {
                 "iOS automation server is not running."
@@ -48,10 +103,7 @@ pub(super) fn execute(ctx: &Context<'_>, op: &Operation) -> Result<String> {
             "iOS automation server is not running. Use 'ios_start_automation_server' to start it."
                 .into(),
         ),
-        (Operation::Start, true) => {
-            Ok("iOS automation server is already running on localhost:9009".into())
-        }
-        (Operation::Start, false) => start(ctx),
+        (Operation::Start, _) => start(ctx, running),
         _ => unreachable!("only iOS lifecycle operations reach this module"),
     }
 }
@@ -60,11 +112,14 @@ pub(super) fn cleanup() {
     SESSION.lock().unwrap().invalidate();
 }
 
-fn start(ctx: &Context<'_>) -> Result<String> {
+fn start(ctx: &Context<'_>, running: bool) -> Result<String> {
     const PROJECT: &str = "ios-automation-server/IOSAutomationServer.xcodeproj";
     let mut session = SESSION.lock().unwrap();
     ctx.check()?;
-    stop(&mut session.child).map_err(|error| failure(error.to_string()))?;
+    session.prepare_start(running)?;
+    if running {
+        return Ok("iOS automation server is already running on localhost:9009".into());
+    }
     let bundle = bundle(&ctx.install_dir());
     let override_path = ctx
         .environment
@@ -97,19 +152,6 @@ fn start(ctx: &Context<'_>) -> Result<String> {
         bundle.as_deref(),
         source.as_deref(),
     )
-}
-
-fn stop(owned: &mut Option<Child>) -> std::io::Result<bool> {
-    let Some(child) = owned else {
-        return Ok(false);
-    };
-    let running = child.try_wait()?.is_none();
-    if running {
-        child.kill()?;
-        child.wait()?;
-    }
-    *owned = None;
-    Ok(running)
 }
 
 pub(super) fn check_config(cwd: &Path, environment: &BTreeMap<String, String>) {
@@ -147,7 +189,7 @@ pub(super) fn admit(platform: Platform, target: &str) {
 
 fn launch(
     ctx: &Context<'_>,
-    owned: &mut Option<Child>,
+    owned: &mut Option<Startup>,
     name: &str,
     bundle: Option<&Path>,
     source: Option<&Path>,
@@ -176,11 +218,17 @@ fn launch(
         let child = command
             .spawn()
             .map_err(|error| failure(format!("Unable to launch xcodebuild: {error}")))?;
-        let child = owned.insert(child);
+        let child = owned.insert(Startup {
+            process: child,
+            confirmed: false,
+        });
         let polls = if prebuilt { 30 } else { 60 };
         for _ in 0..polls {
             ctx.sleep(Duration::from_secs(2)).map_err(uncertain)?;
+            let healthy = ctx.healthy();
+            ctx.check().map_err(uncertain)?;
             if let Some(status) = child
+                .process
                 .try_wait()
                 .map_err(|error| uncertain(failure(error.to_string())))?
             {
@@ -198,9 +246,8 @@ fn launch(
                     manual_command(&command)
                 ));
             }
-            let healthy = ctx.healthy();
-            ctx.check().map_err(uncertain)?;
             if healthy {
+                child.confirmed = true;
                 return Ok(format!(
                     "iOS automation server started successfully ({label}). Server is listening on localhost:9009"
                 ));
@@ -301,6 +348,77 @@ mod tests {
         }
     }
 
+    fn pending_startup() -> Session {
+        Session {
+            child: Some(Startup {
+                process: Command::new("/bin/sleep").arg("15").spawn().unwrap(),
+                confirmed: false,
+            }),
+            ..Session::default()
+        }
+    }
+
+    fn signal_child(session: &mut Session) {
+        let process = &mut session.child.as_mut().unwrap().process;
+        process.kill().unwrap();
+        assert!(process.wait().unwrap().code().is_none());
+    }
+
+    #[test]
+    fn late_signal_blocks_replacement_and_healthy_retry_even_after_invalidation() {
+        for healthy in [false, true] {
+            for invalidate in [false, true] {
+                let mut session = pending_startup();
+                signal_child(&mut session);
+                if invalidate {
+                    session.invalidate();
+                }
+                let error = session.prepare_start(healthy).unwrap_err();
+                assert!(
+                    error.uncertain && error.message.contains("do not replay"),
+                    "{error:?}"
+                );
+                assert!(session.child.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_stop_and_exits_after_confirmation_do_not_fence_restarts() {
+        let mut session = pending_startup();
+        session.prepare_start(true).unwrap();
+        signal_child(&mut session);
+        session.prepare_start(false).unwrap();
+        assert!(session.child.is_none());
+
+        let mut session = pending_startup();
+        signal_child(&mut session);
+        assert!(!session.stop().unwrap());
+        session.prepare_start(false).unwrap();
+
+        let mut session = pending_startup();
+        assert!(session.stop().unwrap());
+        session.prepare_start(false).unwrap();
+    }
+
+    #[test]
+    fn late_normal_exit_allows_replacement() {
+        let mut process = Command::new("/bin/sh")
+            .args(["-c", "exit 65"])
+            .spawn()
+            .unwrap();
+        assert_eq!(process.wait().unwrap().code(), Some(65));
+        let mut session = Session {
+            child: Some(Startup {
+                process,
+                confirmed: false,
+            }),
+            ..Session::default()
+        };
+        session.prepare_start(false).unwrap();
+        assert!(session.child.is_none());
+    }
+
     #[test]
     fn interrupted_startup_does_not_retry_xcodebuild() {
         for script in ["kill -TERM $$", "exec /bin/sleep 10"] {
@@ -318,15 +436,15 @@ mod tests {
             let mut ctx = context(&cwd, &env);
             let connected = || !script.contains("sleep") || !cwd.join("attempts").exists();
             ctx.can_send = &connected;
-            let mut owned = None;
+            let mut session = Session::default();
             let result = launch(
                 &ctx,
-                &mut owned,
+                &mut session.child,
                 "Phone",
                 Some(Path::new("A.xctestrun")),
                 Some(Path::new("A.xcodeproj")),
             );
-            stop(&mut owned).unwrap();
+            session.stop().unwrap();
             let attempts = fs::read_to_string(cwd.join("attempts")).unwrap();
             fs::remove_dir_all(cwd).unwrap();
             assert_eq!(attempts, "test-without-building\n");
@@ -347,17 +465,17 @@ mod tests {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let env = [("PATH".into(), cwd.display().to_string())].into();
         let ctx = context(&cwd, &env);
-        let mut owned = None;
+        let mut session = Session::default();
         let result = launch(
             &ctx,
-            &mut owned,
+            &mut session.child,
             "Phone",
             Some(Path::new("A.xctestrun")),
             Some(Path::new("A.xcodeproj")),
         )
         .unwrap();
         assert!(result.starts_with("xcodebuild (source build fallback) exited with code 65 before the server started. Run manually to see errors:\nxcodebuild test -project A.xcodeproj"), "{result}");
-        assert!(owned.is_none());
+        assert!(session.child.is_none());
         assert_eq!(
             fs::read_to_string(cwd.join("attempts")).unwrap(),
             "test-without-building\ntest\n"
@@ -394,7 +512,10 @@ mod tests {
         let spawn = || Command::new("/bin/sleep").arg("4").spawn().unwrap();
         let mut unrelated = spawn();
         let start = || {
-            SESSION.lock().unwrap().child = Some(spawn());
+            SESSION.lock().unwrap().child = Some(Startup {
+                process: spawn(),
+                confirmed: false,
+            });
         };
         start();
         admit(Platform::Ios, "A");

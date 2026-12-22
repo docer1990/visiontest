@@ -237,7 +237,11 @@ stop and exits after confirmed startup do not trigger this safeguard.
 Closing the host leaves Android instrumentation running.
 
 iOS prefers a prebuilt test bundle and can fall back to source after an
-early normal exit. Signal termination leaves startup uncertain and must
-never trigger a source retry. Stop only the retained startup child. The daemon can stop that
-child after simulator disconnection. Closing the daemon or MCP session
+early normal exit. A readiness timeout leaves the retained Xcode process
+unconfirmed. Before accepting a healthy retry or replacing the child, check
+whether it exited by signal. Preserve that evidence across target or config
+invalidation. An unconfirmed signal exit leaves startup uncertain, fences
+further mutations and must never trigger a source retry. Explicit stop and
+exits after confirmed startup are exempt. Stop only the retained startup
+child, even after simulator disconnection. Closing the daemon or MCP session
 releases it. Standalone commands have separate process lifetimes.

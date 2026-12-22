@@ -1,7 +1,7 @@
 use super::{Context, Operation, Result, failure, uncertain};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, ExitStatus};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -116,16 +116,72 @@ fn apk_argument(path: &Path) -> Result<&str> {
 }
 
 // ADB may outlive the daemon. Only explicit device teardown terminates a live client.
-static INSTRUMENTATION: Mutex<BTreeMap<String, Child>> = Mutex::new(BTreeMap::new());
+static INSTRUMENTATION: Mutex<Instrumentation> = Mutex::new(Instrumentation {
+    children: BTreeMap::new(),
+    interrupted: BTreeMap::new(),
+});
+
+struct Instrumentation {
+    children: BTreeMap<String, AdbClient>,
+    interrupted: BTreeMap<String, ExitStatus>,
+}
+
+struct AdbClient {
+    child: Child,
+    starting: bool,
+}
+
+impl Instrumentation {
+    // Only the reaper removes children, so an empty map always means we need a new reaper.
+    fn reap(&mut self) {
+        self.children.retain(|device, client| {
+            let Ok(Some(status)) = client.child.try_wait() else {
+                return true;
+            };
+            if client.starting && status.code().is_none() {
+                self.interrupted.insert(device.clone(), status);
+            }
+            false
+        });
+    }
+
+    fn check_startup(&mut self, device: &str) -> Result<bool> {
+        let interrupted = |status: ExitStatus| {
+            uncertain(failure(format!(
+                "ADB instrumentation on {device} terminated by {status}"
+            )))
+        };
+        if let Some(status) = self.interrupted.remove(device) {
+            return Err(interrupted(status));
+        }
+        let Some(client) = self.children.get_mut(device) else {
+            return Ok(false);
+        };
+        match client
+            .child
+            .try_wait()
+            .map_err(|e| uncertain(failure(e.to_string())))?
+        {
+            None => Ok(true),
+            Some(status) if client.starting && status.code().is_none() => {
+                client.starting = false;
+                Err(interrupted(status))
+            }
+            Some(_) => Ok(false),
+        }
+    }
+
+    fn confirmed(&mut self, device: &str) {
+        self.interrupted.remove(device);
+        if let Some(client) = self.children.get_mut(device) {
+            client.starting = false;
+        }
+    }
+}
 
 fn ensure_instrumentation(ctx: &Context<'_>, device: &str) -> Result<()> {
-    let mut children = INSTRUMENTATION.lock().unwrap();
-    if let Some(child) = children.get_mut(device)
-        && child
-            .try_wait()
-            .map_err(|e| failure(e.to_string()))?
-            .is_none()
-    {
+    let mut state = INSTRUMENTATION.lock().unwrap();
+    if state.check_startup(device)? {
         return Ok(());
     }
     let child = ctx.spawn_adb(&[
@@ -133,15 +189,21 @@ fn ensure_instrumentation(ctx: &Context<'_>, device: &str) -> Result<()> {
         "dev.visiontest.automationserver.AutomationServerTest#runAutomationServer",
         "dev.visiontest.automationserver.test/dev.visiontest.automationserver.AutomationInstrumentationRunner",
     ])?;
-    let first = children.is_empty();
-    children.insert(device.to_owned(), child);
+    let first = state.children.is_empty();
+    state.children.insert(
+        device.to_owned(),
+        AdbClient {
+            child,
+            starting: true,
+        },
+    );
     if first {
         std::thread::spawn(|| {
             loop {
                 std::thread::sleep(POLL);
-                let mut children = INSTRUMENTATION.lock().unwrap();
-                children.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
-                if children.is_empty() {
+                let mut state = INSTRUMENTATION.lock().unwrap();
+                state.reap();
+                if state.children.is_empty() {
                     break;
                 }
             }
@@ -156,13 +218,20 @@ fn start(
     mut probe: impl FnMut() -> Result<bool>,
 ) -> Result<String> {
     if probe()? {
+        INSTRUMENTATION.lock().unwrap().confirmed(device);
         return Ok("Automation server is already running on localhost:9008".into());
     }
+    // A previous launch may have lost ADB after its last readiness poll.
+    INSTRUMENTATION.lock().unwrap().check_startup(device)?;
     adb(ctx, device, &["forward", ENDPOINT, ENDPOINT])?;
     ensure_instrumentation(ctx, device)?;
     for _ in 0..10 {
         ctx.sleep(POLL).map_err(uncertain)?;
-        if probe().map_err(uncertain)? {
+        let healthy = probe().map_err(uncertain)?;
+        let mut state = INSTRUMENTATION.lock().unwrap();
+        state.check_startup(device)?;
+        if healthy {
+            state.confirmed(device);
             return Ok(format!(
                 "Automation server started successfully on device {device}. Server is listening on localhost:9008"
             ));
@@ -180,15 +249,19 @@ fn stop(
     for package in [TEST_PACKAGE, PACKAGE] {
         adb(ctx, device, &["shell", "am", "force-stop", package])?;
     }
-    if let Some(child) = INSTRUMENTATION.lock().unwrap().get_mut(device) {
-        if child
-            .try_wait()
-            .map_err(|e| failure(e.to_string()))?
-            .is_none()
-        {
-            child.kill().map_err(|e| failure(e.to_string()))?;
+    {
+        let mut state = INSTRUMENTATION.lock().unwrap();
+        state.confirmed(device);
+        if let Some(AdbClient { child, .. }) = state.children.get_mut(device) {
+            if child
+                .try_wait()
+                .map_err(|e| failure(e.to_string()))?
+                .is_none()
+            {
+                child.kill().map_err(|e| failure(e.to_string()))?;
+            }
+            child.wait().map_err(|e| failure(e.to_string()))?;
         }
-        child.wait().map_err(|e| failure(e.to_string()))?;
     }
     if let Err(removal) = adb(ctx, device, &["forward", "--remove", ENDPOINT]) {
         if removal.http_status.is_none() {
@@ -407,6 +480,37 @@ mod tests {
                 "Automation server stopped successfully. Port forwarding for tcp:9008 removed. Use 'start_automation_server' to start it again."
             );
         });
+    }
+
+    #[test]
+    fn only_signalled_unconfirmed_exits_survive_reaping_for_their_device() {
+        let exited = |script: &str, starting| {
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .spawn()
+                .unwrap();
+            child.wait().unwrap();
+            AdbClient { child, starting }
+        };
+        let mut state = Instrumentation {
+            children: [
+                ("pending".into(), exited("kill -TERM $$", true)),
+                ("confirmed".into(), exited("kill -TERM $$", false)),
+                ("normal".into(), exited("exit 1", true)),
+                ("direct".into(), exited("kill -TERM $$", true)),
+            ]
+            .into(),
+            interrupted: BTreeMap::new(),
+        };
+        assert!(state.check_startup("direct").unwrap_err().uncertain);
+        state.reap();
+        assert!(state.children.is_empty());
+        assert_eq!(state.interrupted.len(), 1);
+        assert!(!state.check_startup("normal").unwrap());
+        assert!(!state.check_startup("confirmed").unwrap());
+        let error = state.check_startup("pending").unwrap_err();
+        assert!(error.uncertain && error.message.contains("do not replay"));
+        assert!(state.interrupted.is_empty());
     }
 
     #[test]

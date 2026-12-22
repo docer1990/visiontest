@@ -131,3 +131,59 @@ fn lifecycle_tools_report_platform_discovery_failures() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn signalled_android_instrumentation_fences_mcp_and_daemon_retries() {
+    let root = Path::new("/tmp").join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&root).unwrap();
+    tool(
+        &root,
+        "adb",
+        r#"
+case "$*" in
+    *devices) printf 'List of devices attached\nfixture\tdevice\n';;
+    *"forward --list"|*"forward tcp:9008 tcp:9008") exit 0;;
+    *"am instrument "*) echo launch >> attempts; kill -TERM $$;;
+    *) exit 5;;
+esac"#,
+    );
+    let start = ("start_automation_server", json!({}));
+    let replies = calls(&root, &[start.clone(), start]);
+    let attempts = root.join("attempts");
+    assert_eq!(fs::read_to_string(&attempts).unwrap(), "launch\n");
+    assert!(replies[0].contains("do not replay"), "{replies:?}");
+    assert_eq!(replies[1], visiontest::management::MCP_FENCED);
+
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_visiontest"))
+            .args(args)
+            .current_dir(&root)
+            .env_clear()
+            .env("VISIONTEST_EXPERIMENTAL_RUST_HOST", "1")
+            .env("VISIONTEST_DAEMON_DIR", root.join("daemon"))
+            .env("PATH", &root)
+            .output()
+            .unwrap()
+    };
+    let start = ["start_automation_server", "-p", "android"];
+    let first = cli(&start);
+    let second = cli(&start);
+    let status = cli(&["daemon", "status", "--json"]);
+    let stop = cli(&["daemon", "stop"]);
+    assert!(stop.status.success(), "{stop:?}");
+    assert_eq!(first.status.code(), Some(1), "{first:?}");
+    assert!(
+        String::from_utf8_lossy(&first.stderr).contains("do not replay"),
+        "{first:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("fenced"),
+        "{second:?}"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&status.stdout).unwrap()["fenced"],
+        true
+    );
+    assert_eq!(fs::read_to_string(attempts).unwrap(), "launch\nlaunch\n");
+    fs::remove_dir_all(root).unwrap();
+}

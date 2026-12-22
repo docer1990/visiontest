@@ -230,7 +230,11 @@ project path is invalid, warn the caller on stderr and continue discovery.
 Keep the warning separate from CLI results and MCP messages on stdout.
 Android installs the main APK before the test APK. Repeated starts while
 instrumentation is still starting must not accumulate ADB processes or
-waiter threads. Closing the host leaves Android instrumentation running.
+waiter threads. If ADB exits by signal before startup is confirmed, preserve
+the exit status for that device even after reaping the child. Report the
+uncertain outcome and block retries in the daemon or MCP session. Explicit
+stop and exits after confirmed startup do not trigger this safeguard.
+Closing the host leaves Android instrumentation running.
 
 iOS prefers a prebuilt test bundle and can fall back to source after an
 early normal exit. Signal termination leaves startup uncertain and must

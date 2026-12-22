@@ -30,7 +30,9 @@ For Android, run `install_automation_server -p android` with the APK pair
 available. Both platforms support `start_automation_server`,
 `automation_server_status` and `stop_automation_server`. Use the same daemon
 or MCP session to start and stop an iOS server. A new standalone process
-cannot stop a previous process's Xcode child.
+cannot stop a previous process's Xcode child. The Rust host passes the
+selected simulator's UDID to Xcode for both prebuilt and source launches,
+so simulators on different runtimes can share a name.
 
 Both platforms support `find_element`, `get_interactive_elements` and
 `wait_for_element` outside flows. Use `--compact` for host-side filtering
@@ -82,7 +84,9 @@ The experimental MCP server also blocks further actions on the affected
 platform for the rest of the session if an action has an uncertain outcome,
 including cancellation after dispatch. Reads and the other platform remain
 available. On a fenced iOS session, `ios_list_apps` and `ios_info_app` can
-query a booted simulator but cannot boot one. Inspect the UI and restart the
+query a booted simulator but cannot boot one. Cancellation after a successful
+`simctl boot` and before `bootstatus` starts also blocks further actions.
+Inspect the UI and restart the
 native backend and MCP session before resuming actions.
 
 An MCP action can wait up to ten seconds in the queue. Its execution

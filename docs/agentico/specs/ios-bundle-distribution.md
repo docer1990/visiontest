@@ -96,7 +96,9 @@ The installer MUST reject archive entries with absolute paths, parent traversal,
 
 ### Requirement: Installed xctestrun discovery is prebuilt-first
 
-Runtime discovery MUST look under the resolved install directory's `ios-automation-server` child, select the alphabetically first regular `.xctestrun`, and construct `xcodebuild test-without-building -xctestrun <path>` with a destination using the detected simulator name. If no installed xctestrun exists but a source project does, startup MUST construct `xcodebuild test -project <path> -scheme IOSAutomationServer` instead.
+Runtime discovery MUST look under the resolved install directory's `ios-automation-server` child, select the alphabetically first regular `.xctestrun`, and construct `xcodebuild test-without-building -xctestrun <path>` with a destination for the selected simulator. The Kotlin host uses the
+simulator name. The experimental Rust host uses `platform=iOS Simulator,id=<UDID>`
+for both launch paths to distinguish simulators that share a name. If no installed xctestrun exists but a source project does, startup MUST construct `xcodebuild test -project <path> -scheme IOSAutomationServer` instead.
 
 #### Scenario: Prebuilt bundle exists
 

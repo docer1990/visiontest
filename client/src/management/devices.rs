@@ -1,4 +1,4 @@
-use super::{Context, Operation, Result, failure, no_device, reported_error};
+use super::{Context, Operation, Result, failure, no_device, reported_error, uncertain};
 use crate::read_operations::Platform;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -296,8 +296,16 @@ fn simulator(ctx: &Context<'_>) -> Result<Simulator> {
     selected.ok_or_else(|| no_device("No iOS simulator available"))
 }
 
-pub(super) fn booted_name(ctx: &Context<'_>) -> Result<String> {
-    Ok(simulator(ctx)?.name)
+pub(super) fn simulator_udid(ctx: &Context<'_>) -> Result<String> {
+    let id = simulator(ctx)?.id;
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return Err(failure("Missing or invalid simulator UDID"));
+    }
+    Ok(id)
 }
 
 fn simctl(ctx: &Context<'_>, args: &[&str], label: &str) -> Result<String> {
@@ -343,7 +351,15 @@ fn ios(ctx: &Context<'_>, op: &Operation, json: bool) -> Result<String> {
                 ctx,
                 &["bootstatus", &device.id, "-b"],
                 "Failed waiting for simulator boot",
-            )?;
+            )
+            .map_err(|error| {
+                // Boot was dispatched. Only a confirmed bootstatus exit resolves readiness.
+                if error.http_status.is_some() || error.uncertain {
+                    error
+                } else {
+                    uncertain(error)
+                }
+            })?;
         }
         device.id
     };
@@ -545,14 +561,14 @@ mod tests {
             "simctl list devices available --json") echo '{"devices":{
                 "x.tvOS-18":[{"udid":"BAD","state":"Booted"}],
                 "x.iOS-26-1":[{"udid":"A","state":"Shutdown"},{"udid":"B","name":"Phone","state":"Booted","deviceTypeIdentifier":"x.Phone-1"}],
-                "x.iOS-18":[{"udid":"C","name":"Other","state":"Booted"}]}}';;
+                "x.iOS-18":[{"udid":"C","name":"Phone","state":"Booted"}]}}';;
             "simctl listapps B") echo '{"dev.demo" = { };}';;
             "simctl get_app_container C dev.demo") echo '/Apps/demo';;
             "simctl launch C dev.demo") echo 'dev.demo: 123';;
             *) exit 5;;
             esac"#,
             |mut ctx| {
-                assert_eq!(booted_name(&ctx).unwrap(), "Phone");
+                assert_eq!(simulator_udid(&ctx).unwrap(), "B");
                 let raw = ctx.execute(&Operation::Available, true).unwrap();
                 assert_eq!(
                     raw,
@@ -564,7 +580,7 @@ mod tests {
                 );
                 ctx.target = Some("C");
                 ctx.mode = Mode::Daemon;
-                assert_eq!(booted_name(&ctx).unwrap(), "Other");
+                assert_eq!(simulator_udid(&ctx).unwrap(), "C");
                 assert_eq!(
                     ctx.execute(&Operation::Info("dev.demo".into()), false)
                         .unwrap(),
@@ -576,6 +592,15 @@ mod tests {
                     "Successfully launched the iOS app: dev.demo"
                 );
             },
+        );
+    }
+
+    #[test]
+    fn xcode_destination_requires_a_simulator_identifier() {
+        with_tool(
+            Platform::Ios,
+            r#"echo '{"devices":{"x.iOS-26":[{"name":"Phone","state":"Booted"}]}}'"#,
+            |ctx| assert!(simulator_udid(&ctx).is_err()),
         );
     }
 
@@ -600,6 +625,56 @@ mod tests {
                 assert_eq!(
                     ctx.execute(&Operation::List, false).unwrap(),
                     "No apps found on the iOS device"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn cancellation_between_boot_and_bootstatus_leaves_startup_uncertain() {
+        with_tool(
+            Platform::Ios,
+            r#"
+            case "$2" in
+            list) echo '{"devices":{"x.iOS-26":[{"udid":"A","state":"Shutdown"}]}}';;
+            boot) echo boot > attempts;;
+            *) echo "$2" >> attempts;;
+            esac"#,
+            |ctx| {
+                let attempts = ctx.cwd.join("attempts");
+                let connected = || !attempts.exists();
+                let ctx = Context {
+                    mode: Mode::Mcp,
+                    can_send: &connected,
+                    ..ctx
+                };
+                let error = ctx.execute(&Operation::List, false).unwrap_err();
+                assert_eq!(fs::read_to_string(attempts).unwrap(), "boot\n");
+                assert!(
+                    error.uncertain && error.message.contains("do not replay"),
+                    "{error:?}"
+                );
+                assert!(error.message.contains("Request cancelled"));
+            },
+        );
+    }
+
+    #[test]
+    fn confirmed_bootstatus_failure_keeps_the_simulator_error() {
+        with_tool(
+            Platform::Ios,
+            r#"
+            case "$2" in
+            list) echo '{"devices":{"x.iOS-26":[{"udid":"A","state":"Shutdown"}]}}';;
+            boot) exit 0;;
+            bootstatus) echo 'boot failed' >&2; exit 23;;
+            *) exit 5;;
+            esac"#,
+            |mut ctx| {
+                ctx.mode = Mode::Mcp;
+                assert_eq!(
+                    ctx.execute(&Operation::List, false).unwrap(),
+                    "iOS simulator error: Failed waiting for simulator boot: boot failed [Code: ERR_IOS_SIMULATOR]"
                 );
             },
         );

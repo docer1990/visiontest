@@ -236,6 +236,16 @@ uncertain outcome and block retries in the daemon or MCP session. Explicit
 stop and exits after confirmed startup do not trigger this safeguard.
 Closing the host leaves Android instrumentation running.
 
+On iOS, use the selected simulator UDID for the Xcode destination in both
+the prebuilt and source paths, including fallback. A daemon start must use
+the admitted UDID even when other runtimes have simulators with the same
+name. Reject a missing identifier before launching Xcode.
+
+When an app command successfully runs `simctl boot`, the simulator's readiness
+remains unconfirmed until `bootstatus` returns. An interruption before the
+wait can start must report uncertainty and fence further MCP mutations.
+Preserve the existing simulator error for a confirmed nonzero exit.
+
 iOS prefers a prebuilt test bundle and can fall back to source after an
 early normal exit. A readiness timeout leaves the retained Xcode process
 unconfirmed. Before accepting a healthy retry or replacing the child, check

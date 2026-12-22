@@ -144,11 +144,11 @@ fn start(ctx: &Context<'_>, running: bool) -> Result<String> {
     if bundle.is_none() && source.is_none() {
         return Ok("Neither pre-built iOS test bundle nor Xcode source project found. To fix: re-run install.sh on macOS to download the pre-built bundle, or clone the VisionTest repository and set VISION_TEST_IOS_PROJECT_PATH to build from source.".into());
     }
-    let name = super::devices::booted_name(ctx)?;
+    let udid = super::devices::simulator_udid(ctx)?;
     launch(
         ctx,
         &mut session.child,
-        &name,
+        &udid,
         bundle.as_deref(),
         source.as_deref(),
     )
@@ -190,7 +190,7 @@ pub(super) fn admit(platform: Platform, target: &str) {
 fn launch(
     ctx: &Context<'_>,
     owned: &mut Option<Startup>,
-    name: &str,
+    udid: &str,
     bundle: Option<&Path>,
     source: Option<&Path>,
 ) -> Result<String> {
@@ -213,7 +213,7 @@ fn launch(
     .peekable();
     'launch: while let Some((path, prebuilt, label)) = attempts.next() {
         let mut command = ctx.command("xcodebuild")?;
-        configure(&mut command, path, prebuilt, name);
+        configure(&mut command, path, prebuilt, udid);
         ctx.check()?;
         let child = command
             .spawn()
@@ -261,7 +261,7 @@ fn launch(
     unreachable!("launch requires a bundle or source project")
 }
 
-fn configure(command: &mut Command, path: &Path, prebuilt: bool, name: &str) {
+fn configure(command: &mut Command, path: &Path, prebuilt: bool, udid: &str) {
     if prebuilt {
         command
             .args(["test-without-building", "-xctestrun"])
@@ -273,7 +273,7 @@ fn configure(command: &mut Command, path: &Path, prebuilt: bool, name: &str) {
             .args(["-scheme", "IOSAutomationServer"]);
     }
     command.arg("-destination")
-        .arg(format!("platform=iOS Simulator,name={name}"))
+        .arg(format!("platform=iOS Simulator,id={udid}"))
         .arg("-only-testing:IOSAutomationServerUITests/AutomationServerUITest/testRunAutomationServer");
 }
 
@@ -440,7 +440,7 @@ mod tests {
             let result = launch(
                 &ctx,
                 &mut session.child,
-                "Phone",
+                "selected-udid",
                 Some(Path::new("A.xctestrun")),
                 Some(Path::new("A.xcodeproj")),
             );
@@ -469,7 +469,7 @@ mod tests {
         let result = launch(
             &ctx,
             &mut session.child,
-            "Phone",
+            "selected-udid",
             Some(Path::new("A.xctestrun")),
             Some(Path::new("A.xcodeproj")),
         )
@@ -484,23 +484,28 @@ mod tests {
     }
 
     #[test]
-    fn xcodebuild_uses_simulator_name_and_quotes_diagnostics() {
+    fn xcodebuild_pins_simulator_udid_and_quotes_diagnostics() {
         let mut command = Command::new("/usr/bin/xcodebuild");
         configure(
             &mut command,
-            Path::new("/tmp/A B.xctestrun"),
+            Path::new("/tmp/Joe's A B.xctestrun"),
             true,
-            "Joe's iPhone",
+            "selected-udid",
         );
         assert_eq!(
             manual_command(&command),
-            "xcodebuild test-without-building -xctestrun '/tmp/A B.xctestrun' -destination 'platform=iOS Simulator,name=Joe'\\''s iPhone' -only-testing:IOSAutomationServerUITests/AutomationServerUITest/testRunAutomationServer"
+            "xcodebuild test-without-building -xctestrun '/tmp/Joe'\\''s A B.xctestrun' -destination 'platform=iOS Simulator,id=selected-udid' -only-testing:IOSAutomationServerUITests/AutomationServerUITest/testRunAutomationServer"
         );
         let mut command = Command::new("/usr/bin/xcodebuild");
-        configure(&mut command, Path::new("/tmp/A.xcodeproj"), false, "Phone");
+        configure(
+            &mut command,
+            Path::new("/tmp/A.xcodeproj"),
+            false,
+            "selected-udid",
+        );
         assert_eq!(
             manual_command(&command),
-            "xcodebuild test -project /tmp/A.xcodeproj -scheme IOSAutomationServer -destination 'platform=iOS Simulator,name=Phone' -only-testing:IOSAutomationServerUITests/AutomationServerUITest/testRunAutomationServer"
+            "xcodebuild test -project /tmp/A.xcodeproj -scheme IOSAutomationServer -destination 'platform=iOS Simulator,id=selected-udid' -only-testing:IOSAutomationServerUITests/AutomationServerUITest/testRunAutomationServer"
         );
     }
 

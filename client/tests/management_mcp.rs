@@ -103,6 +103,32 @@ esac"#,
 }
 
 #[test]
+fn missing_bootstatus_executable_after_successful_boot_fences_mcp() {
+    let root = std::env::temp_dir().join(format!("visiontest-boot-gap-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    tool(
+        &root,
+        "xcrun",
+        r#"
+case "$2" in
+list) echo '{"devices":{"x.iOS-26":[{"udid":"A","state":"Shutdown"}]}}';;
+boot) /bin/chmod -x "$0";;
+*) exit 5;;
+esac"#,
+    );
+    let replies = calls(
+        &root,
+        &[
+            ("ios_list_apps", json!({})),
+            ("ios_launch_app", json!({"bundleId":"dev.demo"})),
+        ],
+    );
+    fs::remove_dir_all(root).unwrap();
+    assert!(replies[0].contains("do not replay"), "{replies:?}");
+    assert_eq!(replies[1], visiontest::management::MCP_FENCED);
+}
+
+#[test]
 fn lifecycle_tools_report_platform_discovery_failures() {
     let root = std::env::temp_dir().join(format!("visiontest-discovery-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&root).unwrap();

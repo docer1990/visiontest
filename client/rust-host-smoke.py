@@ -489,7 +489,9 @@ exec /bin/sleep 30
     started = cli("start_automation_server", "-p", "ios", environment=ios_env)
     assert b"started successfully (pre-built bundle)" in started.stdout, started
     assert b"missing.xcodeproj" in started.stderr and b"missing.xcodeproj" not in started.stdout, started
-    assert (root / "xcode-args").read_text().startswith("test-without-building -xctestrun ")
+    args = (root / "xcode-args").read_text()
+    assert args.startswith("test-without-building -xctestrun ")
+    assert "-destination platform=iOS Simulator,id=fixture " in args, args
     inventory = root / "bin/xcrun"
     original = inventory.read_text()
     inventory.write_text("#!/bin/sh\nexit 1\n")
@@ -544,7 +546,7 @@ esac
         fixture_executable(bin_dir / "xcrun", """
 echo "$*" >> commands
 case "$*" in
-    "simctl list devices available --json") echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state":"Booted","udid":"fixture","name":"Phone","deviceTypeIdentifier":"fixture.Phone"}]}}' ;;
+    "simctl list devices available --json") echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18":[{"state":"Shutdown","udid":"other","name":"Phone"}],"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state":"Booted","udid":"fixture","name":"Phone","deviceTypeIdentifier":"fixture.Phone"}]}}' ;;
     "simctl listapps fixture") echo '{"dev.demo" = { };}' ;;
     "simctl get_app_container fixture dev.demo") echo /Apps/demo ;;
     "simctl launch fixture dev.demo") echo 'dev.demo: 123' ;;

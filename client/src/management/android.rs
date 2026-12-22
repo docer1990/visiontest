@@ -217,21 +217,24 @@ fn start(
     device: &str,
     mut probe: impl FnMut() -> Result<bool>,
 ) -> Result<String> {
-    if probe()? {
-        INSTRUMENTATION.lock().unwrap().confirmed(device);
-        return Ok("Automation server is already running on localhost:9008".into());
-    }
     // A previous launch may have lost ADB after its last readiness poll.
-    INSTRUMENTATION.lock().unwrap().check_startup(device)?;
-    adb(ctx, device, &["forward", ENDPOINT, ENDPOINT])?;
-    ensure_instrumentation(ctx, device)?;
-    for _ in 0..10 {
-        ctx.sleep(POLL).map_err(uncertain)?;
-        let healthy = probe().map_err(uncertain)?;
+    // Check that evidence under the same lock before accepting any health result.
+    let ready = |healthy: bool| -> Result<bool> {
         let mut state = INSTRUMENTATION.lock().unwrap();
         state.check_startup(device)?;
         if healthy {
             state.confirmed(device);
+        }
+        Ok(healthy)
+    };
+    if ready(probe()?)? {
+        return Ok("Automation server is already running on localhost:9008".into());
+    }
+    adb(ctx, device, &["forward", ENDPOINT, ENDPOINT])?;
+    ensure_instrumentation(ctx, device)?;
+    for _ in 0..10 {
+        ctx.sleep(POLL).map_err(uncertain)?;
+        if ready(probe().map_err(uncertain)?)? {
             return Ok(format!(
                 "Automation server started successfully on device {device}. Server is listening on localhost:9008"
             ));
@@ -479,6 +482,22 @@ mod tests {
                 result,
                 "Automation server stopped successfully. Port forwarding for tcp:9008 removed. Use 'start_automation_server' to start it again."
             );
+        });
+    }
+
+    #[test]
+    fn healthy_retry_does_not_hide_a_reaped_startup_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        with_adb("exit 0", |ctx| {
+            let device = "late-signal";
+            INSTRUMENTATION
+                .lock()
+                .unwrap()
+                .interrupted
+                .insert(device.into(), ExitStatus::from_raw(libc::SIGTERM));
+            let error = start(ctx, device, || Ok(true)).unwrap_err();
+            assert!(error.uncertain && error.message.contains("do not replay"));
+            assert!(!ctx.cwd.join("calls").exists());
         });
     }
 

@@ -270,7 +270,11 @@ fn simulator(ctx: &Context<'_>) -> Result<Simulator> {
                 Some(value) => Ok(value.to_string()),
                 None => Ok(fallback.to_owned()),
             };
-            let id = field("udid", "")?;
+            let id = match device.get("udid") {
+                Some(Value::String(id)) => id.clone(),
+                Some(_) => return Err(invalid()),
+                None => String::new(),
+            };
             let name = field("name", "Unknown")?;
             let state = field("state", "Unknown")?;
             let model = field("deviceTypeIdentifier", "Unknown")?;
@@ -597,11 +601,21 @@ mod tests {
 
     #[test]
     fn xcode_destination_requires_a_simulator_identifier() {
-        with_tool(
-            Platform::Ios,
-            r#"echo '{"devices":{"x.iOS-26":[{"name":"Phone","state":"Booted"}]}}'"#,
-            |ctx| assert!(simulator_udid(&ctx).is_err()),
-        );
+        for fields in [
+            json!({}),
+            json!({"udid":null}),
+            json!({"udid":42}),
+            json!({"udid":true}),
+            json!({"udid":"A,name=Phone"}),
+        ] {
+            let mut device = fields;
+            device["name"] = json!("Phone");
+            device["state"] = json!("Booted");
+            let inventory = json!({"devices":{"x.iOS-26":[device]}});
+            with_tool(Platform::Ios, &format!("echo '{inventory}'"), |ctx| {
+                assert!(simulator_udid(&ctx).is_err(), "{inventory}");
+            });
+        }
     }
 
     #[test]

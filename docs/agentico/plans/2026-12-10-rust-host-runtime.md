@@ -130,3 +130,25 @@ section and linked contracts. Use Rust TDD for each change.
   CONTRIBUTING.md and the design parity table. Verify
   `cargo build --locked --manifest-path client/Cargo.toml` and
   `python3 client/rust-host-smoke.py client/target/debug/visiontest` exit 0.
+
+## Step 4 of the remaining work for #92
+
+**Branch:** `feat/rust-flow-artifacts-tracing` off `main` after #97.
+Local commits only. Keep the existing artifact context and TDD workflow.
+
+### Rust flow and trace parity
+
+**Review:** checkpoint
+
+- [ ] Extend client/src/host_flow.rs and host_dispatch.rs with shared wait,
+  screenshot, observation and failure handling. Verify preflight, deadlines,
+  artifact paths and failure priority using cargo test host_flow.
+- [ ] Add client/src/recording.rs with owned Android and simulator sessions,
+  bounded readiness and cleanup, transfer and video validation. Exercise
+  platform adapters with cargo test recording and controlled process fixtures.
+- [ ] Restore local tracing through main.rs, daemon, MCP and transport with
+  client/src/trace.rs. Check JSONL, isolation, redaction and disabled behavior
+  with cargo test trace and process tests.
+- [ ] Integrate recording and trace with flows and expand client/rust-host-smoke.py.
+  Verify both modes with no Java, run Rust checks and isolated daemon smoke,
+  then update CONTRIBUTING.md and the design parity table.

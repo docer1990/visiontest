@@ -255,3 +255,19 @@ further mutations and must never trigger a source retry. Explicit stop and
 exits after confirmed startup are exempt. Stop only the retained startup
 child, even after simulator disconnection. Closing the daemon or MCP session
 releases it. Standalone commands have separate process lifetimes.
+
+## Step 4 of #92. Flows, artifacts and tracing
+
+Both Rust CLI modes implement the [flow contract](2026-10-19-flow-design.md)
+and [required recording](2026-10-22-flow-recording-design.md). Validate all
+steps and observation options before admission. Reuse shared operations for
+waits, screenshots and inspection. Resolve output paths against the requesting
+directory. Preserve the first failure, its exit code and dispatch certainty
+through evidence collection and video finalization. Never retry a mutation.
+Use the admitted device for recording and bound startup, evidence and cleanup
+separately as defined by the recording contract.
+
+Keep local tracing opt-in and separate from user output under TD-015 and the
+[performance contract](2026-10-05-performance-baseline-design.md). Rust tests
+and isolated process fixtures check these contracts without changing the shipped
+default. Existing decisions TD-005, TD-016 through TD-019 apply.

@@ -106,6 +106,23 @@ class AutomationServerUITest: XCTestCase {
         XCTAssertTrue(result.success, result.error ?? "Expected selector gesture to succeed")
     }
 
+    func testInteractiveElementsResolvesForegroundAndExplicitScope() throws {
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        var scopes: [String?] = []
+        let bridge = XCUITestBridge(interactionTargetOverride: {
+            scopes.append($0)
+            return springboard
+        })
+        let server = JsonRpcServer(port: 0, bridge: bridge)
+        for params in [[:], ["bundleId": "com.apple.springboard"]] {
+            let response = server.handleRequest(try jsonRpcRequest(
+                method: "ui.getInteractiveElements", params: params, id: 1
+            ))
+            XCTAssertEqual((response["result"] as? [String: Any])?["success"] as? Bool, true)
+        }
+        XCTAssertEqual(scopes, [nil, "com.apple.springboard"])
+    }
+
     func testInteractionJsonRpcRoutesUseTheSharedTargetResolver() throws {
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         var scopes: [String?] = []

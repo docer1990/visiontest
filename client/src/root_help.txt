@@ -1,0 +1,51 @@
+Usage: visiontest [--standalone] <command> [options]
+
+Use -p android or -p ios for device commands.
+Run visiontest <command> --help for device command options.
+
+Devices and apps
+  available_device           Show the selected device or simulator
+  list_apps                  List installed apps
+  info_app                   Show details for a package or bundle ID
+  launch_app                 Open an installed app
+
+Automation server
+  install_automation_server  Install the Android automation APKs
+  start_automation_server    Start the automation server
+  automation_server_status   Check whether the server responds
+  stop_automation_server     Stop the automation server
+
+Inspection
+  get_device_info            Show device and display information
+  screenshot                 Capture the screen as a PNG
+  get_ui_hierarchy           Dump the UI tree as XML
+  get_interactive_elements   List UI elements and their selectors
+  find_element               Look up an element by selector
+  wait_for_element           Wait for an element to appear or disappear
+
+Interaction
+  tap_by_coordinates         Tap a screen position
+  tap_on_element             Tap a matching element
+  input_text                 Type into a focused or selected field
+  long_press                 Touch and hold a position or element
+  double_tap                 Tap a position or element twice
+  swipe                      Swipe between two screen positions
+  swipe_direction            Swipe in a direction
+  swipe_on_element           Swipe within a matching element
+  press_home                 Return to the home screen
+  press_back                 Press Back on Android
+  clear_text                 Clear text on Android
+  press_key                  Send an Android key event
+  dismiss_keyboard           Hide the iOS keyboard
+  handle_alert               Accept or dismiss an iOS alert
+
+Workflows and tools
+  flow                       Run a sequence of actions
+  daemon                     Start, check or stop the local daemon
+  init                       Install agent instructions in a project
+  serve                      Run the MCP server over standard input and output
+
+Options
+  --standalone               Run device commands without the daemon
+  -h, --help                 Show this help
+  --version                  Show the installed version

@@ -251,7 +251,15 @@ Bash) when the script must also propagate VisionTest's nonzero exit status.
 ## Compact interactive elements
 
 `get_interactive_elements --compact` emits one unwrapped JSON object with or
-without `--json`. Existing full output remains the default when compact is absent.
+without `--json`. By itself, `--json` returns the full native fields, including
+geometry. Both modes return the same candidates unless you filter them.
+Look for `"format":"compact-v1"` and per-element `selector` in compact mode.
+
+On iOS, the updated automation server uses the foreground app when available
+and falls back to SpringBoard. Pass `--bundle-id com.apple.springboard` to
+inspect system UI explicitly. Older installed server bundles still default to
+SpringBoard. Rebuild or update and restart the iOS server, or pass the app's
+bundle ID to work with either version.
 For example:
 
 ```bash

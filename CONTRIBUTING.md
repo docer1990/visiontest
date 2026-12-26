@@ -22,7 +22,17 @@ Build with `cargo build --locked --manifest-path client/Cargo.toml` and run the
 fixture smoke test with `python3 client/rust-host-smoke.py client/target/debug/visiontest`.
 The smoke test requires free local ports 9008 and 9009. It exercises daemon
 and standalone CLI commands and MCP stdio against Android and iOS wire
-fixtures without Java.
+fixtures without Java. It uses local stand-ins for ADB, simctl and xcodebuild.
+
+Use `available_device`, `list_apps`, `info_app <id>` and `launch_app <id>`
+before starting the automation server. The first three accept `--json`.
+For Android, run `install_automation_server -p android` with the APK pair
+available. Both platforms support `start_automation_server`,
+`automation_server_status` and `stop_automation_server`. Use the same daemon
+or MCP session to start and stop an iOS server. A new standalone process
+cannot stop a previous process's Xcode child. The Rust host passes the
+selected simulator's UDID to Xcode for both prebuilt and source launches,
+so simulators on different runtimes can share a name.
 
 Both platforms support `find_element`, `get_interactive_elements` and
 `wait_for_element` outside flows. Use `--compact` for host-side filtering
@@ -39,8 +49,7 @@ Tap, targeted input and selector gestures accept `--timeout` from 1 to 30,000 ms
 (default 10,000). Native servers resolve the target and act in one request.
 
 For manual development, set `VISIONTEST_EXPERIMENTAL_RUST_HOST=1` and set
-`VISIONTEST_DAEMON_DIR` to an isolated absolute path. Start the native automation
-server separately. Run `visiontest --help` for the ported commands
+`VISIONTEST_DAEMON_DIR` to an isolated absolute path. Run `visiontest --help` for the ported commands
 and `visiontest flow --help` for input and timeout options. Local help
 and argument validation work even if the daemon directory is invalid.
 The installed runtime still uses the bundled JAR by default.
@@ -74,11 +83,23 @@ completed earlier actions. Avoid repeating the flow to recover lost output.
 The experimental MCP server also blocks further actions on the affected
 platform for the rest of the session if an action has an uncertain outcome,
 including cancellation after dispatch. Reads and the other platform remain
-available. Inspect the UI and restart the native backend and MCP session
-before resuming actions. An MCP action can wait up to ten seconds in the
-queue. Once started, element taps, text input, long presses and double taps
-have 45 seconds to execute. Other actions have ten seconds. Keep reading MCP
-stdout while sending requests. The server discards an input line over
+available. On a fenced iOS session, `ios_list_apps` and `ios_info_app` can
+query a booted simulator but cannot boot one. Cancellation after a successful
+`simctl boot` and before `bootstatus` starts also blocks further actions.
+Inspect the UI and restart the
+native backend and MCP session before resuming actions.
+
+An MCP action can wait up to ten seconds in the queue. Its execution
+timeout starts when the worker begins the action.
+
+| MCP action | Execution timeout |
+| --- | ---: |
+| `ios_start_automation_server` | 200 seconds |
+| Element taps, text input, long presses and double taps | 45 seconds |
+| Android `start_automation_server` and `stop_automation_server` | 30 seconds |
+| All other actions, including `ios_stop_automation_server` | 10 seconds |
+
+Keep reading MCP stdout while sending requests. The server discards an input line over
 8 MiB and resumes at the next line. Queued actions can expire while output
 is blocked. Each of the ten pending output slots can hold one tool result
 or up to 128 immediate replies, such as pings. If another slot is needed

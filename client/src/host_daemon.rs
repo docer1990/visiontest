@@ -53,6 +53,20 @@ pub(crate) struct Request {
 }
 
 impl Request {
+    #[cfg(test)]
+    pub(crate) fn test_pair() -> (Self, UnixStream) {
+        let (socket, client) = UnixStream::pair().unwrap();
+        (
+            Self {
+                id: "test".into(),
+                socket,
+                accepted: Instant::now(),
+                cancelled: AtomicBool::new(false),
+            },
+            client,
+        )
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -151,6 +165,7 @@ pub fn serve(
         let _ = worker.join();
         result
     });
+    visiontest::management::cleanup();
     result.context("Daemon socket accept failed")
 }
 

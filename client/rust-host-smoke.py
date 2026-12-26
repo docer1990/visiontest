@@ -45,6 +45,10 @@ class Backend(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         assert self.path == "/health"
         self.server.health_checks += 1
+        if getattr(self.server, "unavailable_once", False):
+            self.server.unavailable_once = False
+            self.send_error(503)
+            return
         if self.hold_response("health"):
             return
         if len(self.server.actions) >= self.server.pause_after:
@@ -259,6 +263,17 @@ def check_inspection(cli, platform, server):
         with expect_inspection(server, interactive, scope, full):
             result = cli(*mode, "get_interactive_elements", *options, "--json")
             assert result.returncode == 0 and json.loads(result.stdout) == full["result"], result
+        for flags in [("--compact",), ("--compact", "--json")]:
+            with expect_inspection(server, interactive, scope, full):
+                result = cli(*mode, "get_interactive_elements", *options, *flags)
+                assert result.returncode == 0, result
+                projected = json.loads(result.stdout)
+                assert projected["format"] == "compact-v1"
+                assert projected["count"] == projected["observedCount"] == len(elements)
+                assert projected["elements"][0] == {
+                    "selector": {"resourceId": "save"}, "selectorMatches": 2,
+                    "type": "Button", "enabled": False,
+                }
         with expect_inspection(server, interactive, {**scope, "includeDisabled": True}, full):
             result = cli(*mode, "get_interactive_elements", *options, "--include-disabled",
                          "--compact", "--type", "Button", "--region", "0,0,10,10", "--include-bounds")
@@ -391,20 +406,152 @@ def check_blocked_mcp_output(binary, env, root, android):
         assert len(android.actions) == before
 
 
+def check_management(cli, binary, env, root, servers):
+    app = "dev.demo"
+    log = root / "commands"
+    apk = root / "automation-server-test.apk"
+    apk.touch()
+    (root / "automation-server.apk").touch()
+    env = dict(env, VISION_TEST_APK_PATH=apk.name)
+    before = [server.health_checks for server in servers.values()]
+    for mode in ((), ("--standalone",)):
+        for platform in ("android", "ios"):
+            for name in ("info_app", "launch_app"):
+                invalid = cli(*mode, name, "-p", platform, "bad;name", environment=env)
+                assert invalid.returncode == 2, invalid
+            assert cli(*mode, "launch_app", "-p", platform, app, "--json").returncode == 2
+        assert cli(*mode, "install_automation_server", "-p", "ios").returncode == 5
+    assert not log.exists()
+    assert not (root / "daemon").exists()
+
+    def tool(name, args=None):
+        call = subprocess.run([binary, "serve"], input=tool_call(1, name, args or {}),
+                              env=env, cwd=root, capture_output=True, timeout=15, check=True)
+        return json.loads(call.stdout)["result"]["content"][0]["text"]
+
+    assert "ERR_INVALID_ARG" in tool("ios_launch_app", {"bundleId": "bad"})
+    assert "ERR_INVALID_ARG" in tool("info_app_android", {"packageName": 42})
+    assert not log.exists()
+    for platform in ("android", "ios"):
+        android = platform == "android"
+        key = "packageName" if android else "bundleId"
+        for name in ("available_device", "list_apps", "info_app", "launch_app"):
+            identifier = (app,) if name in ("info_app", "launch_app") else ()
+            mcp_name = name + "_android" if android else "ios_" + name
+            text = tool(mcp_name, {key: app} if identifier else {})
+            expected = {"available_device": "Device found:", "list_apps": "Found these apps: dev.demo",
+                        "info_app": "App Information for dev.demo:", "launch_app": "Successfully launched"}
+            assert expected[name] in text, text
+            for mode in ((), ("--standalone",)):
+                args = (*mode, name, "-p", platform, *identifier)
+                result = cli(*args, environment=env)
+                assert result.returncode == 0 and result.stdout.decode().rstrip() == text.rstrip(), result
+                if name != "launch_app":
+                    result = cli(*args, "--json", environment=env)
+                    assert result.returncode == 0, result
+                    value = json.loads(result.stdout)
+                    if name == "available_device":
+                        assert value["id"] == "fixture" and value["modelName"] == "Phone", value
+                    elif name == "list_apps":
+                        assert value == {"apps": [app]}, value
+                    else:
+                        assert value["id"] == app and value["rawInfo"], value
+    assert [s.health_checks for s in servers.values()] == before
+    for platform in ("android", "ios"):
+        for name, phrase in [("automation_server_status", "is running and accessible"),
+                             ("start_automation_server", "is already running"),
+                             ("stop_automation_server", "not running" if platform == "ios" else "still responds"),
+                             ("install_automation_server", "installed successfully")]:
+            if platform == "ios" and name == "install_automation_server":
+                continue
+            text = tool(("ios_" if platform == "ios" else "") + name)
+            assert phrase in text, text
+            for mode in ((), ("--standalone",)):
+                result = cli(*mode, name, "-p", platform, environment=env)
+                assert result.returncode == 0 and result.stdout.decode().strip() == text, result
+    calls = log.read_text()
+    assert calls.count("monkey -p dev.demo") == calls.count("simctl launch fixture dev.demo") == 3, calls
+    assert calls.count("install -r") == 6 and calls.count("forward --remove tcp:9008") == 3, calls
+    fallback = dict(env, VISIONTEST_DIR=str(root), VISION_TEST_APK_PATH="missing.apk")
+    for mode in ((), ("--standalone",)):
+        installed = cli(*mode, "install_automation_server", "-p", "android", environment=fallback)
+        assert installed.returncode == 0 and b"installed successfully" in installed.stdout, installed
+        assert b"missing.apk" in installed.stderr and b"missing.apk" not in installed.stdout, installed
+    bundle = root / "ios-automation-server"
+    bundle.mkdir()
+    (bundle / "fixture.xctestrun").touch()
+    fixture_executable(root / "bin/xcodebuild", """
+echo "$*" > xcode-args
+exec /bin/sleep 30
+""")
+    ios_env = dict(env, VISIONTEST_DIR=str(root), VISION_TEST_IOS_PROJECT_PATH="missing.xcodeproj")
+    servers[9009].unavailable_once = True
+    started = cli("start_automation_server", "-p", "ios", environment=ios_env)
+    assert b"started successfully (pre-built bundle)" in started.stdout, started
+    assert b"missing.xcodeproj" in started.stderr and b"missing.xcodeproj" not in started.stdout, started
+    args = (root / "xcode-args").read_text()
+    assert args.startswith("test-without-building -xctestrun ")
+    assert "-destination platform=iOS Simulator,id=fixture " in args, args
+    inventory = root / "bin/xcrun"
+    original = inventory.read_text()
+    inventory.write_text("#!/bin/sh\nexit 1\n")
+    try:
+        stopped = cli("stop_automation_server", "-p", "ios", environment=ios_env)
+        assert b"stopped successfully" in stopped.stdout, stopped
+        again = cli("stop_automation_server", "-p", "ios", environment=ios_env)
+        assert b"not running" in again.stdout, again
+    finally:
+        inventory.write_text(original)
+    servers[9009].unavailable_once = True
+    restarted = cli("start_automation_server", "-p", "ios", environment=ios_env)
+    assert b"started successfully" in restarted.stdout, restarted
+    servers[9009].fail_posts = True
+    try:
+        failed = cli("get_device_info", "-p", "ios", environment=ios_env)
+        assert failed.returncode == 1, failed
+        disposed = cli("stop_automation_server", "-p", "ios", environment=ios_env)
+        assert b"not running" in disposed.stdout, disposed
+    finally:
+        servers[9009].fail_posts = False
+    disconnected = dict(env, PATH=str(root / "absent"))
+    for platform in ("android", "ios"):
+        result = cli("automation_server_status", "-p", platform, environment=disconnected)
+        assert result.returncode == 0 and b"is running" in result.stdout, result
+    result = cli("stop_automation_server", "-p", "ios", environment=disconnected)
+    assert result.returncode == 0 and b"not running" in result.stdout, result
+    assert cli("stop_automation_server", "-p", "android", environment=disconnected).returncode == 1
+    assert cli("automation_server_status", "-p", "android",
+               environment=dict(env, ANDROID_ADB_SERVER_PORT="5099")).returncode == 1
+
+
 def smoke(binary):
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="vt-rust-", dir="/tmp")))
         bin_dir = root / "bin"
         bin_dir.mkdir()
-        fixture_executable(bin_dir / "adb", """
-if [ "$5" = devices ]; then
-    printf 'List of devices attached\nfixture\tdevice\n'
-else
-    printf 'fixture tcp:9008 tcp:9008\n'
-fi
+        fixture_executable(bin_dir / "adb", r"""
+echo "$*" >> commands
+if [ "$1" = -H ]; then shift 4; fi
+case "$*" in
+    devices) printf 'List of devices attached\nfixture\tdevice\n' ;;
+    "forward --list") echo 'fixture tcp:9008 tcp:9008' ;;
+    "-s fixture shell getprop") echo '[ro.product.model]: [Phone]' ;;
+    "-s fixture shell pm list packages") echo package:dev.demo ;;
+    "-s fixture shell dumpsys package dev.demo") echo versionName=1 ;;
+    "-s fixture shell monkey -p dev.demo "*) echo 'Events injected: 1' ;;
+    "-s fixture install -r "*|"-s fixture shell am force-stop "*|"-s fixture forward --remove tcp:9008") exit 0 ;;
+    *) exit 5 ;;
+esac
 """)
         fixture_executable(bin_dir / "xcrun", """
-printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state":"Booted","udid":"fixture"}]}}'
+echo "$*" >> commands
+case "$*" in
+    "simctl list devices available --json") echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18":[{"state":"Shutdown","udid":"other","name":"Phone"}],"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state":"Booted","udid":"fixture","name":"Phone","deviceTypeIdentifier":"fixture.Phone"}]}}' ;;
+    "simctl listapps fixture") echo '{"dev.demo" = { };}' ;;
+    "simctl get_app_container fixture dev.demo") echo /Apps/demo ;;
+    "simctl launch fixture dev.demo") echo 'dev.demo: 123' ;;
+    *) exit 5 ;;
+esac
 """)
         env = {
             "PATH": str(bin_dir),
@@ -471,6 +618,7 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
             stack.callback(server.shutdown)
 
         stack.callback(cli, "daemon", "stop")
+        check_management(cli, binary, env, root, servers)
         for platform in ("android", "ios"):
             info = cli("get_device_info", "-p", platform, "--json")
             assert info.returncode == 0, info
@@ -507,7 +655,7 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         responses = {message["id"]: message for message in map(json.loads, mcp.stdout.splitlines())}
         assert responses[1]["result"]["serverInfo"]["name"] == "vision-test", responses
         tools = responses[2]["result"]["tools"]
-        assert len(tools) == 37, [tool["name"] for tool in tools]
+        assert len(tools) == 52, [tool["name"] for tool in tools]
         for request_id in (5, 6):
             assert json.loads(responses[request_id]["result"]["content"][0]["text"])["result"]["hierarchy"] == "<hierarchy/>"
         assert responses[7]["result"]["content"][0]["text"] == (
@@ -777,6 +925,10 @@ printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state"
         assert b"uncertain" in result.stderr, result
         assert json.loads(cli("daemon", "status", "--json").stdout)["fenced"]
         assert b"fenced" in cli("press_back", "-p", "android").stderr
+        for name in ("start_automation_server", "install_automation_server", "stop_automation_server"):
+            assert b"fenced" in cli(name, "-p", "android").stderr
+        assert b"fenced" in cli("launch_app", "-p", "android", "dev.demo").stderr
+        assert cli("automation_server_status", "-p", "android").returncode == 0
         assert android.actions[before:] == [("device.pressBack", {})]
         assert b"uncertain" in cli("--standalone", "press_back", "-p", "android").stderr
 

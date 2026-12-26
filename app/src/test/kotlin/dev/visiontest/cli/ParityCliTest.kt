@@ -248,7 +248,7 @@ class ParityCliTest {
     }
 
     @Test
-    fun `omitting ios app scope preserves Springboard requests`() {
+    fun `omitting ios app scope leaves target selection to the native server`() {
         val cases = listOf(
             Triple(::GetUiHierarchyCommand, arrayOf("-p", "ios"), "ui.dumpHierarchy"),
             Triple(::GetInteractiveElementsCommand, arrayOf("-p", "ios"), "ui.getInteractiveElements"),

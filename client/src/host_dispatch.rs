@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use visiontest::host_cli::{HostCommand, parse_command};
 use visiontest::host_operations::{OperationFailure, execute_operation_if};
 use visiontest::host_process::run_inventory;
+use visiontest::management::{self, Mode, Operation};
+use visiontest::read_operations::Platform;
 use visiontest::target_admission::{AdmissionError, admit_target};
 
 pub struct ExecutionOutput {
@@ -127,7 +129,33 @@ pub fn prepare(
 }
 
 pub fn execute(job: Job, request: &Request, fences: &Fences) -> ExecutionOutput {
-    dispatch(job, request, fences).unwrap_or_else(ExecutionOutput::from)
+    with_warnings(|warn| dispatch(job, request, fences, warn))
+}
+
+fn with_warnings(
+    run: impl FnOnce(&dyn Fn(&str)) -> Result<ExecutionOutput, OperationFailure>,
+) -> ExecutionOutput {
+    let warnings = std::cell::RefCell::new(String::new());
+    let mut output = run(&|message| {
+        let mut warnings = warnings.borrow_mut();
+        warnings.push_str(message);
+        warnings.push('\n');
+    })
+    .unwrap_or_else(ExecutionOutput::from);
+    output.streams.2.insert_str(0, &warnings.into_inner());
+    output
+}
+
+fn finish_admission(
+    admission: Result<Option<String>, AdmissionError>,
+    request: &Request,
+    accepted: impl FnOnce(&Option<String>),
+    cleanup: impl FnOnce(),
+) -> Result<Option<String>, AdmissionError> {
+    if !request.can_send() {
+        return Err(AdmissionError::Rejected("Request cancelled".into()));
+    }
+    admission.inspect(accepted).inspect_err(|_| cleanup())
 }
 
 impl From<OperationFailure> for ExecutionOutput {
@@ -143,6 +171,7 @@ fn dispatch(
     job: Job,
     request: &Request,
     fences: &Fences,
+    warn: &dyn Fn(&str),
 ) -> Result<ExecutionOutput, OperationFailure> {
     let cancelled = &request.cancelled;
     let Job {
@@ -157,6 +186,7 @@ fn dispatch(
         Prepared::Flow(flow, _) => (flow.platform, true),
     };
     let fence = fences.platform(platform);
+    let diagnostics = matches!(&prepared,Prepared::Command(HostCommand::Management{op,..}) if !op.requires_target(platform));
     let admit = |deadline: Option<Instant>| {
         if mutation && fence.load(Ordering::Acquire) {
             return Err(OperationFailure {
@@ -164,27 +194,49 @@ fn dispatch(
                 code: 1, http_status: None, received_reply: false, uncertain: false,
             });
         }
-        admit_target(platform, cwd, &environment, &routing, |program, args| {
-            let output = run_inventory(
-                program,
-                args,
-                cwd,
-                &environment,
-                deadline.map_or_else(
-                    || Instant::now() + Duration::from_secs(5),
-                    |end| end.min(Instant::now() + Duration::from_secs(5)),
-                ),
-                cancelled,
-            )
-            .map_err(|error| AdmissionError::Rejected(error.to_string()))?;
-            if !output.status.success() {
-                return Err(AdmissionError::Rejected(format!(
-                    "Daemon target inventory failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                )));
+        let admission = if diagnostics {
+            match platform {
+                Platform::Android => {
+                    visiontest::target_admission::check_adb_routing(&environment, &routing)
+                        .map(|_| None)
+                }
+                Platform::Ios => Ok(None),
             }
-            Ok(String::from_utf8_lossy(&output.stdout).into())
-        })
+        } else {
+            admit_target(platform, cwd, &environment, &routing, |program, args| {
+                let output = run_inventory(
+                    program,
+                    args,
+                    cwd,
+                    &environment,
+                    deadline.map_or_else(
+                        || Instant::now() + Duration::from_secs(5),
+                        |end| end.min(Instant::now() + Duration::from_secs(5)),
+                    ),
+                    cancelled,
+                )
+                .map_err(|error| AdmissionError::Rejected(error.to_string()))?;
+                if !output.status.success() {
+                    return Err(AdmissionError::Rejected(format!(
+                        "Daemon target inventory failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )));
+                }
+                Ok(String::from_utf8_lossy(&output.stdout).into())
+            })
+            .map(Some)
+        };
+        finish_admission(
+            admission,
+            request,
+            |target| {
+                management::check_config(cwd, &environment);
+                if let Some(target) = target {
+                    management::admit(platform, target)
+                }
+            },
+            management::cleanup,
+        )
         .map_err(|error| OperationFailure {
             code: error.exit_code(),
             http_status: None,
@@ -192,24 +244,34 @@ fn dispatch(
             uncertain: false,
             message: error.to_string(),
         })
-        .map(|_| ())
     };
     Ok(match prepared {
         Prepared::Flow(flow, deadline) => flow.run(
             cancelled,
             deadline,
-            || admit(Some(deadline)),
+            || admit(Some(deadline)).map(|_| ()),
             &|| request.can_send(),
-            || fence.store(true, Ordering::Release),
+            || {
+                management::cleanup();
+                fence.store(true, Ordering::Release);
+            },
         ),
         Prepared::Command(command) => {
-            admit(None)?;
-            let stdout = run_operation(command, cwd, cancelled, || request.can_send())
-                .inspect_err(|error| {
-                    if error.uncertain {
-                        fence.store(true, Ordering::Release);
-                    }
-                })?;
+            let target = admit(None)?;
+            let stdout = run_operation(
+                command,
+                cwd,
+                cancelled,
+                || request.can_send(),
+                &environment,
+                CliMode::Daemon(target.as_deref(), warn),
+            )
+            .inspect_err(|error| {
+                if error.uncertain {
+                    management::cleanup();
+                    fence.store(true, Ordering::Release);
+                }
+            })?;
             ExecutionOutput {
                 streams: command_output(stdout, mutation, crate::protocol::OUTPUT),
                 received_reply: mutation,
@@ -218,13 +280,32 @@ fn dispatch(
     })
 }
 
+pub enum CliMode<'a> {
+    Standalone,
+    Daemon(Option<&'a str>, &'a dyn Fn(&str)),
+}
+
 pub fn run_operation(
     command: HostCommand,
     cwd: &Path,
     cancelled: &AtomicBool,
     can_send: impl Fn() -> bool,
+    environment: &BTreeMap<String, String>,
+    mode: CliMode<'_>,
 ) -> Result<String, OperationFailure> {
     let budget = if matches!(
+        command,
+        HostCommand::Management {
+            op: Operation::Start
+                | Operation::Install
+                | Operation::List
+                | Operation::Info(_)
+                | Operation::Launch(_),
+            ..
+        }
+    ) {
+        200
+    } else if matches!(
         command,
         HostCommand::Action {
             action: visiontest::actions::Action::Element(_),
@@ -235,14 +316,27 @@ pub fn run_operation(
     } else {
         35
     };
-    execute_operation_if(
-        command,
+    let print_warning = |message: &str| {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "{message}");
+    };
+    let (mode, target, warn) = match mode {
+        CliMode::Standalone => (Mode::Standalone, None, &print_warning as &dyn Fn(&str)),
+        CliMode::Daemon(target, warn) => (Mode::Daemon, target, warn),
+    };
+    let ctx = management::Context {
+        warn,
+        platform: command.platform(),
         cwd,
-        Instant::now() + Duration::from_secs(budget),
+        environment,
+        target,
+        mode,
+        deadline: Instant::now() + Duration::from_secs(budget),
         cancelled,
-        can_send,
-    )
-    .map_err(|mut error| {
+        fenced: false,
+        can_send: &can_send,
+    };
+    execute_operation_if(command, &ctx).map_err(|mut error| {
         if error.code == 3 {
             error.message =
                 "Automation server is not running. Run 'start_automation_server' first.".into();
@@ -266,6 +360,88 @@ fn command_output(stdout: String, action: bool, limit: usize) -> (u8, String, St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn disconnected_admission_skips_session_updates_and_cleanup() {
+        let (request, client) = Request::test_pair();
+        drop(client);
+        assert!(!request.cancelled.load(Ordering::Acquire));
+        for admission in [
+            Ok(Some("A".into())),
+            Err(AdmissionError::Rejected("failed".into())),
+        ] {
+            let result = finish_admission(
+                admission,
+                &request,
+                |_| panic!("updated"),
+                || panic!("cleaned"),
+            );
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn cancelled_admission_skips_session_updates_and_cleanup() {
+        let (request, _client) = Request::test_pair();
+        request.cancelled.store(true, Ordering::Release);
+        assert!(
+            finish_admission(
+                Err(AdmissionError::Rejected("cancelled".into())),
+                &request,
+                |_| panic!(),
+                || panic!()
+            )
+            .is_err()
+        );
+        assert!(
+            finish_admission(Ok(Some("A".into())), &request, |_| panic!(), || panic!()).is_err()
+        );
+        request.cancelled.store(false, Ordering::Release);
+        let mut cleaned = false;
+        assert!(
+            finish_admission(
+                Err(AdmissionError::Rejected("failed".into())),
+                &request,
+                |_| panic!(),
+                || cleaned = true
+            )
+            .is_err()
+        );
+        assert!(cleaned);
+    }
+
+    #[test]
+    fn daemon_warnings_precede_errors_and_leave_stdout_intact() {
+        for code in [0, 1] {
+            let output = with_warnings(|warn| {
+                warn("missing override");
+                if code == 0 {
+                    Ok(ExecutionOutput {
+                        streams: (0, "ok".into(), String::new()),
+                        received_reply: true,
+                    })
+                } else {
+                    Err(OperationFailure {
+                        code,
+                        message: "failed".into(),
+                        uncertain: false,
+                        http_status: None,
+                        received_reply: false,
+                    })
+                }
+            });
+            assert_eq!(output.streams.0, code);
+            assert_eq!(output.streams.1, if code == 0 { "ok" } else { "" });
+            assert_eq!(
+                output.streams.2,
+                if code == 0 {
+                    "missing override\n"
+                } else {
+                    "missing override\nfailed"
+                }
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -15,13 +15,23 @@ pub struct OperationFailure {
     pub received_reply: bool,
 }
 
+fn invalidates_session(error: &HttpError) -> bool {
+    !matches!(
+        error,
+        HttpError::Cancelled {
+            possibly_dispatched: false
+        }
+    )
+}
+
 pub fn execute_operation_if(
     command: HostCommand,
-    cwd: &Path,
-    deadline: Instant,
-    cancelled: &AtomicBool,
-    can_send: impl Fn() -> bool,
+    ctx: &crate::management::Context<'_>,
 ) -> Result<String, OperationFailure> {
+    if let HostCommand::Management { op, json, .. } = command {
+        return ctx.execute(&op, json);
+    }
+    let (cwd, deadline, cancelled, can_send) = (ctx.cwd, ctx.deadline, ctx.cancelled, ctx.can_send);
     let platform = command.platform();
     let http = HostHttp::for_platform(platform).map_err(|error| failure(error.to_string()))?;
     let healthy = http
@@ -52,7 +62,11 @@ pub fn execute_operation_if(
     }
     let request = command.request();
     execute_healthy(command, cwd, deadline, cancelled, |deadline| {
-        send_rpc_if(&http, &request, deadline, cancelled, &can_send)
+        send_rpc_if(&http, &request, deadline, cancelled, can_send).inspect_err(|error| {
+            if ctx.mode == crate::management::Mode::Daemon && invalidates_session(error) {
+                crate::management::cleanup();
+            }
+        })
     })
 }
 
@@ -231,6 +245,20 @@ pub fn send_rpc_if(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_cancellation_before_rpc_dispatch_preserves_session() {
+        assert!(!invalidates_session(&HttpError::Cancelled {
+            possibly_dispatched: false
+        }));
+        assert!(invalidates_session(&HttpError::Cancelled {
+            possibly_dispatched: true
+        }));
+        assert!(invalidates_session(&HttpError::Transport {
+            source: anyhow::anyhow!("connection refused"),
+            possibly_dispatched: false
+        }));
+    }
+
     use super::*;
     use crate::inspection::{InspectionKind, InspectionOutput};
     use serde_json::json;

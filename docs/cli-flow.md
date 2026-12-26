@@ -193,8 +193,9 @@ paths. Interactive elements are returned as structured data. Reports never embed
 image base64. Each observation reports its own result or error.
 
 On iOS, outer `--bundle-id` scopes hierarchy and interactive-element observations,
-including failure evidence. Without it, these queries target SpringBoard, matching
-the individual inspection commands. It does not change step arguments; provide
+including failure evidence. Without it, hierarchy targets SpringBoard and interactive
+elements use the foreground app when available. The outer option does not change
+step arguments. Provide
 `--bundle-id` inside each step that needs an app scope. Android rejects this option.
 Screenshots always capture the display.
 

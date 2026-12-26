@@ -154,3 +154,28 @@ fn rust_client_handles_closed_pipes_before_daemon_dispatch() {
         std::fs::remove_dir_all(runtime).unwrap();
     }
 }
+
+#[test]
+fn root_help_lists_each_command_with_a_description() {
+    for flag in ["--help", "-h"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_visiontest"))
+            .env("VISIONTEST_EXPERIMENTAL_RUST_HOST", "1")
+            .env("VISIONTEST_DAEMON_DIR", "invalid-relative-path")
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let help = String::from_utf8(output.stdout).unwrap();
+        for command in "available_device list_apps info_app launch_app install_automation_server
+            start_automation_server stop_automation_server automation_server_status get_device_info
+            screenshot get_ui_hierarchy find_element get_interactive_elements wait_for_element
+            tap_by_coordinates tap_on_element input_text long_press double_tap swipe swipe_direction
+            swipe_on_element press_home press_back clear_text press_key dismiss_keyboard handle_alert
+            flow daemon init serve".split_whitespace() {
+            let mut rows = help.lines().filter(|row| row.split_whitespace().next() == Some(command));
+            let row = rows.next().unwrap_or_else(|| panic!("missing {command}"));
+            assert!(row.split_whitespace().count() >= 3, "{row}");
+            assert!(rows.next().is_none(), "duplicate {command}");
+        }
+    }
+}

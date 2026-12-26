@@ -232,8 +232,11 @@ visiontest stop_automation_server -p android
 ```
 
 For iOS, use `-p ios`, an installed simulator app and the iOS automation bundle;
-`install_automation_server` is Android-only. Scope element commands to the app
-with `--bundle-id com.example.app`. Flow steps need their own app scope; an outer
+`install_automation_server` is Android-only. On current iOS server builds,
+`get_interactive_elements` inspects the foreground app by default. Pass
+`--bundle-id com.apple.springboard` for system UI. Use `--bundle-id com.example.app`
+for consistent targeting across commands and older bundles.
+Flow steps need their own app scope. An outer
 `--bundle-id` scopes observations. See the [iOS setup guide](docs/installation.md)
 and [CLI examples](docs/cli-usage.md).
 

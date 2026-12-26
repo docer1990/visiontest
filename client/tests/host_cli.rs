@@ -752,3 +752,59 @@ fn element_action_combined_errors_follow_cli_order() {
     .unwrap_err();
     assert_eq!(bad, "timeoutMs is only valid with selectors");
 }
+
+#[test]
+fn management_commands_validate_before_device_access() {
+    for platform in ["android", "ios"] {
+        for name in ["available_device", "list_apps"] {
+            parse(&[name, "-p", platform, "--json"]).unwrap();
+        }
+        for name in [
+            "automation_server_status",
+            "start_automation_server",
+            "stop_automation_server",
+        ] {
+            parse(&[name, "-p", platform]).unwrap();
+            assert!(parse(&[name, "-p", platform, "--json"]).is_err());
+        }
+        for name in ["info_app", "launch_app"] {
+            parse(&[name, "com.example.app", "-p", platform]).unwrap();
+            for id in ["bad", "a..bb", "com.1bad", "com.app;ls", ""] {
+                assert!(parse(&[name, id, "-p", platform]).is_err());
+            }
+            assert!(parse(&[name, "-p", platform]).is_err());
+        }
+    }
+    parse(&["info_app", "-p", "ios", "_foo.my-app", "--json"]).unwrap();
+    assert!(parse(&["info_app", "-p", "android", "com.a"]).is_err());
+    assert!(parse(&["launch_app", "-p", "ios", "com.app", "--json"]).is_err());
+    parse(&["install_automation_server", "-p", "android"]).unwrap();
+    assert_eq!(
+        parse_command(&["install_automation_server", "-p", "ios"].map(String::from))
+            .unwrap_err()
+            .code,
+        5
+    );
+}
+
+#[test]
+fn management_mutations_obey_the_platform_fence() {
+    for name in [
+        "install_automation_server",
+        "start_automation_server",
+        "stop_automation_server",
+    ] {
+        assert!(
+            parse(&[name, "-p", "android"]).unwrap().is_action(),
+            "{name}"
+        );
+    }
+    assert!(
+        parse(&["launch_app", "-p", "ios", "dev.demo"])
+            .unwrap()
+            .is_action()
+    );
+    for name in ["list_apps", "available_device", "automation_server_status"] {
+        assert!(!parse(&[name, "-p", "android"]).unwrap().is_action());
+    }
+}

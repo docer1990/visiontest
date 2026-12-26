@@ -36,6 +36,14 @@ pub fn run_inventory(
         .spawn()
         .with_context(|| format!("Unable to run inventory command {}", executable.display()))?;
 
+    collect_output(&mut child, deadline, cancelled)
+}
+
+pub(crate) fn collect_output(
+    child: &mut std::process::Child,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<Output> {
     let result = (|| {
         let mut stdout_pipe = child.stdout.take().unwrap();
         let mut stderr_pipe = child.stderr.take().unwrap();
@@ -92,7 +100,7 @@ fn check_budget(deadline: Instant, cancelled: &AtomicBool) -> Result<Duration> {
         .context("Inventory command deadline exceeded")
 }
 
-fn resolve_executable(
+pub(crate) fn resolve_executable(
     executable: &Path,
     cwd: &Path,
     environment: &BTreeMap<String, String>,
@@ -117,7 +125,7 @@ fn resolve_executable(
     )
 }
 
-fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         if component == Component::ParentDir {

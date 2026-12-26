@@ -36,11 +36,17 @@ defines the shipped tool set. These are the comparison inventories for the port.
 | `dismiss_keyboard`, `handle_alert` | iOS, CLI text and JSON, MCP, and flows | Wire fixtures verify app scoping and alert parameters |
 | `flow` | Daemon and standalone execution of the ported actions, with `--step`, `--file`, and `--stdin`, per-step and total deadlines, and text or JSON reports | Wire fixtures verify demand-driven stdin, full preflight, and a controlled disconnect after the first POST |
 | `tap_on_element`, `input_text`, `long_press`, `double_tap`, `swipe_on_element` | Android and iOS, daemon and standalone CLI text and JSON, ten MCP tools and flow steps | Fixtures verify targeting, validation, confirmed failures and no replay after disconnection or cancellation |
-| Remaining device CLI commands and MCP tools | Kotlin distribution | Port and verify against the contract inventories above |
+| `available_device`, `list_apps`, `info_app` | Android and iOS, daemon and standalone CLI text and JSON, six MCP tools | First-device diagnostics, app identifiers, device properties, app lists, package details and simulator containers |
+| `launch_app` | Both CLI modes and both MCP tools, text only | Fixtures check the admitted target, preflight, one launch and uncertainty after a signal |
+| `install_automation_server` | Android CLI and MCP, text only | APK discovery, ordered installation, missing pairs, iOS exit 5 |
+| `start_automation_server`, `stop_automation_server`, `automation_server_status` | Both CLI modes and six MCP tools, text only | Health checks, ADB forwarding and cleanup, Xcode bundle fallback, owned child disposal and disconnected diagnostics |
+| Remaining parity work | Complete flows, artifacts, tracing and argument files | The 52 MCP names are registered. Real-device and release checks remain open. |
 | Installer and release | Kotlin distribution | Java-free install and upgrade checks remain open |
 
 ## Experimental host flow and dispatch safeguards
 
+- Root `--help` and `-h` group commands by task and show one command with
+  a short description per line.
 - Handle command help and validate arguments, including inline flow steps
   and daemon subcommands, before opening the executable or initializing the
   daemon runtime. An invalid daemon directory must not override local help
@@ -102,11 +108,18 @@ defines the shipped tool set. These are the comparison inventories for the port.
   batch before reading more input. If another slot is needed while all ten
   are occupied, abort the session and cancel queued work.
   Once admitted, element taps, text input, long presses and double taps get
-  45 seconds to execute. Other actions get ten seconds.
+  45 seconds to execute. Android `start_automation_server` and
+  `stop_automation_server` get 30 seconds each. `ios_start_automation_server`
+  gets 200 seconds. Other actions, including `ios_stop_automation_server`,
+  get ten seconds.
 - An uncertain MCP action fences that platform for the remaining session,
   even when cancellation suppresses the reply. Reads and actions on the
-  other platform remain available. Cancellation before dispatch does not
-  fence the platform.
+  other platform remain available. If a simulator needs to boot for
+  `ios_list_apps` or `ios_info_app`, apply the fence before launching
+  `simctl boot`. Losing the result of `boot` or `bootstatus -b` fences iOS.
+  Queries on an already booted simulator remain available. Cancellation
+  before dispatch leaves the fence and the daemon's retained iOS startup
+  process unchanged.
 - MCP tap and swipe schemas declare integer coordinates. Swipe steps default
   to 20 and must be positive. Reject zero and negative steps before dispatch.
   Directional swipes advertise direction, distance and speed choices and
@@ -163,6 +176,10 @@ Keep mobile RPCs unchanged. Flow integration belongs to step 4.
 - `get_interactive_elements` uses `ui.getInteractiveElements`. Apply
   [compact-v1](2026-10-20-compact-inspection-design.md) on the host per TD-017.
   Validate all entries and count duplicate selectors before filtering.
+  On iOS, the native server honors an explicit bundle ID first. Otherwise it
+  uses the discovered foreground app, a cached foreground app, then SpringBoard.
+  This applies to interactive elements only. The request and response schemas
+  stay unchanged, including omission of `bundleId` for an unscoped request.
 - [Element waits](element-waits.md) poll on the host per TD-006. Check health
   once. Bound each poll and interruptible delay by cancellation and the deadline.
   CLI uses `--gone` and [symmetric output](2026-10-22-wait-output-design.md).
@@ -189,3 +206,52 @@ and [action output](2026-10-22-action-json-design.md). No mobile RPC changes.
 - Preserve Kotlin tap presentation separately from structured and flow results.
   Verify all five commands and ten MCP tools with Rust tests and Java-free
   Android and iOS wire fixtures, including failure and cancellation paths.
+
+## Devices, apps and server lifecycle (issue #92, step 3)
+
+Daemon CLI, standalone CLI and MCP share host operations for these commands.
+They use the caller's working directory and environment. Validate package names,
+bundle IDs and platform restrictions before discovery. App operations use ADB
+or simctl directly and do not require a running automation server.
+
+Keep [target admission](2026-10-26-persistent-cli-daemon-design.md) unchanged
+until #42 defines explicit device selection. Diagnostics select the first usable
+device or probe health. A daemon mutation must use the admitted target. If a
+launched command loses its result, report uncertainty and fence further
+mutations on that platform. Never replay it. Check client connectivity after
+inventory and before changing retained session state, including cleanup on
+admission failure. Cancellation or deadline expiry during startup polling
+after launching instrumentation or Xcode leaves the outcome uncertain.
+
+Follow [artifact discovery](artifact-discovery.md) and
+[server lifecycle](server-lifecycle.md). Use the Rust executable directory for
+co-located artifacts in development mode. When an explicit APK or Xcode
+project path is invalid, warn the caller on stderr and continue discovery.
+Keep the warning separate from CLI results and MCP messages on stdout.
+Android installs the main APK before the test APK. Repeated starts while
+instrumentation is still starting must not accumulate ADB processes or
+waiter threads. If ADB exits by signal before startup is confirmed, preserve
+the exit status for that device even after reaping the child. Report the
+uncertain outcome and block retries in the daemon or MCP session. Explicit
+stop and exits after confirmed startup do not trigger this safeguard.
+Closing the host leaves Android instrumentation running.
+
+On iOS, use the selected simulator UDID for the Xcode destination in both
+the prebuilt and source paths, including fallback. A daemon start must use
+the admitted UDID even when other runtimes have simulators with the same
+name. Reject a missing identifier before launching Xcode.
+
+When an app command successfully runs `simctl boot`, the simulator's readiness
+remains unconfirmed until `bootstatus` returns. An interruption before the
+wait can start must report uncertainty and fence further MCP mutations.
+Preserve the existing simulator error for a confirmed nonzero exit.
+
+iOS prefers a prebuilt test bundle and can fall back to source after an
+early normal exit. A readiness timeout leaves the retained Xcode process
+unconfirmed. Before accepting a healthy retry or replacing the child, check
+whether it exited by signal. Preserve that evidence across target or config
+invalidation. An unconfirmed signal exit leaves startup uncertain, fences
+further mutations and must never trigger a source retry. Explicit stop and
+exits after confirmed startup are exempt. Stop only the retained startup
+child, even after simulator disconnection. Closing the daemon or MCP session
+releases it. Standalone commands have separate process lifetimes.

@@ -295,12 +295,16 @@ fn poll_until_matched<T>(
             return timed_out();
         }
         let delay = trace.map(|parent| parent.child(Stage::PollWait));
-        while let Some(left) = next.checked_duration_since(Instant::now()) {
-            check_cancelled()?;
+        while let Some(left) = next.checked_duration_since(Instant::now())
+            && !cancelled.load(Ordering::Acquire)
+        {
             std::thread::sleep(left.min(Duration::from_millis(25)));
         }
-        if let Some(delay) = delay {
-            delay.metric(Metric::WaitNs, waiting.elapsed().as_nanos() as u64);
+        if let (Some(parent), Some(delay)) = (trace, delay) {
+            let elapsed = waiting.elapsed().as_nanos() as u64;
+            parent.metric(Metric::WaitNs, elapsed);
+            delay.metric(Metric::WaitNs, elapsed);
+            check_cancelled()?;
             delay.finish(0);
         }
     }
@@ -354,8 +358,8 @@ mod tests {
             (screenshot, "screenshot"),
             (wait(true, None, InspectionOutput::Json), "wait_for_element"),
         ] {
-            let trace = session.invocation(name, Some(Platform::Ios));
-            let mut first = true;
+            let trace = session.invocation(name, Some(Platform::Ios)).unwrap();
+            let mut attempts = 0;
             execute_healthy(
                 command,
                 &cwd,
@@ -366,7 +370,8 @@ mod tests {
                     let result = if name == "screenshot" {
                         json!({"success":true,"pngBase64":"AQID"})
                     } else {
-                        json!({"found":std::mem::take(&mut first)})
+                        attempts += 1;
+                        json!({"found":attempts < 3})
                     };
                     Ok(json!({"result":result}).to_string().into_bytes())
                 },
@@ -395,8 +400,18 @@ mod tests {
         assert_eq!(stage("screenshot.parse")["outcome"], "returned");
         assert_eq!(stage("screenshot.decode")["metrics"]["decodedBytes"], 3);
         assert_eq!(stage("screenshot.write")["outcome"], "returned");
-        assert_eq!(stage("poll")["metrics"]["pollCount"], 2);
-        assert!(stage("poll.wait")["metrics"]["waitNs"].as_u64().unwrap() > 0);
+        assert_eq!(stage("poll")["metrics"]["pollCount"], 3);
+        let waits: Vec<_> = events
+            .iter()
+            .filter(|e| e["stage"] == "poll.wait")
+            .map(|e| e["metrics"]["waitNs"].as_u64().unwrap())
+            .collect();
+        assert_eq!(waits.len(), 2);
+        assert!(waits.iter().all(|&wait| wait > 0));
+        assert_eq!(
+            stage("poll")["metrics"]["waitNs"],
+            waits.iter().sum::<u64>()
+        );
         assert_eq!(stage("response.process")["outcome"], "returned");
         assert!(
             events
@@ -515,21 +530,47 @@ mod tests {
     #[test]
     fn wait_cancellation_interrupts_the_delay_before_a_second_poll() {
         let cancelled = AtomicBool::new(false);
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let session = crate::trace::Session::open(&path, "cli", "test", Instant::now()).unwrap();
+        let trace = session
+            .invocation("wait_for_element", Some(Platform::Ios))
+            .unwrap();
         std::thread::scope(|scope| {
             let mut polls = 0;
             let start = Instant::now();
-            let result = run(wait(true, None, InspectionOutput::Text), &cancelled, |_| {
-                polls += 1;
-                scope.spawn(|| {
-                    std::thread::sleep(Duration::from_millis(30));
-                    cancelled.store(true, Ordering::Release);
-                });
-                Ok(br#"{"result":{"found":true}}"#.to_vec())
-            });
-            assert!(result.unwrap_err().contains("cancelled"));
+            let result = execute_healthy(
+                wait(true, None, InspectionOutput::Text),
+                Path::new("."),
+                start + Duration::from_secs(3),
+                &cancelled,
+                Some(&trace),
+                |_| {
+                    polls += 1;
+                    scope.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(30));
+                        cancelled.store(true, Ordering::Release);
+                    });
+                    Ok(br#"{"result":{"found":true}}"#.to_vec())
+                },
+            );
+            assert!(result.unwrap_err().message.contains("cancelled"));
             assert_eq!(polls, 1);
             assert!(start.elapsed() < Duration::from_millis(450));
         });
+        trace.cancelled();
+        assert!(session.close());
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let events: Vec<serde_json::Value> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let poll = events.iter().find(|e| e["stage"] == "poll").unwrap();
+        let delay = events.iter().find(|e| e["stage"] == "poll.wait").unwrap();
+        assert_eq!(poll["outcome"], "cancelled");
+        assert_eq!(delay["outcome"], "cancelled");
+        assert!(delay["metrics"]["waitNs"].as_u64().is_some_and(|ns| ns > 0));
+        assert_eq!(poll["metrics"]["waitNs"], delay["metrics"]["waitNs"]);
     }
 
     #[test]

@@ -247,6 +247,83 @@ fn preexisting_cancel_and_expired_deadline_do_not_connect() {
 }
 
 #[test]
+fn traced_body_failures_preserve_received_timing_and_original_error() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde_json::{Value, json};
+    use visiontest::read_operations::Platform;
+    use visiontest::trace::Session;
+
+    let path = std::env::temp_dir().join(format!("vt-{}.jsonl", uuid::Uuid::new_v4()));
+    let session = Session::open(&path, "cli", "test", Instant::now()).unwrap();
+    let invocation = session
+        .invocation("get_device_info", Some(Platform::Ios))
+        .unwrap();
+    let (listener, address) = listener();
+    let server = thread::spawn(move || {
+        for stall in [false, true] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (headers, body) = read_request(&mut stream);
+            assert_eq!(body, REQUEST);
+            let (invocation, request) = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("x-visiontest-trace: v1;"))
+                .unwrap()
+                .split_once(';')
+                .unwrap();
+            let timing = json!({"version":1,"invocationId":invocation,"requestSpanId":request,
+                "spans":[],"missingStages":[]});
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nX-VisionTest-Timing: {}\r\nContent-Length: 2\r\n\r\n{{",
+                URL_SAFE_NO_PAD.encode(timing.to_string())
+            )
+            .unwrap();
+            if stall {
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            }
+        }
+    });
+    let client = HostHttp::new(address)
+        .unwrap()
+        .with_trace(Some(&invocation));
+    let cancelled = AtomicBool::new(false);
+    assert!(matches!(
+        client.post_json(REQUEST, deadline(), &cancelled),
+        Err(HttpError::Transport {
+            possibly_dispatched: true,
+            ..
+        })
+    ));
+    let end = Instant::now() + Duration::from_millis(250);
+    assert!(matches!(
+        client.post_json(REQUEST, end, &cancelled),
+        Err(HttpError::Deadline {
+            possibly_dispatched: true
+        })
+    ));
+    server.join().unwrap();
+    invocation.finish(1);
+    assert!(session.close());
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let records = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let native = records
+        .iter()
+        .filter(|v| v["type"] == "native.timing")
+        .collect::<Vec<_>>();
+    assert_eq!(native.len(), 2);
+    for (record, outcome) in native.iter().zip(["thrown", "timeout"]) {
+        assert_eq!(record["status"], "available");
+        assert!(records.iter().any(|span| span["stage"] == "http.exchange"
+            && span["spanId"] == record["requestSpanId"]
+            && span["outcome"] == outcome));
+    }
+}
+
+#[test]
 fn traced_requests_import_only_correlated_native_metadata_and_preserve_bodies() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use serde_json::{Value, json};
@@ -254,7 +331,9 @@ fn traced_requests_import_only_correlated_native_metadata_and_preserve_bodies() 
     use visiontest::trace::Session;
     let path = std::env::temp_dir().join(format!("vt-{}.jsonl", uuid::Uuid::new_v4()));
     let session = Session::open(&path, "cli", "test", Instant::now()).unwrap();
-    let invocation = session.invocation("get_device_info", Some(Platform::Ios));
+    let invocation = session
+        .invocation("get_device_info", Some(Platform::Ios))
+        .unwrap();
     let (listener, address) = listener();
     let server = thread::spawn(move || {
         for expected in [

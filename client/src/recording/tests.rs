@@ -286,6 +286,8 @@ else:
         print("ERROR fallback",file=sys.stderr,flush=True)
         remote.write_bytes(pathlib.Path("head").read_bytes())
         while True:
+            if target=='finalizing' and pathlib.Path("publish").exists():
+                finish()
             time.sleep(.005)
     assert args[:4]==['shell','-T','sh','-c']
     owner=pathlib.Path("owner").read_text()
@@ -296,12 +298,19 @@ else:
         count=int(re.search(r'count=(\d+)',script).group(1))
         sys.stdout.buffer.write(remote.read_bytes()[start:start+count])
     elif "STOPPED" in script:
+        if target=='finalizing' and not pathlib.Path("done").exists():
+            print(owner,"FINALIZING")
+            if pathlib.Path("checked").exists():
+                pathlib.Path("publish").touch()
+            pathlib.Path("checked").touch()
+            sys.exit(0)
         print(owner,"STOPPED 0" if pathlib.Path("done").exists() else "LIVE")
     elif 'kill -INT' in script:
         assert ('[ "$pid" = '+pid+' ] || exit 1') in script and '/proc/$pid/cmdline' in script
         assert script.endswith('kill -INT "$pid"')
         os.kill(int(pid),signal.SIGINT)
     elif 'rm -f' in script:
+        assert pathlib.Path("done").exists()
         remote.unlink()
     else:
         sys.exit(99)
@@ -318,6 +327,23 @@ fn android_verifies_remote_owner_before_stop_and_transfers_only_after_completion
     let path = session.finish().unwrap();
     assert_eq!(path, fixture.0.join("artifacts/recording.mp4"));
     assert_eq!(fs::read(path).unwrap(), movie(b"vide", 5, 28));
+    assert!(!fixture.0.join("remote").exists());
+}
+
+#[test]
+fn android_failed_start_waits_for_completion_before_removing_remote_video() {
+    let fixture = Fixture::new();
+    fixture.tool("adb", ANDROID);
+    fs::write(fixture.0.join("head"), header()).unwrap();
+    let error = fixture
+        .start(Platform::Android, Some("finalizing"))
+        .err()
+        .unwrap();
+    assert!(
+        error.1.contains("Android recorder is not running"),
+        "{error:?}"
+    );
+    assert!(fixture.0.join("done").is_file());
     assert!(!fixture.0.join("remote").exists());
 }
 

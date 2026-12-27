@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -82,20 +82,25 @@ fn id() -> String {
 
 #[derive(Default)]
 struct Counts {
-    started: AtomicU64,
-    completed: AtomicU64,
-    dropped: AtomicU64,
-    deadline: OnceLock<Instant>,
+    started: u64,
+    completed: u64,
+    dropped: u64,
+}
+
+struct Shutdown {
+    counts: Counts,
+    deadline: Instant,
 }
 
 struct Writer {
+    counts: Counts,
     sender: mpsc::SyncSender<Value>,
     done: mpsc::Receiver<bool>,
 }
 pub struct Session {
     id: String,
     origin: Instant,
-    counts: Arc<Counts>,
+    shutdown: Arc<OnceLock<Shutdown>>,
     writer: Mutex<Option<Writer>>,
     complete: OnceLock<bool>,
 }
@@ -124,14 +129,13 @@ fn open_file(path: &Path) -> io::Result<File> {
 fn drain(
     mut file: File,
     records: mpsc::Receiver<Value>,
-    counts: &Counts,
+    shutdown: &OnceLock<Shutdown>,
     session: &str,
 ) -> io::Result<bool> {
     let expired = || {
-        counts
-            .deadline
+        shutdown
             .get()
-            .is_some_and(|end| Instant::now() >= *end)
+            .is_some_and(|end| Instant::now() >= end.deadline)
     };
     let len = file.metadata()?.len();
     let mut last = [0];
@@ -146,9 +150,14 @@ fn drain(
         writeln!(file, "{event}")?;
         written += 1;
     }
-    let started = counts.started.load(Relaxed);
-    let completed = counts.completed.load(Relaxed);
-    let dropped = counts.dropped.load(Relaxed);
+    let Some(end) = shutdown.get() else {
+        return Ok(false);
+    };
+    let Counts {
+        started,
+        completed,
+        dropped,
+    } = end.counts;
     let complete = started == completed && dropped == 0;
     let terminal = json!({"type":"session.end","sessionId":session,"written":written,"dropped":dropped,
         "invocationsStarted":started,"invocationsCompleted":completed,"complete":complete});
@@ -170,8 +179,8 @@ impl Session {
         let file = open_file(path)?;
         let (sender, records) = mpsc::sync_channel(4096);
         let (finished, done) = mpsc::channel();
-        let counts = Arc::new(Counts::default());
-        let shared = counts.clone();
+        let shutdown = Arc::new(OnceLock::new());
+        let shared = shutdown.clone();
         let session = id();
         let writer_id = session.clone();
         std::thread::Builder::new()
@@ -183,8 +192,12 @@ impl Session {
         let session = Arc::new(Self {
             id: session,
             origin,
-            counts,
-            writer: Mutex::new(Some(Writer { sender, done })),
+            shutdown,
+            writer: Mutex::new(Some(Writer {
+                sender,
+                done,
+                counts: Counts::default(),
+            })),
             complete: OnceLock::new(),
         });
         let mut clock = libc::timespec {
@@ -201,19 +214,31 @@ impl Session {
         Ok(session)
     }
     fn emit(&self, value: Value) {
-        if let Some(writer) = self.writer.lock().unwrap().as_ref()
-            && writer.sender.try_send(value).is_err()
-        {
-            self.counts.dropped.fetch_add(1, Relaxed);
+        self.record(value, false);
+    }
+    fn record(&self, value: Value, completes_invocation: bool) {
+        let mut guard = self.writer.lock().unwrap();
+        let Some(writer) = guard.as_mut() else { return };
+        if writer.sender.try_send(value).is_err() {
+            writer.counts.dropped += 1;
+        }
+        if completes_invocation {
+            writer.counts.completed += 1;
         }
     }
     pub fn close(&self) -> bool {
         *self.complete.get_or_init(|| {
             let deadline = Instant::now() + Duration::from_secs(1);
-            let _ = self.counts.deadline.set(deadline);
-            let Some(Writer { sender, done }) = self.writer.lock().unwrap().take() else {
+            let Some(Writer {
+                sender,
+                done,
+                counts,
+            }) = self.writer.lock().unwrap().take()
+            else {
                 return false;
             };
+            // Removing the writer seals both invocation admission and event accounting.
+            let _ = self.shutdown.set(Shutdown { counts, deadline });
             drop(sender);
             done.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or(false)
@@ -223,18 +248,32 @@ impl Session {
         self: &Arc<Self>,
         operation: &'static str,
         platform: Option<Platform>,
-    ) -> Span {
+    ) -> Option<Span> {
+        self.invocation_at(operation, platform, Instant::now())
+    }
+    pub fn invocation_at(
+        self: &Arc<Self>,
+        operation: &'static str,
+        platform: Option<Platform>,
+        start: Instant,
+    ) -> Option<Span> {
+        let sequence = {
+            let mut guard = self.writer.lock().unwrap();
+            let writer = guard.as_mut()?;
+            writer.counts.started += 1;
+            writer.counts.started
+        };
         let invocation = Arc::new(Invocation {
             session: self.clone(),
             id: id(),
-            sequence: self.counts.started.fetch_add(1, Relaxed) + 1,
+            sequence,
             operation,
             platform: platform.map(|p| match p {
                 Platform::Android => "android",
                 Platform::Ios => "ios",
             }),
         });
-        Span::new(invocation, Stage::Invocation, None, Instant::now())
+        Some(Span::new(invocation, Stage::Invocation, None, start))
     }
 }
 impl Drop for Session {
@@ -357,10 +396,7 @@ impl ActiveSpan {
         if !metrics.is_empty() {
             event["metrics"] = Value::Object(metrics);
         }
-        session.emit(event);
-        if self.stage == Stage::Invocation {
-            session.counts.completed.fetch_add(1, Relaxed);
-        }
+        session.record(event, self.stage == Stage::Invocation);
     }
 }
 impl Drop for ActiveSpan {
@@ -391,21 +427,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn close_freezes_active_invocations_before_the_writer_drains() {
+        let path = std::env::temp_dir().join(id());
+        let session = Session::open(&path, "mcp", "test", Instant::now()).unwrap();
+        let span = session.invocation("help", None).unwrap();
+        // Keep the receiver waiting until the invocation finishes after the cutoff.
+        let hold = {
+            let writer = session.writer.lock().unwrap();
+            writer.as_ref().unwrap().sender.clone()
+        };
+        let complete = std::thread::scope(|scope| {
+            let closing = scope.spawn(|| session.close());
+            while session.writer.lock().unwrap().is_some() {
+                std::thread::yield_now();
+            }
+            assert!(session.invocation("version", None).is_none());
+            span.finish(0);
+            drop(hold);
+            closing.join().unwrap()
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let footer: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(footer["type"], "session.end");
+        assert_eq!(footer["invocationsStarted"], 1);
+        assert_eq!(footer["invocationsCompleted"], 0);
+        assert_eq!(footer["complete"], false);
+        assert!(!complete);
+        assert!(!session.close());
+    }
+
+    #[test]
     fn full_queue_drops_without_blocking_and_stalled_writer_has_a_bounded_drain() {
         let (sender, _records) = mpsc::sync_channel(1);
         let (_finish, done) = mpsc::channel();
         let session = Session {
             id: id(),
             origin: Instant::now(),
-            counts: Arc::default(),
-            writer: Mutex::new(Some(Writer { sender, done })),
+            shutdown: Arc::default(),
+            writer: Mutex::new(Some(Writer {
+                sender,
+                done,
+                counts: Counts::default(),
+            })),
             complete: OnceLock::new(),
         };
         session.emit(json!({}));
         session.emit(json!({}));
-        assert_eq!(session.counts.dropped.load(Relaxed), 1);
         let start = Instant::now();
         assert!(!session.close());
+        assert_eq!(session.shutdown.get().unwrap().counts.dropped, 1);
         assert!(start.elapsed() < Duration::from_secs(3));
         assert!(!session.close());
     }
@@ -417,11 +488,14 @@ mod tests {
         let (sender, records) = mpsc::channel();
         sender.send(json!({})).unwrap();
         drop(sender);
-        let counts = Counts::default();
-        assert!(drain(File::open(&path).unwrap(), records, &counts, "test").is_err());
+        let shutdown = OnceLock::new();
+        assert!(drain(File::open(&path).unwrap(), records, &shutdown, "test").is_err());
         let (_, empty) = mpsc::channel();
-        counts.deadline.set(Instant::now()).unwrap();
-        assert!(!drain(file, empty, &counts, "test").unwrap());
+        shutdown.get_or_init(|| Shutdown {
+            counts: Counts::default(),
+            deadline: Instant::now(),
+        });
+        assert!(!drain(file, empty, &shutdown, "test").unwrap());
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
         std::fs::remove_file(path).unwrap();
     }

@@ -310,16 +310,23 @@ impl Host<'_> {
         let trace = path.and_then(|path| {
             use visiontest::read_operations::Platform;
             let file = Path::new(message["cwd"].as_str()?).join(path);
-            let session = Session::open(&file, "cli", self.version, entry).ok()?;
+            // Only the elapsed client interval crosses the process boundary.
+            let origin = message["traceClientPrepareNs"]
+                .as_u64()
+                .filter(|&ns| ns <= i64::MAX as u64)
+                .and_then(|ns| entry.checked_sub(Duration::from_nanos(ns)))
+                .unwrap_or(entry);
+            let session = Session::open(&file, "cli", self.version, origin).ok()?;
             let platform = match message["tracePlatform"].as_str() {
                 Some("android") => Some(Platform::Android),
                 Some("ios") => Some(Platform::Ios),
                 _ => None,
             };
-            Some(session.invocation(
+            session.invocation_at(
                 crate::trace_operation(message["arguments"][0].as_str().unwrap_or("")),
                 platform,
-            ))
+                entry,
+            )
         });
         let trace_failed = path.is_some() && trace.is_none();
         let job = host_dispatch::prepare(
@@ -727,6 +734,43 @@ mod tests {
             "loggingProperties": {},
             "environment": environment,
         })
+    }
+
+    #[test]
+    fn daemon_preparation_includes_the_forwarded_client_interval() -> Result<()> {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut message = request(json!({}));
+        message["arguments"] = json!(["get_device_info"]);
+        let mut trace = crate::CliTrace {
+            path: Some(path.to_string_lossy().into_owned()),
+            entry: Instant::now() - Duration::from_secs(2),
+            version: "test",
+            operation: "get_device_info",
+            platform: None,
+            span: None,
+            failed: false,
+        };
+        trace.forward(&mut message);
+        let (_client, server) = UnixStream::pair()?;
+        let interrupted = AtomicBool::new(false);
+        let connection = Connection::new(server.try_clone()?, &interrupted)?;
+        test_host("test").handle_execution(&connection, server, message.clone())?;
+        let text = std::fs::read_to_string(&path)?;
+        std::fs::remove_file(path)?;
+        let records = text
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let stage = |name: &str| records.iter().find(|r| r["stage"] == name).unwrap();
+        let prepare = stage("cli.prepare");
+        assert_eq!(prepare["startOffsetNs"], 0);
+        assert!(prepare["durationNs"].as_u64().unwrap() >= 2_000_000_000);
+        assert_eq!(
+            stage("invocation")["startOffsetNs"],
+            message["traceClientPrepareNs"]
+        );
+        assert_eq!(prepare["errorCategory"], "validation");
+        Ok(())
     }
 
     #[test]

@@ -47,6 +47,13 @@ time. Parse failure before eager trace configuration is available can produce no
 The CLI explicitly carries its dispatch coroutine context into synchronous lazy
 component construction, which emits a separate `component.init` child span.
 
+In the Rust daemon path, the client forwards elapsed preparation time through
+the connection handshake. The daemon places request entry at that offset from
+the session origin and starts the invocation there. The single `cli.prepare`
+span includes both the client interval and daemon preparation. The interval
+between forwarding and request handling is unmeasured. Neither process uses
+the other process's clock readings.
+
 File failures add only the fixed diagnostic
 `VisionTest performance trace is unavailable or incomplete.` to stderr. They never
 change normal results or exit codes. No trace data enters stdout.

@@ -354,10 +354,12 @@ impl Remote {
             }
             if !self.stopped && self.status(limit)? == State::Live {
                 self.signal("KILL", limit)?;
-                self.await_stop(limit)?;
             }
         }
-        if remove && self.stopped {
+        if !self.stopped {
+            self.await_stop(limit)?;
+        }
+        if remove {
             self.remove(limit)?;
         }
         Ok(())

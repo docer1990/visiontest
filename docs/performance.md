@@ -107,6 +107,13 @@ startup creates components before invocations and has no individual component
 spans; its session origin covers startup. A stage absent from one invocation can
 mean that boundary was never reached, rather than zero time.
 
+For the experimental Rust daemon, `cli.prepare` combines two measured intervals.
+The client measures from entry through validation, executable hashing, daemon
+startup and connection. The daemon measures from request handling through
+preparation. The `invocation` span's `startOffsetNs` gives the client portion
+in nanoseconds. The handoff between those intervals, including socket transit,
+is unmeasured. Use an external timer for end-to-end latency.
+
 `requestBytes` and `responseBytes` count actual UTF-8 HTTP body bytes, including a
 received error body; they are not wire traffic, model tokens, or agent image usage.
 `decodedBytes` counts decoded screenshot bytes. `pollCount` includes failed find

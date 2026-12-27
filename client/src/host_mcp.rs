@@ -516,7 +516,7 @@ fn read_messages(
                             request["method"] == "tools/call"
                                 && request.get("id").is_some_and(valid_id)
                         })
-                        .map(|session| {
+                        .and_then(|session| {
                             let tool = TOOLS.iter().find(|t| request["params"]["name"] == t.name);
                             session.invocation(
                                 tool.map_or("other", |t| t.name),

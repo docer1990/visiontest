@@ -410,9 +410,10 @@ impl CliTrace<'_> {
         };
         match Session::open(Path::new(&path), "cli", self.version, self.entry) {
             Ok(session) => {
-                let span = session.invocation(self.operation, self.platform);
-                span.prepared(code);
-                self.span = Some(span);
+                self.span = session.invocation(self.operation, self.platform);
+                if let Some(span) = &self.span {
+                    span.prepared(code);
+                }
             }
             Err(_) => self.failed = true,
         }
@@ -421,6 +422,7 @@ impl CliTrace<'_> {
     fn forward(&mut self, request: &mut Value) {
         if let Some(path) = self.path.take() {
             request["tracePath"] = Value::from(path);
+            request["traceClientPrepareNs"] = json!(self.entry.elapsed().as_nanos());
             request["tracePlatform"] = json!(self.platform.map(|p| match p {
                 Platform::Android => "android",
                 Platform::Ios => "ios",

@@ -19,7 +19,12 @@ const CANCELLATION_INTERVAL: Duration = Duration::from_millis(25);
 struct Response {
     status: StatusCode,
     body: Vec<u8>,
-    timing: Option<header::HeaderValue>,
+}
+
+#[derive(Default)]
+struct ExchangeState {
+    dispatched: Cell<bool>,
+    timing: Cell<Option<header::HeaderValue>>,
 }
 
 pub struct HostHttp {
@@ -176,33 +181,35 @@ impl HostHttp {
                 Stage::Health
             })
         });
-        let dispatched = Cell::new(false);
-        let result=check_start(deadline, cancelled).and_then(|()|self.runtime.block_on(async {
-            tokio::select! {
-                biased;
-                () = wait_for_cancellation(cancelled) => Err(HttpError::Cancelled {
-                    possibly_dispatched: dispatched.get(),
-                }),
-                () = tokio::time::sleep_until(deadline.into()) => Err(HttpError::Deadline {
-                    possibly_dispatched: dispatched.get(),
-                }),
-                result = self.request(body, &dispatched, deadline, cancelled, can_send,span.as_ref()) => result,
-            }
-        }));
+        let state = ExchangeState::default();
+        let result = check_start(deadline, cancelled).and_then(|()| {
+            self.runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    () = wait_for_cancellation(cancelled) => Err(HttpError::Cancelled {
+                        possibly_dispatched: state.dispatched.get(),
+                    }),
+                    () = tokio::time::sleep_until(deadline.into()) => Err(HttpError::Deadline {
+                        possibly_dispatched: state.dispatched.get(),
+                    }),
+                    result = self.request(body, &state, deadline, cancelled, can_send, span.as_ref()) => result,
+                }
+            })
+        });
         if let Some(span) = span {
             if let Some(request) = body {
-                if dispatched.get() {
+                if state.dispatched.get() {
                     span.metric(Metric::RequestBytes, request.len() as u64);
                 }
                 if let Ok(response) = &result {
                     span.metric(Metric::ResponseBytes, response.body.len() as u64);
                 }
                 span.native_response(
-                    result
+                    state
+                        .timing
+                        .take()
                         .as_ref()
-                        .ok()
-                        .and_then(|response| response.timing.as_ref())
-                        .map(|header| header.as_bytes()),
+                        .map(header::HeaderValue::as_bytes),
                 );
             }
             match &result {
@@ -222,7 +229,7 @@ impl HostHttp {
     async fn request(
         &self,
         body: Option<&[u8]>,
-        dispatched: &Cell<bool>,
+        state: &ExchangeState,
         deadline: Instant,
         cancelled: &AtomicBool,
         can_send: impl FnOnce() -> bool,
@@ -230,7 +237,7 @@ impl HostHttp {
     ) -> Result<Response, HttpError> {
         let transport = |source| HttpError::Transport {
             source,
-            possibly_dispatched: dispatched.get(),
+            possibly_dispatched: state.dispatched.get(),
         };
         let socket = TcpStream::connect(self.address)
             .await
@@ -267,7 +274,7 @@ impl HostHttp {
                     possibly_dispatched: false,
                 });
             }
-            dispatched.set(true);
+            state.dispatched.set(true);
             let mut response = client
                 .send_request(request)
                 .await
@@ -275,6 +282,11 @@ impl HostHttp {
             let status = response.status();
             let mut buffer = Vec::new();
             if body.is_some() {
+                if trace.is_some() {
+                    state
+                        .timing
+                        .set(response.headers_mut().remove("X-VisionTest-Timing"));
+                }
                 let body = response.body_mut();
                 if body.size_hint().lower() > MAX_BODY_BYTES as u64 {
                     return Err(HttpError::BodyTooLarge);
@@ -289,13 +301,9 @@ impl HostHttp {
                     }
                 }
             }
-            let timing = trace
-                .and_then(|_| response.headers().get("X-VisionTest-Timing"))
-                .cloned();
             Ok(Response {
                 status,
                 body: buffer,
-                timing,
             })
         };
         // Poll the connection inside the request so dropping the request closes the socket.

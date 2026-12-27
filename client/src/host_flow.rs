@@ -1,11 +1,14 @@
+mod observations;
+mod video;
 use crate::host_dispatch::ExecutionOutput;
 use crate::protocol::{FRAME, read_stdin};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -13,7 +16,9 @@ use visiontest::actions::action_response;
 use visiontest::host_cli::HostCommand;
 use visiontest::host_http::{HostHttp, HttpError};
 use visiontest::host_operations::{rpc_deadline, send_rpc_if};
+use visiontest::inspection::{InspectionKind, InspectionOutput};
 use visiontest::read_operations::{Platform, RpcOutcome};
+use visiontest::trace::{Span, Stage};
 
 const STEP_BUDGET: Duration = Duration::from_secs(35);
 const FLOW_BUDGET: Duration = Duration::from_secs(120);
@@ -27,7 +32,15 @@ pub const HELP: &str = "Usage: visiontest [--standalone] flow -p <android|ios> (
   -p, --platform PLATFORM
   --step-timeout MS  Per step (default 35000)
   --timeout MS       Whole flow including target discovery (default 120000)
-  Up to 4096 actions and 64 tokens per action. Use --file for regular files and --stdin for streams.";
+  --observe KIND     Final observation (repeatable)
+  --on-failure KIND  Failure evidence (repeatable)
+  --evidence-timeout MS  Total evidence budget (default 5000)
+  --record           Require a screen recording
+  --bundle-id ID     iOS app for hierarchy and interactive-elements observations
+  --compact [--type TYPE] [--region X,Y,W,H] [--include-bounds]
+  Kinds: screenshot, hierarchy, interactive-elements.
+  Steps: UI actions, wait_for_element, screenshot.
+  Up to 4096 steps and 64 tokens per step. Use --file for regular files and --stdin for streams.";
 
 pub fn help_requested(args: &[String]) -> bool {
     let args = if args.first().is_some_and(|s| s == "--standalone") {
@@ -42,7 +55,9 @@ pub fn help_requested(args: &[String]) -> bool {
     while let Some(arg) = args.next() {
         match arg {
             "-h" | "--help" => return true,
-            "-p" | "--platform" | "--step" | "--file" | "--step-timeout" | "--timeout" => {
+            "-p" | "--platform" | "--step" | "--file" | "--step-timeout" | "--timeout"
+            | "--observe" | "--on-failure" | "--bundle-id" | "--region" | "--type"
+            | "--evidence-timeout" => {
                 args.next();
             }
             _ => {}
@@ -68,12 +83,30 @@ enum Input {
     Stdin,
 }
 
+#[derive(Default)]
+pub struct RunContext<'a> {
+    pub environment: Option<&'a BTreeMap<String, String>>,
+    pub trace: Option<&'a Span>,
+}
+
 pub struct Flow {
     pub platform: Platform,
     json: bool,
     input: Input,
     step_budget: Duration,
     flow_budget: Duration,
+    evidence_budget: Duration,
+    record: bool,
+    observations: Box<Observations>,
+    cwd: PathBuf,
+    artifacts: PathBuf,
+}
+
+struct Observations {
+    finals: Vec<&'static str>,
+    evidence: Vec<&'static str>,
+    interactive: HostCommand,
+    hierarchy: HostCommand,
 }
 
 struct Failure {
@@ -86,10 +119,12 @@ struct Failure {
 
 impl Failure {
     fn new(code: u8, kind: &'static str, message: impl Into<String>) -> Self {
+        let mut message = message.into();
+        message.truncate(message.floor_char_boundary(4096));
         Self {
             code,
             kind,
-            message: message.into(),
+            message,
             uncertain: false,
             result: Value::Null,
         }
@@ -117,6 +152,13 @@ impl Failure {
 }
 
 impl Flow {
+    pub fn mutates_device(&self) -> bool {
+        let Input::Inline(steps) = &self.input else {
+            unreachable!("flow inputs must be prepared")
+        };
+        steps.iter().any(|step| step.command.is_action())
+    }
+
     pub fn requires_stdin(&self) -> bool {
         matches!(self.input, Input::Stdin)
     }
@@ -127,6 +169,10 @@ impl Flow {
         cancelled: &dyn Fn() -> bool,
         read: &mut dyn FnMut() -> Result<Vec<u8>>,
     ) -> Result<()> {
+        self.cwd = cwd.to_owned();
+        self.artifacts = cwd
+            .join("flow-artifacts")
+            .join(uuid::Uuid::new_v4().to_string());
         let bytes = match &self.input {
             Input::Inline(_) => return Ok(()),
             Input::File(file) => {
@@ -145,23 +191,36 @@ impl Flow {
         Instant::now() + self.flow_budget
     }
 
+    fn admission_deadline(&self, start: Instant, deadline: Instant) -> Instant {
+        if self.record {
+            deadline.min(start + Duration::from_secs(10))
+        } else {
+            deadline
+        }
+    }
+
     pub fn run(
         self,
         cancelled: &AtomicBool,
         deadline: Instant,
-        admit: impl FnOnce() -> Result<(), visiontest::host_operations::OperationFailure>,
+        admit: impl FnOnce(
+            Instant,
+        )
+            -> Result<Option<String>, visiontest::host_operations::OperationFailure>,
         can_send: &dyn Fn() -> bool,
         on_uncertain: impl FnOnce(),
+        context: RunContext,
     ) -> ExecutionOutput {
-        let admission = if Instant::now() >= deadline {
+        let startup = self.admission_deadline(Instant::now(), deadline);
+        let admission = if Instant::now() >= startup {
             Err(Failure::new(
                 1,
                 "TimeoutException",
                 "Flow deadline exceeded before target discovery",
             ))
         } else {
-            let result = admit();
-            if Instant::now() >= deadline {
+            let result = admit(startup);
+            if Instant::now() >= startup {
                 Err(Failure::new(
                     1,
                     "TimeoutException",
@@ -171,12 +230,41 @@ impl Flow {
                 result.map_err(|e| Failure::new(e.code, "AdmissionError", e.message))
             }
         };
-        let backend = admission.and_then(|()| {
-            HostHttp::for_platform(self.platform)
+        let operation = context.trace.map(|t| t.child(Stage::Operation));
+        let backend = admission.and_then(|target| {
+            HostHttp::traced(self.platform, operation.as_ref())
+                .map(|http| (http, target))
                 .map_err(|e| Failure::new(1, "IOException", e.to_string()))
         });
-        let (report, failure, received_reply) =
-            execute(&self, backend, cancelled, deadline, can_send);
+        let (report, failure, received_reply) = if self.record {
+            let environment;
+            let env = if let Some(env) = context.environment {
+                env
+            } else {
+                environment = crate::caller_environment();
+                &environment
+            };
+            self.recorded(backend, cancelled, deadline, startup, can_send, env)
+        } else {
+            execute(
+                &self,
+                backend.map(|(http, _)| http),
+                cancelled,
+                deadline,
+                can_send,
+                None,
+            )
+        };
+        if let Some(span) = operation {
+            if !failure.as_ref().is_some_and(|f| f.uncertain) {
+                span.operation_outcome(failure.is_none());
+            }
+            match failure.as_ref().map(|f| f.kind) {
+                Some("TimeoutException") => span.timeout(),
+                Some("InterruptedException") => span.cancelled(),
+                _ => span.finish(failure.as_ref().map_or(0, |f| f.code)),
+            }
+        }
         if failure.as_ref().is_some_and(|f| f.uncertain) {
             on_uncertain();
         }
@@ -189,7 +277,16 @@ impl Flow {
             String::from_utf8(output).expect("flow report is UTF-8")
         };
         let streams = match failure {
-            Some(failure) => (failure.code, stdout, failure.message),
+            Some(failure) => {
+                let mut diagnostic = failure.message;
+                if let Some(message) = report["recording"]["error"]["message"].as_str()
+                    && message != diagnostic
+                {
+                    diagnostic.push('\n');
+                    diagnostic.push_str(message);
+                }
+                (failure.code, stdout, diagnostic)
+            }
             None => (0, stdout, String::new()),
         };
         ExecutionOutput {
@@ -260,7 +357,11 @@ fn read_flow_file(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn run_standalone(args: &[String], cancelled: &AtomicBool) -> Result<u8> {
+pub fn run_standalone(
+    args: &[String],
+    cancelled: &std::sync::Arc<AtomicBool>,
+    trace: &mut crate::CliTrace,
+) -> Result<u8> {
     let mut received_reply = false;
     let (code, stdout, stderr) = match parse(args) {
         Ok(mut flow) => match flow.prepare(
@@ -269,8 +370,20 @@ pub fn run_standalone(args: &[String], cancelled: &AtomicBool) -> Result<u8> {
             &mut || read_standalone_input(cancelled),
         ) {
             Ok(()) => {
+                trace.platform = Some(flow.platform);
+                trace.start(0);
                 let deadline = flow.deadline();
-                let output = flow.run(cancelled, deadline, || Ok(()), &|| true, || {});
+                let output = flow.run(
+                    cancelled,
+                    deadline,
+                    |_| Ok(None),
+                    &|| true,
+                    || {},
+                    RunContext {
+                        environment: None,
+                        trace: trace.span.as_ref(),
+                    },
+                );
                 received_reply = output.received_reply;
                 output.streams
             }
@@ -278,6 +391,7 @@ pub fn run_standalone(args: &[String], cancelled: &AtomicBool) -> Result<u8> {
         },
         Err(error) => (preflight_code(&error), String::new(), format!("{error:#}")),
     };
+    crate::bound_output_on_interrupt(cancelled)?;
     let written = crate::write_standalone_output(&stdout, received_reply);
     if !stderr.is_empty() {
         let _ = writeln!(io::stderr().lock(), "{stderr}");
@@ -321,6 +435,11 @@ pub fn parse(args: &[String]) -> Result<Flow> {
     let mut stdin = false;
     let mut step_budget = STEP_BUDGET;
     let mut flow_budget = FLOW_BUDGET;
+    let mut record = false;
+    let mut evidence_budget = Duration::from_secs(5);
+    let mut finals = Vec::new();
+    let mut evidence = Vec::new();
+    let mut inspection = json!({});
     while let Some(argument) = options.next() {
         let (option, inline) = argument
             .split_once('=')
@@ -352,16 +471,57 @@ pub fn parse(args: &[String]) -> Result<Flow> {
                     .context("option --file requires a value")?;
                 file = Some(value);
             }
-            "--step-timeout" | "--timeout" => {
+            "--record" if inline.is_none() => record = true,
+            "--compact" if inline.is_none() => inspection["compact"] = json!(true),
+            "--include-bounds" if inline.is_none() => inspection["includeBounds"] = json!(true),
+            "--bundle-id" | "--type" | "--region" => {
+                let key = if option == "--bundle-id" {
+                    "bundleId"
+                } else {
+                    &option[2..]
+                };
+                inspection[key] = json!(
+                    inline
+                        .or_else(|| options.next())
+                        .with_context(|| format!("option {option} requires a value"))?
+                );
+            }
+            "--observe" | "--on-failure" => {
+                let kind = match inline.or_else(|| options.next()) {
+                    Some("screenshot") => "screenshot",
+                    Some("hierarchy") => "hierarchy",
+                    Some("interactive-elements") => "interactive-elements",
+                    _ => bail!(
+                        "Observation kinds must be screenshot, hierarchy, or interactive-elements"
+                    ),
+                };
+                ensure!(
+                    finals.len() + evidence.len() < MAX_STEPS,
+                    "Too many flow observations"
+                );
+                if option == "--observe" {
+                    finals.push(kind);
+                } else {
+                    evidence.push(kind);
+                }
+            }
+            "--evidence-timeout" | "--step-timeout" | "--timeout" => {
+                let max = if option == "--evidence-timeout" {
+                    30000
+                } else {
+                    3600000
+                };
                 let value = inline
                     .or_else(|| options.next())
                     .with_context(|| format!("option {option} requires a value"))?;
                 let millis = value
                     .parse::<u64>()
                     .ok()
-                    .filter(|value| (1..=3_600_000).contains(value))
-                    .with_context(|| format!("{option} must be between 1 and 3600000"))?;
-                let budget = if option == "--step-timeout" {
+                    .filter(|value| (1..=max).contains(value))
+                    .with_context(|| format!("{option} must be between 1 and {max}"))?;
+                let budget = if option == "--evidence-timeout" {
+                    &mut evidence_budget
+                } else if option == "--step-timeout" {
                     &mut step_budget
                 } else {
                     &mut flow_budget
@@ -381,6 +541,23 @@ pub fn parse(args: &[String]) -> Result<Flow> {
             == 1,
         "Specify exactly one flow input source: --step, --file, or --stdin"
     );
+    let interactive = HostCommand::inspection(
+        platform,
+        InspectionKind::Interactive,
+        Some(&inspection),
+        InspectionOutput::Json,
+    )
+    .map_err(anyhow::Error::msg)?;
+    ensure!(
+        inspection["compact"] != true
+            || finals.contains(&"interactive-elements")
+            || evidence.contains(&"interactive-elements"),
+        "Compact flow options require an interactive-elements observation or failure evidence request"
+    );
+    let hierarchy = HostCommand::Hierarchy {
+        platform,
+        bundle_id: inspection["bundleId"].as_str().map(str::to_owned),
+    };
     let input = if let Some(file) = file {
         ensure!(!file.trim().is_empty(), "Flow file path must not be blank");
         Input::File(file.to_owned())
@@ -395,6 +572,16 @@ pub fn parse(args: &[String]) -> Result<Flow> {
         input,
         step_budget,
         flow_budget,
+        evidence_budget,
+        record,
+        observations: Box::new(Observations {
+            finals,
+            evidence,
+            interactive,
+            hierarchy,
+        }),
+        cwd: PathBuf::new(),
+        artifacts: PathBuf::new(),
     })
 }
 
@@ -438,7 +625,11 @@ fn parse_step(platform: Platform, line: &str) -> Result<Step> {
             error
         })?;
     ensure!(
-        command.is_action(),
+        command.is_action()
+            || matches!(
+                command,
+                HostCommand::Screenshot { .. } | HostCommand::Inspection(_)
+            ),
         "Unsupported experimental Rust flow step: {name}"
     );
     Ok(Step {
@@ -484,6 +675,7 @@ fn execute(
     cancelled: &AtomicBool,
     deadline: Instant,
     can_send: &dyn Fn() -> bool,
+    monitor: Option<&video::Monitor>,
 ) -> (Value, Option<Failure>, bool) {
     let Input::Inline(prepared) = &flow.input else {
         unreachable!("flow inputs must be prepared")
@@ -499,26 +691,32 @@ fn execute(
     let mut skipped = Vec::new();
     let mut steps = Vec::with_capacity(prepared.len());
 
+    let active = monitor.map_or(cancelled, video::Monitor::cancelled);
+    let allowed = || {
+        !cancelled.load(Ordering::Acquire)
+            && can_send()
+            && monitor.and_then(video::Monitor::check).is_none()
+    };
     for (index, step) in prepared.iter().enumerate() {
+        if failure.is_none() {
+            failure = monitor.and_then(video::Monitor::check);
+        }
         let id = format!("step-{}", index + 1);
         let (status, certainty, result, error) = if failure.is_some() {
             skipped.push(id.clone());
             ("skipped", "not_executed", Value::Null, Value::Null)
         } else {
             match perform_step(
+                flow,
                 &step.command,
                 http.as_ref().expect("admitted flow"),
                 deadline.min(Instant::now() + flow.step_budget),
-                cancelled,
-                can_send,
+                active,
+                &allowed,
             ) {
                 Ok(result) => ("succeeded", "confirmed", result, Value::Null),
                 Err(mut outcome) => {
-                    if outcome.message.len() > 4096 {
-                        outcome
-                            .message
-                            .truncate(outcome.message.floor_char_boundary(4096));
-                    }
+                    outcome = video::interruption(outcome, monitor);
                     if outcome.uncertain {
                         outcome
                             .message
@@ -536,14 +734,32 @@ fn execute(
                 }
             }
         };
-        // Only validated native replies carry a result, including RPC and operation failures.
-        received_reply |= !result.is_null();
+        // The output-loss warning concerns actions, including confirmed failures.
+        received_reply |= step.command.is_action() && !result.is_null();
         let result = bounded_result(result, &mut remaining);
         steps.push(json!({
             "id": id, "command": step.name, "status": status, "certainty": certainty,
             "result": result, "error": error
         }));
     }
+    if failure.is_none() {
+        failure = monitor.and_then(video::Monitor::check);
+    }
+    let mut collector = observations::Collector {
+        flow,
+        http: http.as_ref(),
+        cancelled: active,
+        can_send: &allowed,
+        monitor,
+        remaining: &mut remaining,
+    };
+    let observations = collector.collect(deadline, &mut failure, false);
+    if failure.is_none() {
+        failure = monitor.and_then(video::Monitor::check);
+    }
+    collector.cancelled = cancelled;
+    collector.can_send = can_send;
+    let evidence = collector.collect(Instant::now() + flow.evidence_budget, &mut failure, true);
     (
         json!({
             "schemaVersion": 1,
@@ -553,8 +769,8 @@ fn execute(
             "steps": steps,
             "failedStep": failed_step,
             "skippedSteps": skipped,
-            "observations": [],
-            "evidence": [],
+            "observations": observations,
+            "evidence": evidence,
             "error": failure.as_ref().map(Failure::error)
         }),
         failure,
@@ -576,12 +792,16 @@ fn bounded_result(result: Value, remaining: &mut usize) -> Value {
 }
 
 fn perform_step(
+    flow: &Flow,
     command: &HostCommand,
     http: &HostHttp,
     deadline: Instant,
     cancelled: &AtomicBool,
     can_send: &dyn Fn() -> bool,
 ) -> Result<Value, Failure> {
+    if !command.is_action() {
+        return observations::read(flow, command, http, deadline, cancelled, can_send);
+    }
     let healthy = http
         .health(deadline.min(Instant::now() + HEALTH_BUDGET), cancelled)
         .unwrap_or(false);
@@ -670,6 +890,29 @@ fn write_text(mut output: impl Write, report: &Value, failure: Option<&Failure>)
             )?;
         }
     }
+    for step in steps {
+        if let Some(path) = step["result"]["path"].as_str() {
+            write!(output, "\n{path}")?;
+        }
+    }
+    for (field, label) in [("observations", "Final"), ("evidence", "Evidence")] {
+        for record in report[field].as_array().into_iter().flatten() {
+            write!(
+                output,
+                "\n{label} {}: {record}",
+                record["kind"].as_str().unwrap()
+            )?;
+        }
+    }
+    if let Some(status) = report["recording"]["status"].as_str() {
+        write!(output, "\nRecording {status}")?;
+        if let Some(error) = report["recording"]["error"]["message"].as_str() {
+            write!(output, ". {error}")?;
+        }
+        if let Some(path) = report["recording"]["path"].as_str() {
+            write!(output, "\n{path}")?;
+        }
+    }
     writeln!(output)
 }
 
@@ -682,6 +925,146 @@ mod tests {
 
     fn words(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    #[test]
+    fn only_mutating_flows_require_an_unfenced_platform() {
+        for (line, expected) in [
+            ("screenshot", false),
+            ("wait_for_element --text hello", false),
+            ("screenshot\npress_home", true),
+        ] {
+            let flow = parse(&words(&["flow", "-p", "ios", "--step", line])).unwrap();
+            assert_eq!(flow.mutates_device(), expected);
+        }
+    }
+
+    #[test]
+    fn preflight_reads_and_observations() {
+        let base = ["flow", "-p", "ios", "--step", "press_home"];
+        let valid = [
+            "--step",
+            "wait_for_element --gone --text Done --timeout 100",
+            "--step",
+            "screenshot --output 'my image.png'",
+            "--record",
+            "--observe",
+            "hierarchy",
+            "--on-failure=interactive-elements",
+            "--compact",
+            "--include-bounds",
+            "--region=0,0,20,20",
+            "--bundle-id",
+            "org.demo",
+            "--evidence-timeout=30000",
+        ];
+        parse(&words(&[&base[..], &valid].concat())).unwrap();
+        for bad in [
+            &["--step", "wait_for_element --gone"][..],
+            &["--step", "screenshot --json"],
+            &["--step", "get_ui_hierarchy"],
+            &["--step", "wait_for_element --text abc -p ios"],
+            &["--on-failure", "abc"],
+            &["--observe", "hierarchy", "--compact"],
+            &["--observe", "interactive-elements", "--type", "Button"],
+            &["--evidence-timeout=30001"],
+            &["--evidence-timeout=0"],
+            &["--bundle-id", " "],
+            &["--record=true"],
+        ] {
+            assert!(
+                parse(&words(&[&base[..], bad].concat())).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancellation_cannot_silently_skip_required_observations() {
+        let flow = parse(&words(&[
+            "flow",
+            "-p",
+            "ios",
+            "--step",
+            "press_home",
+            "--observe",
+            "hierarchy",
+        ]))
+        .unwrap();
+        let http = HostHttp::for_platform(Platform::Ios).unwrap();
+        let mut failure = None;
+        let cancelled = AtomicBool::new(true);
+        let mut remaining = 1000;
+        let mut collector = observations::Collector {
+            flow: &flow,
+            http: Some(&http),
+            cancelled: &cancelled,
+            can_send: &|| false,
+            remaining: &mut remaining,
+            monitor: None,
+        };
+        let records = collector.collect(flow.deadline(), &mut failure, false);
+        assert_eq!(failure.unwrap().kind, "InterruptedException");
+        assert_eq!(records[0]["status"], "failed");
+    }
+
+    #[test]
+    fn large_observation_diagnostics_leave_space_for_the_report() {
+        let failure = Failure::new(1, "RpcError", "界".repeat(8192));
+        assert!(failure.message.len() <= 4096);
+        assert!(failure.message.starts_with('界'));
+    }
+
+    #[test]
+    fn recording_discovery_uses_the_startup_deadline() {
+        let flow = parse(&words(&[
+            "flow",
+            "-p",
+            "android",
+            "--step",
+            "press_home",
+            "--record",
+        ]))
+        .unwrap();
+        let start = Instant::now();
+        let overall = start + Duration::from_secs(120);
+        let limit = flow.admission_deadline(start, overall);
+        assert_eq!(limit, start + Duration::from_secs(10));
+        assert_eq!(
+            flow.admission_deadline(start, start + Duration::from_secs(1)),
+            start + Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn failed_recording_admission_skips_all_requested_reads() {
+        let flow = parse(&words(&[
+            "flow",
+            "-p",
+            "android",
+            "--step",
+            "screenshot",
+            "--record",
+            "--observe",
+            "hierarchy",
+            "--on-failure",
+            "screenshot",
+            "--json",
+        ]))
+        .unwrap();
+        let output = flow.run(
+            &AtomicBool::new(false),
+            Instant::now(),
+            |_| unreachable!(),
+            &|| false,
+            || unreachable!(),
+            RunContext::default(),
+        );
+        let report: Value = serde_json::from_str(&output.streams.1).unwrap();
+        assert_eq!(report["recording"]["phase"], "start");
+        for key in ["steps", "observations", "evidence"] {
+            assert_eq!(report[key][0]["status"], "skipped");
+        }
     }
 
     #[test]
@@ -758,7 +1141,7 @@ mod tests {
         let output = flow.run(
             &AtomicBool::new(false),
             deadline,
-            || {
+            |_| {
                 Err(visiontest::host_operations::OperationFailure {
                     received_reply: false,
                     code: 4,
@@ -769,6 +1152,7 @@ mod tests {
             },
             &|| unreachable!(),
             || unreachable!(),
+            RunContext::default(),
         );
         let (code, stdout, stderr) = output.streams;
         assert_eq!(code, 4);
@@ -872,6 +1256,7 @@ mod tests {
             &AtomicBool::new(false),
             flow.deadline(),
             &|| true,
+            None,
         );
         let listener = server.join().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -909,7 +1294,7 @@ mod tests {
         let output = flow.run(
             &AtomicBool::new(false),
             deadline,
-            || {
+            |_| {
                 thread::sleep(deadline.saturating_duration_since(Instant::now()));
                 Err(visiontest::host_operations::OperationFailure {
                     received_reply: false,
@@ -921,6 +1306,7 @@ mod tests {
             },
             &|| unreachable!(),
             || unreachable!(),
+            RunContext::default(),
         );
         let (code, stdout, stderr) = output.streams;
         let report: Value = serde_json::from_str(&stdout).unwrap();

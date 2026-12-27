@@ -19,6 +19,7 @@ use visiontest::host_operations::{OperationFailure, execute_operation_if};
 use visiontest::inspection::{InspectionKind, InspectionOutput};
 use visiontest::management::Kind;
 use visiontest::read_operations::Platform;
+use visiontest::trace::{DIAGNOSTIC, Session, Span, Stage};
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_QUEUED_CALLS: usize = 8;
@@ -26,7 +27,7 @@ const MAX_QUEUED_CALLS: usize = 8;
 const MAX_READER_BATCH: usize = 128;
 const MAX_QUEUED_REPLIES: usize = MAX_QUEUED_CALLS + 2;
 
-pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
+pub fn serve(version: &str, interrupted: &AtomicBool, entry: Instant) -> Result<()> {
     // SAFETY: the process owns stdin and duplicates it before borrowing its stream.
     let stdin = unsafe { BorrowedFd::borrow_raw(libc::STDIN_FILENO) }.try_clone_to_owned()?;
     let input = InterruptibleInput {
@@ -36,14 +37,25 @@ pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let stdout = io::stdout();
     let environment = crate::caller_environment();
+    let path = std::env::var("VISIONTEST_TRACE_PERFORMANCE")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let session = path
+        .as_ref()
+        .and_then(|path| Session::open(&cwd.join(path), "mcp", version, entry).ok());
+    if path.is_some() && session.is_none() {
+        let _ = writeln!(io::stderr().lock(), "{DIAGNOSTIC}");
+    }
     let result = serve_stream(
         input,
         InterruptibleOutput::new(stdout.as_fd(), interrupted)?,
         Some(stdout.as_fd()),
         version,
         interrupted,
-        |command, deadline, cancelled, fenced| {
+        session.clone(),
+        |command, deadline, cancelled, fenced, trace| {
             let ctx = visiontest::management::Context {
+                trace,
                 platform: command.platform(),
                 cwd: &cwd,
                 environment: &environment,
@@ -63,6 +75,9 @@ pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
         },
     );
     visiontest::management::cleanup();
+    if session.is_some_and(|s| !s.close()) {
+        let _ = writeln!(io::stderr().lock(), "{DIAGNOSTIC}");
+    }
     result
 }
 
@@ -173,6 +188,7 @@ struct QueueState {
 
 #[derive(Default)]
 struct CallQueue {
+    trace: Option<Arc<Session>>,
     state: Mutex<QueueState>,
     changed: Condvar,
 }
@@ -355,10 +371,20 @@ fn serve_stream(
     reply_fd: Option<BorrowedFd<'_>>,
     version: &str,
     interrupted: &AtomicBool,
-    mut execute: impl FnMut(HostCommand, Instant, &AtomicBool, bool) -> Result<String, OperationFailure>
+    trace: Option<Arc<Session>>,
+    mut execute: impl FnMut(
+        HostCommand,
+        Instant,
+        &AtomicBool,
+        bool,
+        Option<&Span>,
+    ) -> Result<String, OperationFailure>
     + Send,
 ) -> Result<()> {
-    let queue = &CallQueue::default();
+    let queue = &CallQueue {
+        trace,
+        ..CallQueue::default()
+    };
     let (replies, receiver) = mpsc::sync_channel(MAX_QUEUED_REPLIES);
     thread::scope(|scope| {
         let writer = scope.spawn(move || {
@@ -371,6 +397,9 @@ fn serve_stream(
         let expiry_output = replies.clone();
         let expiry = scope.spawn(move || -> Result<()> {
             while let Some(job) = queue.next_expired(interrupted) {
+                if let Some(span) = &job.call.trace {
+                    span.timeout();
+                }
                 if queue.finish(&job.id) && !interrupted.load(Ordering::Acquire) {
                     let reply = success(
                         &job.id,
@@ -479,7 +508,29 @@ fn read_messages(
             )))
         } else {
             match serde_json::from_slice::<Value>(&line) {
-                Ok(request) => handle_message(request, version),
+                Ok(request) => {
+                    let trace = queue
+                        .trace
+                        .as_ref()
+                        .filter(|_| {
+                            request["method"] == "tools/call"
+                                && request.get("id").is_some_and(valid_id)
+                        })
+                        .map(|session| {
+                            let tool = TOOLS.iter().find(|t| request["params"]["name"] == t.name);
+                            session.invocation(
+                                tool.map_or("other", |t| t.name),
+                                tool.map(|t| t.platform),
+                            )
+                        });
+                    let mut dispatch = handle_message(request, version);
+                    if let Some(Dispatch::ToolCall(_, call)) = &mut dispatch {
+                        call.trace = trace;
+                    } else if let Some(span) = trace {
+                        span.finish(2);
+                    }
+                    dispatch
+                }
                 Err(_) => Some(Dispatch::Reply(failure(Value::Null, -32700, "Parse error"))),
             }
         };
@@ -640,6 +691,7 @@ fn failure(id: Value, code: i32, message: &str) -> Value {
 }
 
 struct PreparedCall {
+    trace: Option<Span>,
     command: HostCommand,
     name: &'static str,
     timeout_ms: u64,
@@ -668,6 +720,7 @@ impl PreparedCall {
             Instant,
             &AtomicBool,
             bool,
+            Option<&Span>,
         ) -> Result<String, OperationFailure>,
         cancelled: &AtomicBool,
         fences: &Fences,
@@ -678,8 +731,14 @@ impl PreparedCall {
         let started = Instant::now();
         let fenced = fence.load(Ordering::Acquire);
         let text = if action && fenced {
+            if let Some(span) = &self.trace {
+                span.finish(1);
+            }
             visiontest::management::MCP_FENCED.into()
         } else if started >= self.queue_deadline {
+            if let Some(span) = &self.trace {
+                span.timeout();
+            }
             Self::timeout_message(
                 self.name,
                 Self::queue_budget_ms(&self.command, self.timeout_ms),
@@ -691,7 +750,23 @@ impl PreparedCall {
             } else {
                 self.queue_deadline
             };
-            let result = execute(self.command, deadline, cancelled, fenced);
+            let operation = self.trace.as_ref().map(|t| t.child(Stage::Operation));
+            let result = execute(
+                self.command,
+                deadline,
+                cancelled,
+                fenced,
+                operation.as_ref(),
+            );
+            for span in operation.iter().chain(self.trace.iter()) {
+                if cancelled.load(Ordering::Acquire) {
+                    span.cancelled();
+                } else if result.is_err() && Instant::now() >= deadline {
+                    span.timeout();
+                } else {
+                    span.finish(result.as_ref().err().map_or(0, |e| e.code));
+                }
+            }
             if result.as_ref().is_err_and(|error| error.uncertain) {
                 fence.store(true, Ordering::Release);
             }
@@ -891,6 +966,7 @@ fn prepare_call(id: Value, params: &Value) -> Dispatch {
     Dispatch::ToolCall(
         id,
         PreparedCall {
+            trace: None,
             command,
             name: tool.name,
             timeout_ms,
@@ -1895,7 +1971,8 @@ mod tests {
             None,
             "1.0.1",
             &AtomicBool::new(false),
-            |command, deadline, _, _| execute(command, deadline),
+            None,
+            |command, deadline, _, _, _| execute(command, deadline),
         )
         .unwrap();
         String::from_utf8(output)
@@ -2212,7 +2289,7 @@ mod tests {
                 };
                 assert_eq!(call.timeout_ms, 35_000);
                 let result = call.run(
-                    &mut |command, _, _, _| {
+                    &mut |command, _, _, _, _| {
                         assert_eq!(command.request()["method"], "ui.findElement");
                         assert_eq!(command.request()["params"], selectors);
                         Ok(command
@@ -2379,7 +2456,8 @@ mod tests {
             None,
             "test",
             &AtomicBool::new(false),
-            |_, _, _, _| panic!("ping dispatched a tool"),
+            None,
+            |_, _, _, _, _| panic!("ping dispatched a tool"),
         )
         .unwrap();
         let replies: Vec<Value> = output
@@ -2495,7 +2573,7 @@ mod tests {
         let start = Instant::now();
         let mut observed = None;
         call.run(
-            &mut |_, deadline, _, _| {
+            &mut |_, deadline, _, _, _| {
                 observed = Some(deadline);
                 Ok("ok".into())
             },
@@ -2507,7 +2585,7 @@ mod tests {
         let mut expired = prepare();
         expired.queue_deadline = Instant::now();
         let result = expired.run(
-            &mut |_, _, _, _| panic!("expired action dispatched"),
+            &mut |_, _, _, _, _| panic!("expired action dispatched"),
             &cancelled,
             &fences,
         );
@@ -2581,7 +2659,8 @@ mod tests {
             Some(writer.as_fd()),
             "test",
             &AtomicBool::new(false),
-            |_, _, _, _| {
+            None,
+            |_, _, _, _, _| {
                 dispatched = true;
                 Ok("ok".into())
             },
@@ -2623,7 +2702,8 @@ mod tests {
             Some(writer.as_fd()),
             "test",
             &AtomicBool::new(false),
-            |_, _, cancelled, _| {
+            None,
+            |_, _, cancelled, _, _| {
                 calls += 1;
                 started_tx.send(()).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(2);
@@ -2669,7 +2749,8 @@ mod tests {
             None,
             "test",
             &AtomicBool::new(false),
-            |command, deadline, cancelled, _| {
+            None,
+            |command, deadline, cancelled, _, _| {
                 calls.push(command.request()["method"].clone());
                 if calls.len() == 1 {
                     started_tx.send(()).unwrap();
@@ -2790,7 +2871,8 @@ mod tests {
             None,
             "1.0.1",
             &AtomicBool::new(false),
-            |_, _, cancelled, _| {
+            None,
+            |_, _, cancelled, _, _| {
                 started_tx.send(()).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while !cancelled.load(Ordering::Acquire) {
@@ -2853,7 +2935,8 @@ mod tests {
             None,
             "1.0.1",
             &AtomicBool::new(false),
-            |command, _, cancelled, _| {
+            None,
+            |command, _, cancelled, _, _| {
                 attempts += 1;
                 if matches!(command.platform(), Platform::Android) {
                     started_tx.send(()).unwrap();

@@ -140,15 +140,15 @@ Local commits only. Keep the existing artifact context and TDD workflow.
 
 **Review:** checkpoint
 
-- [ ] Extend client/src/host_flow.rs and host_dispatch.rs with shared wait,
+- [x] Extend client/src/host_flow.rs and host_dispatch.rs with shared wait,
   screenshot, observation and failure handling. Verify preflight, deadlines,
   artifact paths and failure priority using cargo test host_flow.
-- [ ] Add client/src/recording.rs with owned Android and simulator sessions,
+- [x] Add client/src/recording.rs with owned Android and simulator sessions,
   bounded readiness and cleanup, transfer and video validation. Exercise
   platform adapters with cargo test recording and controlled process fixtures.
-- [ ] Restore local tracing through main.rs, daemon, MCP and transport with
+- [x] Restore local tracing through main.rs, daemon, MCP and transport with
   client/src/trace.rs. Check JSONL, isolation, redaction and disabled behavior
   with cargo test trace and process tests.
-- [ ] Integrate recording and trace with flows and expand client/rust-host-smoke.py.
+- [x] Integrate recording and trace with flows and expand client/rust-host-smoke.py.
   Verify both modes with no Java, run Rust checks and isolated daemon smoke,
   then update CONTRIBUTING.md and the design parity table.

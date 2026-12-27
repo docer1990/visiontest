@@ -359,6 +359,7 @@ mod tests {
             target: Some("emulator"),
             deadline: Instant::now() + Duration::from_secs(5),
             cancelled: &AtomicBool::new(false),
+            trace: None,
             fenced: false,
             warn: &|_| {},
             can_send: &|| true,

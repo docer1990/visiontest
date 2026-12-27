@@ -1,4 +1,5 @@
 use crate::read_operations::Platform;
+use crate::trace::{Metric, Span, Stage};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Bytes};
 use hyper::client::conn::http1;
@@ -15,9 +16,16 @@ use tokio::runtime::{Builder, Runtime};
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const CANCELLATION_INTERVAL: Duration = Duration::from_millis(25);
 
+struct Response {
+    status: StatusCode,
+    body: Vec<u8>,
+    timing: Option<header::HeaderValue>,
+}
+
 pub struct HostHttp {
     address: SocketAddr,
     runtime: Runtime,
+    trace: Option<Span>,
 }
 
 #[derive(Debug)]
@@ -84,6 +92,13 @@ impl fmt::Display for HttpError {
 impl std::error::Error for HttpError {}
 
 impl HostHttp {
+    pub fn traced(platform: Platform, trace: Option<&Span>) -> std::io::Result<Self> {
+        crate::trace::trace_result(trace, Stage::ComponentInit, |_| {
+            Self::for_platform(platform)
+        })
+        .map(|http| http.with_trace(trace))
+    }
+
     pub fn for_platform(platform: Platform) -> std::io::Result<Self> {
         let port = match platform {
             Platform::Android => 9008,
@@ -100,7 +115,20 @@ impl HostHttp {
             ));
         }
         let runtime = Builder::new_current_thread().enable_all().build()?;
-        Ok(Self { address, runtime })
+        Ok(Self {
+            address,
+            runtime,
+            trace: None,
+        })
+    }
+
+    pub fn with_trace(mut self, trace: Option<&Span>) -> Self {
+        self.trace = trace.cloned();
+        self
+    }
+
+    pub fn trace(&self) -> Option<&Span> {
+        self.trace.as_ref()
     }
 
     pub fn health(&self, deadline: Instant, cancelled: &AtomicBool) -> Result<bool, HttpError> {
@@ -141,9 +169,15 @@ impl HostHttp {
         cancelled: &AtomicBool,
         can_send: impl FnOnce() -> bool,
     ) -> Result<(StatusCode, Vec<u8>), HttpError> {
-        check_start(deadline, cancelled)?;
+        let span = self.trace().map(|trace| {
+            trace.child(if body.is_some() {
+                Stage::HttpExchange
+            } else {
+                Stage::Health
+            })
+        });
         let dispatched = Cell::new(false);
-        self.runtime.block_on(async {
+        let result=check_start(deadline, cancelled).and_then(|()|self.runtime.block_on(async {
             tokio::select! {
                 biased;
                 () = wait_for_cancellation(cancelled) => Err(HttpError::Cancelled {
@@ -152,9 +186,37 @@ impl HostHttp {
                 () = tokio::time::sleep_until(deadline.into()) => Err(HttpError::Deadline {
                     possibly_dispatched: dispatched.get(),
                 }),
-                result = self.request(body, &dispatched, deadline, cancelled, can_send) => result,
+                result = self.request(body, &dispatched, deadline, cancelled, can_send,span.as_ref()) => result,
             }
-        })
+        }));
+        if let Some(span) = span {
+            if let Some(request) = body {
+                if dispatched.get() {
+                    span.metric(Metric::RequestBytes, request.len() as u64);
+                }
+                if let Ok(response) = &result {
+                    span.metric(Metric::ResponseBytes, response.body.len() as u64);
+                }
+                span.native_response(
+                    result
+                        .as_ref()
+                        .ok()
+                        .and_then(|response| response.timing.as_ref())
+                        .map(|header| header.as_bytes()),
+                );
+            }
+            match &result {
+                Ok(response) if body.is_none() => {
+                    span.operation_outcome(response.status == StatusCode::OK);
+                    span.finish(0);
+                }
+                Ok(response) if response.status == StatusCode::OK => span.finish(0),
+                Err(HttpError::Cancelled { .. }) => span.cancelled(),
+                Err(HttpError::Deadline { .. }) => span.timeout(),
+                _ => span.transport_error(),
+            }
+        }
+        result.map(|response| (response.status, response.body))
     }
 
     async fn request(
@@ -164,7 +226,8 @@ impl HostHttp {
         deadline: Instant,
         cancelled: &AtomicBool,
         can_send: impl FnOnce() -> bool,
-    ) -> Result<(StatusCode, Vec<u8>), HttpError> {
+        trace: Option<&Span>,
+    ) -> Result<Response, HttpError> {
         let transport = |source| HttpError::Transport {
             source,
             possibly_dispatched: dispatched.get(),
@@ -178,6 +241,9 @@ impl HostHttp {
         let mut builder = Request::builder().header(header::HOST, self.address.to_string());
         let request_body = match body {
             Some(data) => {
+                if let Some(trace) = trace {
+                    builder = builder.header("X-VisionTest-Trace", trace.request_header());
+                }
                 builder = builder
                     .method(Method::POST)
                     .uri("/jsonrpc")
@@ -223,7 +289,14 @@ impl HostHttp {
                     }
                 }
             }
-            Ok((status, buffer))
+            let timing = trace
+                .and_then(|_| response.headers().get("X-VisionTest-Timing"))
+                .cloned();
+            Ok(Response {
+                status,
+                body: buffer,
+                timing,
+            })
         };
         // Poll the connection inside the request so dropping the request closes the socket.
         tokio::pin!(response);

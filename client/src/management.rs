@@ -1,5 +1,5 @@
 mod android;
-mod devices;
+pub(crate) mod devices;
 mod ios;
 
 use crate::host_http::HostHttp;
@@ -7,6 +7,7 @@ use crate::host_operations::OperationFailure;
 use crate::host_process::{collect_output, resolve_executable};
 use crate::read_operations::Platform;
 use crate::target_admission::caller_adb;
+use crate::trace::Stage;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -44,6 +45,7 @@ pub enum Mode {
 pub const MCP_FENCED: &str = "Platform fenced after an uncertain action. Inspect the UI and restart the native backend and MCP session before further actions.";
 
 pub struct Context<'a> {
+    pub trace: Option<&'a crate::trace::Span>,
     pub platform: Platform,
     pub cwd: &'a Path,
     pub environment: &'a BTreeMap<String, String>,
@@ -176,7 +178,7 @@ impl Context<'_> {
 
     fn healthy(&self) -> bool {
         self.check().is_ok()
-            && HostHttp::for_platform(self.platform).is_ok_and(|http| {
+            && HostHttp::traced(self.platform, self.trace).is_ok_and(|http| {
                 http.health(
                     self.deadline.min(Instant::now() + Duration::from_secs(5)),
                     self.cancelled,
@@ -224,14 +226,33 @@ impl Context<'_> {
         Ok(cmd)
     }
 
+    fn timed<T>(&self, stage: Stage, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        let span = self.trace.map(|trace| trace.child(stage));
+        let result = run();
+        if let Some(span) = span {
+            if self.cancelled.load(Ordering::Acquire) {
+                span.cancelled();
+            } else if result.is_err() && Instant::now() >= self.deadline {
+                span.timeout();
+            } else {
+                span.finish(result.as_ref().err().map_or(0, |error| error.code));
+            }
+        }
+        result
+    }
+
     fn spawn_adb(&self, args: &[&str]) -> Result<Child> {
         let mut cmd = self.adb_command(args)?;
         self.check()?;
-        cmd.spawn().map_err(|e| failure(e.to_string()))
+        self.timed(Stage::ProcessLaunch, || {
+            cmd.spawn().map_err(|e| failure(e.to_string()))
+        })
     }
 
     fn adb(&self, args: &[&str]) -> Result<String> {
-        self.output(&mut self.adb_command(args)?, false, 5)
+        self.timed(Stage::Adb, || {
+            self.output(&mut self.adb_command(args)?, false, 5)
+        })
     }
 
     fn launch_adb(&self, args: &[&str]) -> Result<String> {
@@ -239,7 +260,9 @@ impl Context<'_> {
             ["-s", _, "install" | "forward", ..] => 60,
             _ => 5,
         };
-        self.output(&mut self.adb_command(args)?, true, timeout)
+        self.timed(Stage::Adb, || {
+            self.output(&mut self.adb_command(args)?, true, timeout)
+        })
     }
 
     fn simctl(&self, args: &[&str]) -> Result<String> {
@@ -252,11 +275,13 @@ impl Context<'_> {
         if mutation && self.fenced {
             return Err(failure(MCP_FENCED));
         }
-        self.output(
-            self.command("xcrun")?.arg("simctl").args(args),
-            mutation,
-            timeout,
-        )
+        self.timed(Stage::Simctl, || {
+            self.output(
+                self.command("xcrun")?.arg("simctl").args(args),
+                mutation,
+                timeout,
+            )
+        })
     }
 
     fn output(&self, cmd: &mut Command, mutation: bool, timeout: u64) -> Result<String> {

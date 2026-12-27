@@ -23,6 +23,8 @@ fixture smoke test with `python3 client/rust-host-smoke.py client/target/debug/v
 The smoke test requires free local ports 9008 and 9009. It exercises daemon
 and standalone CLI commands and MCP stdio against Android and iOS wire
 fixtures without Java. It uses local stand-ins for ADB, simctl and xcodebuild.
+Run it separately from `cargo test`. The lifecycle tests expect both server
+ports to be idle.
 
 Use `available_device`, `list_apps`, `info_app <id>` and `launch_app <id>`
 before starting the automation server. The first three accept `--json`.
@@ -35,7 +37,7 @@ selected simulator's UDID to Xcode for both prebuilt and source launches,
 so simulators on different runtimes can share a name.
 
 Both platforms support `find_element`, `get_interactive_elements` and
-`wait_for_element` outside flows. Use `--compact` for host-side filtering
+`wait_for_element` as individual commands. Use `--compact` for host-side filtering
 by type and region, and `wait_for_element --gone` to wait for disappearance.
 MCP exposes separate `wait_for_element` and `wait_until_gone` tools.
 The iOS tools use the `ios_` prefix and accept an optional `bundleId`.
@@ -54,9 +56,22 @@ and `visiontest flow --help` for input and timeout options. Local help
 and argument validation work even if the daemon directory is invalid.
 The installed runtime still uses the bundled JAR by default.
 
-The experimental host accepts up to 4,096 actions per flow and 64 tokens
-per action, including the command. Use `--file` for
-regular files and `--stdin` for pipes. Both inputs have an 8 MiB limit.
+The Rust host supports the [flow steps, observations and recording options](docs/cli-flow.md)
+in daemon and standalone mode. Waits and screenshots are valid steps. To
+collect a hierarchy or interactive elements, use `--observe` or `--on-failure`.
+The host resolves relative paths against the caller's directory. Each flow
+stores its observation files and requested video in one
+`flow-artifacts/<invocation>/` directory. A required recording can fail
+after the last step. Check both the flow result and `recording.status`.
+
+Use `--trace-performance trace.jsonl` before the CLI command or set
+`VISIONTEST_TRACE_PERFORMANCE` for MCP. Each CLI request gets its own trace
+session even when the daemon is reused. Use separate files for simultaneous
+sessions. See [performance tracing](docs/performance.md) for the schema.
+
+The experimental host accepts up to 4,096 steps per flow, 4,096 observation
+and evidence requests combined, and 64 tokens per step including the command.
+Use `--file` for regular files and `--stdin` for pipes. Both inputs have an 8 MiB limit.
 The host waits up to five seconds for a file before failing preflight.
 A stalled filesystem read may continue in the background. If both reader
 slots are occupied, use `--stdin` or retry after the filesystem recovers.
@@ -64,7 +79,7 @@ The flow timeout starts after input validation and includes queue wait and
 target discovery. Step timeouts include response validation. A timeout after
 a confirmed reply stops the flow and retains the result within the report budget.
 The report reserves space for diagnostics
-and marks results that exceed the shared 48 MiB result budget as omitted.
+and marks step and observation results that exceed the shared 48 MiB budget as omitted.
 
 If an action loses its reply or receives an invalid response, inspect the UI
 before retrying. The daemon blocks further actions on that platform while

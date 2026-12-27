@@ -197,11 +197,7 @@ fn element_commands_reject_bad_selectors_scopes_and_timeout_before_dispatch() {
         ])
         .is_err()
     );
-    for name in [
-        "find_element",
-        "wait_for_element",
-        "get_interactive_elements",
-    ] {
+    for name in ["find_element", "get_interactive_elements"] {
         let error = visiontest::host_cli::parse_flow_step(
             name,
             &[],

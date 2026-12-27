@@ -1,6 +1,5 @@
 use crate::actions::{
     Action, ActionOutput, DIRECTIONS, DISTANCES, ElementAction, SPEEDS, alert_action, key_params,
-    render_action_json,
 };
 use crate::inspection::{Inspection, InspectionKind, InspectionOutput};
 use crate::management::{Kind, Operation};
@@ -84,7 +83,7 @@ fn parse(
     } else {
         None
     };
-    let mut inspection = if flow_platform.is_none() {
+    let mut inspection = if flow_platform.is_none() || command == "wait_for_element" {
         inspection_kind(command)
     } else {
         None
@@ -557,18 +556,38 @@ impl HostCommand {
     }
 
     pub fn render(self, response: &[u8], cwd: &std::path::Path) -> anyhow::Result<String> {
-        use crate::read_operations::{RpcOutcome, device_info, save_screenshot};
+        self.render_traced(response, cwd, None)
+    }
+
+    pub(crate) fn render_traced(
+        self,
+        response: &[u8],
+        cwd: &std::path::Path,
+        trace: Option<&crate::trace::Span>,
+    ) -> anyhow::Result<String> {
+        use crate::read_operations::{RpcOutcome, device_info, save_screenshot_traced};
+        let mark = |outcome: &RpcOutcome| {
+            if let Some(trace) = trace {
+                trace.operation_outcome(
+                    matches!(outcome,RpcOutcome::Result(value) if value["success"] == true),
+                );
+            }
+        };
         match self {
             Self::Management { .. } => {
                 anyhow::bail!("Unexpected JSON-RPC response for host operation")
             }
-            Self::Inspection(operation) => operation.render(response),
-            Self::Action {
-                output: ActionOutput::Json,
-                ..
-            } => render_action_json(response),
-            Self::Action { action, .. } => {
+            Self::Inspection(operation) => operation.render(response, trace),
+            Self::Action { action, output, .. } => {
                 let outcome = crate::actions::action_response(response)?;
+                mark(&outcome);
+                if output == ActionOutput::Json {
+                    return Ok(match outcome {
+                        RpcOutcome::Result(value) => value,
+                        RpcOutcome::Error(error) => json!({"error": error}),
+                    }
+                    .to_string());
+                }
                 if matches!(action, Action::Element(ElementAction::Tap)) {
                     let reason = match &outcome {
                         RpcOutcome::Result(value) if value["success"] == true => {
@@ -589,26 +608,25 @@ impl HostCommand {
                 platform,
                 json: true,
             } => {
-                let output = match device_info(platform, response)? {
+                let outcome = device_info(platform, response)?;
+                mark(&outcome);
+                let output = match outcome {
                     RpcOutcome::Result(value) => value,
                     RpcOutcome::Error(value) => serde_json::json!({"error": value}),
                 };
                 Ok(output.to_string())
             }
             Self::Screenshot { platform, output } => {
-                let path = match output.filter(|value| !value.trim().is_empty()) {
-                    Some(output) => cwd.join(output),
-                    None => cwd.join(default_screenshot_name(platform)?),
+                let output = match output.filter(|value| !value.trim().is_empty()) {
+                    Some(output) => output,
+                    None => default_screenshot_name(platform)?,
                 };
-                let mut normalized = std::path::PathBuf::new();
-                for component in path.components() {
-                    if component == std::path::Component::ParentDir {
-                        normalized.pop();
-                    } else {
-                        normalized.push(component);
-                    }
+                let normalized = crate::read_operations::screenshot_target(cwd, &output);
+                let saved = save_screenshot_traced(platform, response, &normalized, trace);
+                if let Some(trace) = trace {
+                    trace.operation_outcome(saved.is_ok());
                 }
-                Ok(match save_screenshot(platform, response, &normalized) {
+                Ok(match saved {
                     Ok(()) => format!("Screenshot saved to {}", normalized.display()),
                     Err(error) => error.to_string(),
                 })

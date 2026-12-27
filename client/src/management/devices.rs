@@ -239,10 +239,10 @@ impl<'de> Visitor<'de> for Inventory {
     }
 }
 
-struct Simulator {
-    id: String,
+pub(crate) struct Simulator {
+    pub(crate) id: String,
     name: String,
-    state: String,
+    pub(crate) state: String,
     model: String,
     os: String,
 }
@@ -253,8 +253,12 @@ fn simulator(ctx: &Context<'_>) -> Result<Simulator> {
         &["list", "devices", "available", "--json"],
         "Failed to list devices",
     )?;
+    select_simulator(&output, ctx.target)
+}
+
+pub(crate) fn select_simulator(output: &str, target: Option<&str>) -> Result<Simulator> {
     let invalid = || failure("Malformed simctl device inventory");
-    let mut de = serde_json::Deserializer::from_str(&output);
+    let mut de = serde_json::Deserializer::from_str(output);
     let runtimes = Inventory::Root
         .deserialize(&mut de)
         .map_err(|_| invalid())?;
@@ -278,7 +282,7 @@ fn simulator(ctx: &Context<'_>) -> Result<Simulator> {
             let name = field("name", "Unknown")?;
             let state = field("state", "Unknown")?;
             let model = field("deviceTypeIdentifier", "Unknown")?;
-            let eligible = match ctx.target {
+            let eligible = match target {
                 Some(target) => id == target && state == "Booted",
                 None => state == "Booted" || state == "Shutdown",
             };
@@ -500,6 +504,7 @@ mod tests {
             target: None,
             deadline: Instant::now() + Duration::from_secs(5),
             cancelled: &AtomicBool::new(false),
+            trace: None,
             fenced: false,
             warn: &|_| {},
             can_send: &|| true,

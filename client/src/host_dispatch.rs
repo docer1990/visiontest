@@ -11,6 +11,7 @@ use visiontest::host_process::run_inventory;
 use visiontest::management::{self, Mode, Operation};
 use visiontest::read_operations::Platform;
 use visiontest::target_admission::{AdmissionError, admit_target};
+use visiontest::trace::{Stage, trace_result};
 
 pub struct ExecutionOutput {
     pub streams: (u8, String, String),
@@ -47,7 +48,7 @@ impl Job {
             Prepared::Flow(flow, deadline) => flow.run(
                 cancelled,
                 deadline,
-                || {
+                |_| {
                     Err(OperationFailure {
                         code: 1,
                         http_status: None,
@@ -58,6 +59,7 @@ impl Job {
                 },
                 &|| false,
                 || {},
+                host_flow::RunContext::default(),
             ),
         }
     }
@@ -183,7 +185,7 @@ fn dispatch(
     let cwd = cwd.as_path();
     let (platform, mutation) = match &prepared {
         Prepared::Command(command) => (command.platform(), command.is_action()),
-        Prepared::Flow(flow, _) => (flow.platform, true),
+        Prepared::Flow(flow, _) => (flow.platform, flow.mutates_device()),
     };
     let fence = fences.platform(platform);
     let diagnostics = matches!(&prepared,Prepared::Command(HostCommand::Management{op,..}) if !op.requires_target(platform));
@@ -203,28 +205,36 @@ fn dispatch(
                 Platform::Ios => Ok(None),
             }
         } else {
-            admit_target(platform, cwd, &environment, &routing, |program, args| {
-                let output = run_inventory(
-                    program,
-                    args,
-                    cwd,
-                    &environment,
-                    deadline.map_or_else(
-                        || Instant::now() + Duration::from_secs(5),
-                        |end| end.min(Instant::now() + Duration::from_secs(5)),
-                    ),
-                    cancelled,
-                )
-                .map_err(|error| AdmissionError::Rejected(error.to_string()))?;
-                if !output.status.success() {
-                    return Err(AdmissionError::Rejected(format!(
-                        "Daemon target inventory failed: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    )));
-                }
-                Ok(String::from_utf8_lossy(&output.stdout).into())
+            trace_result(request.trace.as_ref(), Stage::DeviceDiscovery, |parent| {
+                admit_target(platform, cwd, &environment, &routing, |program, args| {
+                    let stage = match platform {
+                        Platform::Android => Stage::Adb,
+                        Platform::Ios => Stage::Simctl,
+                    };
+                    let output = trace_result(parent, stage, |_| {
+                        run_inventory(
+                            program,
+                            args,
+                            cwd,
+                            &environment,
+                            deadline.map_or_else(
+                                || Instant::now() + Duration::from_secs(5),
+                                |end| end.min(Instant::now() + Duration::from_secs(5)),
+                            ),
+                            cancelled,
+                        )
+                    })
+                    .map_err(|error| AdmissionError::Rejected(error.to_string()))?;
+                    if !output.status.success() {
+                        return Err(AdmissionError::Rejected(format!(
+                            "Daemon target inventory failed: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        )));
+                    }
+                    Ok(String::from_utf8_lossy(&output.stdout).into())
+                })
+                .map(Some)
             })
-            .map(Some)
         };
         finish_admission(
             admission,
@@ -249,11 +259,15 @@ fn dispatch(
         Prepared::Flow(flow, deadline) => flow.run(
             cancelled,
             deadline,
-            || admit(Some(deadline)).map(|_| ()),
+            |startup| admit(Some(startup)),
             &|| request.can_send(),
             || {
                 management::cleanup();
                 fence.store(true, Ordering::Release);
+            },
+            host_flow::RunContext {
+                environment: Some(&environment),
+                trace: request.trace.as_ref(),
             },
         ),
         Prepared::Command(command) => {
@@ -265,6 +279,7 @@ fn dispatch(
                 || request.can_send(),
                 &environment,
                 CliMode::Daemon(target.as_deref(), warn),
+                request.trace.as_ref(),
             )
             .inspect_err(|error| {
                 if error.uncertain {
@@ -292,6 +307,7 @@ pub fn run_operation(
     can_send: impl Fn() -> bool,
     environment: &BTreeMap<String, String>,
     mode: CliMode<'_>,
+    trace: Option<&visiontest::trace::Span>,
 ) -> Result<String, OperationFailure> {
     let budget = if matches!(
         command,
@@ -324,7 +340,9 @@ pub fn run_operation(
         CliMode::Standalone => (Mode::Standalone, None, &print_warning as &dyn Fn(&str)),
         CliMode::Daemon(target, warn) => (Mode::Daemon, target, warn),
     };
+    let operation = trace.map(|t| t.child(visiontest::trace::Stage::Operation));
     let ctx = management::Context {
+        trace: operation.as_ref(),
         warn,
         platform: command.platform(),
         cwd,
@@ -336,13 +354,17 @@ pub fn run_operation(
         fenced: false,
         can_send: &can_send,
     };
-    execute_operation_if(command, &ctx).map_err(|mut error| {
+    let result = execute_operation_if(command, &ctx).map_err(|mut error| {
         if error.code == 3 {
             error.message =
                 "Automation server is not running. Run 'start_automation_server' first.".into();
         }
         error
-    })
+    });
+    if let Some(span) = operation {
+        span.finish(result.as_ref().err().map_or(0, |e| e.code));
+    }
+    result
 }
 
 // The daemon adds a final newline when needed. A confirmed action must not

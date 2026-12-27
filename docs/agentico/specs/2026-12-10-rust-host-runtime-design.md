@@ -34,13 +34,16 @@ defines the shipped tool set. These are the comparison inventories for the port.
 | `tap_by_coordinates`, `swipe`, `swipe_direction`, `press_home` | Android and iOS, CLI text and JSON, MCP, and flows | Wire fixtures verify arguments, structured output, and a single dispatch |
 | `press_back`, `clear_text`, `press_key` | Android, CLI text and JSON, MCP, and flows | Wire fixtures verify platform rejection, key validation, and returned failures |
 | `dismiss_keyboard`, `handle_alert` | iOS, CLI text and JSON, MCP, and flows | Wire fixtures verify app scoping and alert parameters |
-| `flow` | Daemon and standalone execution of the ported actions, with `--step`, `--file`, and `--stdin`, per-step and total deadlines, and text or JSON reports | Wire fixtures verify demand-driven stdin, full preflight, and a controlled disconnect after the first POST |
+| `flow` | Daemon and standalone actions, waits and screenshots, with `--step`, `--file`, and `--stdin`, per-step and total deadlines, and text or JSON reports | Wire fixtures verify demand-driven stdin, full preflight, and a controlled disconnect after the first POST |
 | `tap_on_element`, `input_text`, `long_press`, `double_tap`, `swipe_on_element` | Android and iOS, daemon and standalone CLI text and JSON, ten MCP tools and flow steps | Fixtures verify targeting, validation, confirmed failures and no replay after disconnection or cancellation |
 | `available_device`, `list_apps`, `info_app` | Android and iOS, daemon and standalone CLI text and JSON, six MCP tools | First-device diagnostics, app identifiers, device properties, app lists, package details and simulator containers |
 | `launch_app` | Both CLI modes and both MCP tools, text only | Fixtures check the admitted target, preflight, one launch and uncertainty after a signal |
 | `install_automation_server` | Android CLI and MCP, text only | APK discovery, ordered installation, missing pairs, iOS exit 5 |
 | `start_automation_server`, `stop_automation_server`, `automation_server_status` | Both CLI modes and six MCP tools, text only | Health checks, ADB forwarding and cleanup, Xcode bundle fallback, owned child disposal and disconnected diagnostics |
-| Remaining parity work | Complete flows, artifacts, tracing and argument files | The 52 MCP names are registered. Real-device and release checks remain open. |
+| `flow --observe`, `--on-failure` | Scoped hierarchy, screenshot and interactive elements including compact output | Both platforms, separate evidence deadline, failure precedence and caller-relative paths |
+| `flow --record` | Android screenrecord and iOS Simulator recordVideo | Controlled subprocess tests verify readiness, video sample validation, premature exit, transfer and cleanup |
+| `--trace-performance`, `VISIONTEST_TRACE_PERFORMANCE` | Local CLI and MCP JSONL sessions with optional native timing headers | CLI, daemon and MCP fixtures check context, privacy, transport and failure isolation |
+| Remaining parity work | Argument files and final parity checks | The 52 MCP names are registered. Real-device and release checks remain open. |
 | Installer and release | Kotlin distribution | Java-free install and upgrade checks remain open |
 
 ## Experimental host flow and dispatch safeguards
@@ -52,7 +55,7 @@ defines the shipped tool set. These are the comparison inventories for the port.
   daemon runtime. An invalid daemon directory must not override local help
   or exit codes 2 and 5. Only a parsed stdin flow requests streamed input.
 - Both CLI modes handle `flow --help` locally. Preflight rejects more than
-  4,096 actions, non-regular files and file or stdin input over 8 MiB with
+  4,096 steps, more than 4,096 combined observations and evidence requests, non-regular files and file or stdin input over 8 MiB with
   exit 2. Invalid steps show up to 256 bytes of the input line and up to
   256 bytes from each end of a long parser error, split at UTF-8 boundaries.
   Unsupported platform steps retain exit 5. A local stdin failure
@@ -64,7 +67,7 @@ defines the shipped tool set. These are the comparison inventories for the port.
   confirmed and stops the flow with a timeout. Malformed replies remain uncertain.
   Admission failure produces a report with all steps skipped and the original
   exit code. The text report includes the admission error even when no
-  step started. Serialized step results share 48 MiB. Results that do not fit
+  step started. Serialized step and observation results share 48 MiB. Results that do not fit
   receive an omission marker so the 64 MiB response can retain diagnostics.
 - A lost or malformed action reply indicates an uncertain outcome in CLI text,
   JSON and MCP. Valid RPC errors and operation failures remain confirmed.
@@ -169,7 +172,7 @@ Use the shared Rust operation path (TD-003) for daemon CLI, standalone CLI
 and MCP. Follow [the CLI inventory](native-cli.md) and Kotlin tool descriptions
 and schemas for both platforms. Validate selectors, app scope, wait budgets and
 inspection filters before device access. An iOS bundle ID alone selects no element.
-Keep mobile RPCs unchanged. Flow integration belongs to step 4.
+Keep mobile RPCs unchanged. Flows reuse the wait operation and interactive element projections.
 
 - `find_element` uses `ui.findElement`. Return raw text by default and validate
   the platform result in structured mode. Preserve returned RPC errors per TD-011.

@@ -1,3 +1,5 @@
+use crate::trace::trace_result;
+use crate::trace::{Metric, Span, Stage};
 use anyhow::{Context, Result, ensure};
 use base64::alphabet;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
@@ -7,7 +9,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
 pub enum ReadOperation<'a> {
@@ -150,12 +152,48 @@ impl fmt::Display for ScreenshotError {
 
 impl std::error::Error for ScreenshotError {}
 
+pub(crate) fn screenshot_target(cwd: &Path, output: &str) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in cwd.join(output).components() {
+        if component == Component::ParentDir {
+            normalized.pop();
+        } else {
+            normalized.push(component);
+        }
+    }
+    normalized
+}
+
 pub fn save_screenshot(
     platform: Platform,
     response: &[u8],
     target: &Path,
 ) -> Result<(), ScreenshotError> {
-    let png = screenshot_payload(platform, response)?;
+    save_screenshot_traced(platform, response, target, None)
+}
+
+pub(crate) fn save_screenshot_traced(
+    platform: Platform,
+    response: &[u8],
+    target: &Path,
+    trace: Option<&Span>,
+) -> Result<(), ScreenshotError> {
+    let png = trace_result(trace, Stage::ScreenshotParse, |_| {
+        screenshot_payload(platform, response)
+    })?;
+    let bytes = trace_result(trace, Stage::ScreenshotDecode, |span| {
+        let bytes = decode_screenshot(platform, png)?;
+        if let Some(span) = span {
+            span.metric(Metric::DecodedBytes, bytes.len() as u64);
+        }
+        Ok::<_, ScreenshotError>(bytes)
+    })?;
+    trace_result(trace, Stage::ScreenshotWrite, |_| {
+        write_screenshot(target, &bytes)
+    })
+}
+
+fn decode_screenshot(platform: Platform, png: String) -> Result<Vec<u8>, ScreenshotError> {
     // The existing Java decoder accepts omitted padding and nonzero final discarded bits.
     let padding = if png.ends_with('=') {
         DecodePaddingMode::RequireCanonical
@@ -168,13 +206,12 @@ pub fn save_screenshot(
             .with_decode_padding_mode(padding)
             .with_decode_allow_trailing_bits(true),
     );
-    let bytes = decoder.decode(png).map_err(|error| {
+    decoder.decode(png).map_err(|error| {
         let platform = platform.label();
         ScreenshotError::InvalidPayload(format!(
             "Screenshot failed: {platform} automation server returned invalid base64 PNG data ({error})."
         ))
-    })?;
-    write_screenshot(target, &bytes)
+    })
 }
 
 fn screenshot_payload(platform: Platform, response: &[u8]) -> Result<String, ScreenshotError> {

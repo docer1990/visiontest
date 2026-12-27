@@ -105,6 +105,26 @@ impl Inspection {
             .join(", ")
     }
 
+    pub(crate) fn flow_wait(&self, response: &[u8], gone: bool) -> Result<Option<Value>> {
+        let mut result = self.structured_result(response)?;
+        ensure!(
+            result.get("success").is_none_or(Value::is_boolean),
+            "Automation result.success must be boolean"
+        );
+        if result["error"].is_object() || result["success"] == false {
+            return Ok(Some(result));
+        }
+        if let Some(message) = result["error"].as_str() {
+            bail!("{message}");
+        }
+        if result["found"] == gone {
+            return Ok(None);
+        }
+        result["condition"] = json!(if gone { "gone" } else { "appeared" });
+        result["satisfied"] = json!(true);
+        Ok(Some(result))
+    }
+
     pub(crate) fn match_wait(&self, response: &[u8], gone: bool) -> Result<Option<String>> {
         let mut result = match parse_inspection_response(response)? {
             RpcOutcome::Error(error) => bail!("Automation server returned an error: {error}"),
@@ -144,7 +164,11 @@ impl Inspection {
         }))
     }
 
-    pub(crate) fn render(&self, response: &[u8]) -> Result<String> {
+    pub(crate) fn render(
+        &self,
+        response: &[u8],
+        trace: Option<&crate::trace::Span>,
+    ) -> Result<String> {
         if let Operation::Wait { gone, .. } = self.operation {
             return self
                 .match_wait(response, gone)?
@@ -155,8 +179,20 @@ impl Inspection {
         {
             return Ok(String::from_utf8_lossy(response).into());
         }
+        let result = self.structured_result(response)?;
+        if let Some(trace) = trace {
+            if result["error"].is_object() {
+                trace.operation_outcome(false);
+            } else if let Some(success) = result["success"].as_bool() {
+                trace.operation_outcome(success);
+            }
+        }
+        Ok(result.to_string())
+    }
+
+    pub(crate) fn structured_result(&self, response: &[u8]) -> Result<Value> {
         let result = match parse_inspection_response(response)? {
-            RpcOutcome::Error(error) => return Ok(json!({"error":error}).to_string()),
+            RpcOutcome::Error(error) => return Ok(json!({"error":error})),
             RpcOutcome::Result(result) => result,
         };
         if let Operation::Interactive(compact) = &self.operation {
@@ -185,12 +221,12 @@ impl Inspection {
             if let Some(compact) = compact
                 && result["success"] == true
             {
-                return Ok(compact.project(self.platform, elements)?.to_string());
+                return compact.project(self.platform, elements);
             }
         } else {
             validate_find(self.platform, &result)?;
         }
-        Ok(result.to_string())
+        Ok(result)
     }
 }
 
@@ -258,6 +294,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flow_wait_checks_every_reply_before_deciding_to_poll_again() {
+        for gone in [true, false] {
+            let inspection = Inspection::new(
+                Platform::Ios,
+                InspectionKind::Wait { gone },
+                Some(&json!({"text":"Save"})),
+                InspectionOutput::Text,
+            )
+            .unwrap();
+            let poll = |result: Value| {
+                inspection.flow_wait(json!({"result":result}).to_string().as_bytes(), gone)
+            };
+            for found in [true, false] {
+                let failed = json!({"found":found,"success":false});
+                assert_eq!(poll(failed.clone()).unwrap(), Some(failed));
+                assert!(poll(json!({"found":found,"success":"false"})).is_err());
+                assert!(poll(json!({"found":found,"value":42})).is_err());
+                assert_eq!(
+                    poll(json!({"found":found,"error":"lookup failed"}))
+                        .unwrap_err()
+                        .to_string(),
+                    "lookup failed"
+                );
+            }
+            assert!(poll(json!({"found":"false"})).is_err());
+            assert_eq!(poll(json!({"found":gone})).unwrap(), None);
+            assert_eq!(
+                poll(json!({"found":!gone,"extra":[1,true]})).unwrap(),
+                Some(json!({"found":!gone,"extra":[1,true],"satisfied":true,
+                    "condition": if gone { "gone" } else { "appeared" }}))
+            );
+            assert_eq!(
+                inspection
+                    .flow_wait(br#"{"error":{"code":-1,"message":"blocked"}}"#, gone)
+                    .unwrap(),
+                Some(json!({"error":{"code":-1,"message":"blocked"}}))
+            );
+        }
+    }
+
+    #[test]
     fn mcp_wait_distinguishes_blank_selectors_from_absent_selectors() {
         let request = |args: Value| {
             Inspection::new(
@@ -287,7 +364,7 @@ mod tests {
             )
             .unwrap();
             let raw = format!(r#"{{ "result": {{ "found": {} }} }}"#, !gone);
-            let result = inspection.render(raw.as_bytes()).unwrap();
+            let result = inspection.render(raw.as_bytes(), None).unwrap();
             assert_eq!(
                 result,
                 if gone {

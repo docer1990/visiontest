@@ -106,6 +106,8 @@ class Backend(http.server.BaseHTTPRequestHandler):
                 **({"sdkVersion": 36} if self.server.server_port == 9008 else {"osVersion": "26"}),
             }
         elif request["method"] == "ui.dumpHierarchy":
+            if self.hold_response("expire_evidence"):
+                return
             self.hold_response("hierarchy")
             self.server.hierarchy_requests.append(request["params"])
             if request["params"].get("bundleId") == "com.example.missing":
@@ -202,6 +204,204 @@ def check_element_actions(cli, platform, server):
         assert server.actions[before:] == [(cases[0][2], cases[0][3])]
     finally:
         server.action_reply = {"result": {"success": True, "extra": "preserved"}}
+
+
+def check_recording(cli, root, server, binary, env):
+    # The fixture emits a single structurally addressable H.264 sample.
+    def words(*values):
+        return b"".join(n.to_bytes(4, "big") for n in values)
+
+    def atom(name, content):
+        return words(len(content) + 8) + name + content
+
+    visual = bytearray(78)
+    for index in (7, 25, 27, 41):
+        visual[index] = 1
+    avc = bytes([1, 66, 0, 30, 255, 225, 0, 2, 103, 66, 1, 0, 2, 104, 128])
+    description = atom(b"stsd", words(0, 1) + atom(b"avc1", visual + atom(b"avcC", avc)))
+    tables = (description + atom(b"stsz", words(0, 0, 1, 5)) + atom(b"stco", words(0, 1, 28))
+              + atom(b"stsc", words(0, 1, 1, 1, 1)))
+    reference = atom(b"dinf", atom(b"dref", words(0, 1) + atom(b"url ", words(1))))
+    media = atom(b"mdia", atom(b"hdlr", words(0, 0) + b"vide" + words(0, 0, 0))
+                 + atom(b"minf", reference + atom(b"stbl", tables)))
+    movie = (atom(b"ftyp", b"isom" + words(0) + b"isom") + atom(b"mdat", words(1) + b"e")
+             + atom(b"moov", atom(b"trak", media)))
+    (root / "movie").write_bytes(movie)
+    (root / "recorder.py").write_text("""
+import pathlib, signal, sys, time
+path = pathlib.Path(sys.argv[1])
+def stop(*args):
+    if pathlib.Path("slow-stop").exists():
+        time.sleep(2.2)
+    path.write_bytes(pathlib.Path("movie").read_bytes())
+    sys.exit(0)
+signal.signal(signal.SIGINT, stop)
+if pathlib.Path("fail-start").exists():
+    sys.exit(5)
+print("Recording started", file=sys.stderr, flush=True)
+while not pathlib.Path("exit-gate").exists():
+    time.sleep(.01)
+stop()
+""")
+    normal = server.action_reply
+    for mode in ((), ("--standalone",)):
+        flow = (*mode, "flow", "-p", "ios", "--record", "--json", "--step", "press_home",
+                "--observe", "hierarchy", "--on-failure", "screenshot")
+        (root / "fail-start").touch()
+        before = server.health_checks
+        result = cli(*flow)
+        (root / "fail-start").unlink()
+        report = json.loads(result.stdout)
+        assert result.returncode == 1 and report["recording"]["phase"] == "start", result
+        assert server.health_checks == before and report["evidence"][0]["status"] == "skipped"
+        result = cli(*flow)
+        assert result.returncode == 0, result
+        report = json.loads(result.stdout)
+        video = Path(report["recording"]["path"])
+        assert video.read_bytes() == movie
+        assert video.parent == Path(report["observations"][0]["result"]["path"]).parent
+        assert not list(video.parent.glob(".*"))
+        (root / "movie").write_bytes(b"invalid")
+        try:
+            for failure in (False, True):
+                if failure:
+                    server.action_reply = {"result": {"success": False, "error": "primary"}}
+                result = cli(*flow)
+                report = json.loads(result.stdout)
+                assert result.returncode == 1 and report["recording"]["phase"] == "finalize", result
+                assert report["recording"]["path"] is None
+                if failure:
+                    assert report["error"]["message"] == "primary"
+                    assert report["evidence"][0]["status"] == "succeeded"
+                else:
+                    assert report["steps"][0]["status"] == "succeeded" and report["failedStep"] is None
+        finally:
+            server.action_reply = normal
+            (root / "movie").write_bytes(movie)
+
+    entered, release = threading.Event(), threading.Event()
+    server.hold = ("action", entered, release)
+    (root / "slow-stop").touch()
+    try:
+        with subprocess.Popen([binary, *flow], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as running:
+            assert entered.wait(5)
+            running.send_signal(signal.SIGTERM)
+            stdout, stderr = running.communicate(timeout=10)
+            assert running.returncode == 1 and stdout, (stdout, stderr)
+            report = json.loads(stdout)
+            assert report["steps"][0]["status"] == "uncertain" and b"do not replay" in stderr
+            assert Path(report["recording"]["path"]).read_bytes() == movie
+    finally:
+        release.set()
+        (root / "slow-stop").unlink()
+    entered, release = threading.Event(), threading.Event()
+    server.hold = ("action", entered, release)
+    before = len(server.actions)
+
+    def disconnect():
+        if entered.wait(5):
+            (root / "exit-gate").touch()
+    watcher = threading.Thread(target=disconnect)
+    watcher.start()
+    try:
+        result = cli(*flow, "--step", "press_home")
+        report = json.loads(result.stdout)
+        assert result.returncode == 1 and report["recording"]["phase"] == "record", result
+        assert report["error"]["type"] == "RecordingException", report
+        assert b"do not replay" in result.stderr, result
+        assert Path(report["recording"]["path"]).read_bytes() == movie
+        assert [s["status"] for s in report["steps"]] == ["uncertain", "skipped"]
+        assert report["evidence"][0]["status"] == "succeeded"
+        assert len(server.actions) == before + 1
+    finally:
+        server.hold = None
+        release.set()
+        watcher.join()
+
+
+def check_flow_reads(cli, platform, server, root):
+    scope = ("--bundle-id", "example.app") if platform == "ios" else ()
+    absent = {"result": {"found": False}}
+    full = {"result": {"success": True, "count": 0, "elements": []}}
+    normal = server.action_reply
+    try:
+        for mode in ((), ("--standalone",)):
+            flow = (*mode, "flow", "-p", platform, "--json")
+            before = server.health_checks
+            invalid = cli(*flow, "--step", "press_home", "--step", "wait_for_element --gone",
+                          "--record", "--observe", "hierarchy")
+            assert invalid.returncode == 2 and not invalid.stdout, invalid
+            assert server.health_checks == before
+            server.inspection_replies = [absent, full]
+            server.inspections.clear()
+            trace_path = f"trace-{platform}-{'standalone' if mode else 'daemon'}.jsonl"
+            result = cli(*mode, "--trace-performance", trace_path, "flow", "-p", platform, "--json",
+                         *scope, "--stdin", "--observe", "screenshot", "--observe", "hierarchy",
+                         "--observe", "interactive-elements", "--compact", "--on-failure", "screenshot",
+                         input_data=b"wait_for_element --text Gone --gone\nscreenshot --output 'relative path.png'\n")
+            assert result.returncode == 0, result
+            report = json.loads(result.stdout)
+            assert "recording" not in report and b"pngBase64" not in result.stdout
+            trace = (root / trace_path).read_text()
+            assert "example.app" not in trace and "relative path" not in trace and "Gone" not in trace
+            spans = [json.loads(line) for line in trace.splitlines()]
+            assert spans[-1]["complete"] and spans[-1]["invocationsCompleted"] == 1
+            assert {"operation", "component.init", "http.exchange", "poll", "screenshot.write"} <= {
+                span.get("stage") for span in spans if span.get("operation") == "flow"
+            }, spans
+            assert report["steps"][0]["result"] == {"found": False, "condition": "gone", "satisfied": True}
+            assert server.inspections == [
+                ("ui.findElement", {"text": "Gone"}),
+                ("ui.getInteractiveElements", {"bundleId": "example.app"} if scope else {}),
+            ], server.inspections
+            assert Path(report["steps"][1]["result"]["path"]) == root.resolve() / "relative path.png"
+            png, xml, elements = [r["result"] for r in report["observations"]]
+            assert Path(png["path"]).read_bytes() == b"\x89PNG\r\n\x1a\n"
+            assert Path(xml["path"]).read_text() == server.hierarchy
+            assert Path(xml["path"]).parent == Path(png["path"]).parent
+            assert Path(xml["path"]).parent.parent == root.resolve() / "flow-artifacts"
+            assert elements["format"] == "compact-v1" and report["evidence"][0]["status"] == "skipped"
+            assert server.hierarchy_requests[-1] == ({"bundleId": "example.app"} if scope else {})
+
+            server.action_reply = {"result": {"success": False, "error": "original"}}
+            server.inspection_replies = [{"error": {"code": -32000, "message": "secondary"}}]
+            failed = cli(*flow, "--step", "press_home", "--step", "screenshot",
+                         "--observe", "hierarchy", "--on-failure", "interactive-elements",
+                         "--on-failure", "screenshot")
+            assert failed.returncode == 1, failed
+            report = json.loads(failed.stdout)
+            assert report["error"]["message"] == "original" and report["failedStep"] == "step-1"
+            assert report["observations"][0]["status"] == report["steps"][1]["status"] == "skipped"
+            assert [r["status"] for r in report["evidence"]] == ["failed", "succeeded"]
+            assert report["evidence"][0]["error"]["type"] == "RpcError"
+            entered, release = threading.Event(), threading.Event()
+            server.hold = ("expire_evidence", entered, release)
+            try:
+                expired = cli(*flow, "--step", "press_home", "--evidence-timeout", "300",
+                              "--on-failure", "hierarchy", "--on-failure", "screenshot")
+                report = json.loads(expired.stdout)
+                assert entered.is_set() and report["error"]["message"] == "original", expired
+                assert [r["status"] for r in report["evidence"]] == ["failed", "skipped"], report
+            finally:
+                server.hold = None
+                release.set()
+            server.action_reply = normal
+            failed = cli(*flow, "--step", "screenshot", "--observe", "interactive-elements",
+                         "--observe", "screenshot", "--on-failure", "hierarchy")
+            assert failed.returncode == 1, failed
+            report = json.loads(failed.stdout)
+            assert report["steps"][0]["status"] == "succeeded" and report["failedStep"] is None
+            assert [r["status"] for r in report["observations"]] == ["failed", "skipped"]
+            assert report["evidence"][0]["status"] == "succeeded"
+            text = cli(*mode, "flow", "-p", platform, "--step", "screenshot", "--observe", "hierarchy",
+                       "--on-failure", "screenshot")
+            assert text.returncode == 0 and b"Final hierarchy:" in text.stdout, text
+            assert b"Evidence screenshot:" in text.stdout and Path(os.fsdecode(text.stdout.splitlines()[1])).is_file()
+    finally:
+        server.action_reply = normal
+        server.inspections.clear()
+        server.inspection_replies = [absent]
 
 
 def check_inspection(cli, platform, server):
@@ -547,6 +747,7 @@ esac
 echo "$*" >> commands
 case "$*" in
     "simctl list devices available --json") echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18":[{"state":"Shutdown","udid":"other","name":"Phone"}],"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"state":"Booted","udid":"fixture","name":"Phone","deviceTypeIdentifier":"fixture.Phone"}]}}' ;;
+    "simctl io fixture recordVideo --codec=h264 "*) exec /usr/bin/python3 recorder.py "$6" ;;
     "simctl listapps fixture") echo '{"dev.demo" = { };}' ;;
     "simctl get_app_container fixture dev.demo") echo /Apps/demo ;;
     "simctl launch fixture dev.demo") echo 'dev.demo: 123' ;;
@@ -688,8 +889,10 @@ esac
         for platform, backend in (("android", android), ("ios", ios)):
             check_element_actions(cli, platform, backend)
             check_element_cancellation(binary, env, root, platform, backend)
+            check_flow_reads(cli, platform, backend, root)
             check_inspection(cli, platform, backend)
             check_wait_cancellation(binary, env, root, platform, backend)
+        check_recording(cli, root, ios, binary, env)
         timeout_env = dict(env, VISIONTEST_DAEMON_DIR=str(root / "timeout-daemon"))
 
         def timeout_cli(*args):
@@ -927,6 +1130,8 @@ esac
         assert b"fenced" in cli("press_back", "-p", "android").stderr
         for name in ("start_automation_server", "install_automation_server", "stop_automation_server"):
             assert b"fenced" in cli(name, "-p", "android").stderr
+        read_only = cli("flow", "-p", "android", "--step", "screenshot", "--json")
+        assert read_only.returncode == 0 and json.loads(read_only.stdout)["success"], read_only
         assert b"fenced" in cli("launch_app", "-p", "android", "dev.demo").stderr
         assert cli("automation_server_status", "-p", "android").returncode == 0
         assert android.actions[before:] == [("device.pressBack", {})]

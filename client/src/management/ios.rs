@@ -215,9 +215,11 @@ fn launch(
         let mut command = ctx.command("xcodebuild")?;
         configure(&mut command, path, prebuilt, udid);
         ctx.check()?;
-        let child = command
-            .spawn()
-            .map_err(|error| failure(format!("Unable to launch xcodebuild: {error}")))?;
+        let child = ctx.timed(crate::trace::Stage::ProcessLaunch, || {
+            command
+                .spawn()
+                .map_err(|error| failure(format!("Unable to launch xcodebuild: {error}")))
+        })?;
         let child = owned.insert(Startup {
             process: child,
             confirmed: false,
@@ -341,6 +343,7 @@ mod tests {
             target: Some("A"),
             deadline: Instant::now() + Duration::from_secs(10),
             cancelled: &CANCELLED,
+            trace: None,
             fenced: false,
             warn: &|_| {},
             can_send: &|| true,

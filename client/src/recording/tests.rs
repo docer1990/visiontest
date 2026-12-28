@@ -191,7 +191,11 @@ impl Fixture {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(self.0.join("movie"), movie(b"vide", 5, 28)).unwrap();
     }
-    fn start(&self, platform: Platform, target: Option<&str>) -> Result<Session, (u8, String)> {
+    fn start(
+        &self,
+        platform: Platform,
+        target: Option<&str>,
+    ) -> Result<Session, super::StartFailure> {
         let env = BTreeMap::from([
             ("PATH".into(), self.0.display().to_string()),
             ("TARGET".into(), target.unwrap_or("picked").into()),
@@ -295,11 +299,11 @@ fn ios_rejects_nonmatching_readiness_and_missing_devices() {
             .start(Platform::Ios, Some("silent"))
             .err()
             .unwrap()
-            .0,
+            .code,
         1
     );
     fixture.tool("xcrun", r#"print('{"devices":{}}')"#);
-    assert_eq!(fixture.start(Platform::Ios, None).err().unwrap().0, 4);
+    assert_eq!(fixture.start(Platform::Ios, None).err().unwrap().code, 4);
     fixture.tool(
         "xcrun",
         r#"print('{"devices":{"runtime.iOS-27":[{"state":"Shutdown","udid":"off"}]}}')"#,
@@ -309,7 +313,7 @@ fn ios_rejects_nonmatching_readiness_and_missing_devices() {
             .start(Platform::Ios, None)
             .err()
             .unwrap()
-            .1
+            .message
             .contains("not booted")
     );
 }
@@ -444,16 +448,14 @@ fn android_verifies_remote_owner_before_stop_and_transfers_only_after_completion
 }
 
 #[test]
-fn android_failed_start_waits_for_completion_before_removing_remote_video() {
+fn android_failed_start_preserves_failure_during_cancelled_cleanup() {
     let fixture = Fixture::new();
     fixture.tool("adb", ANDROID);
     fs::write(fixture.0.join("head"), header()).unwrap();
-    let error = fixture
-        .start(Platform::Android, Some("finalizing"))
-        .err()
-        .unwrap();
+    let error = cancel_during_startup(&fixture, Platform::Android, "finalizing", "publish");
+    assert_eq!(error.stop, None);
     assert!(
-        error.1.contains("Android recorder is not running"),
+        error.message.contains("Android recorder is not running"),
         "{error:?}"
     );
     assert!(fixture.0.join("done").is_file());
@@ -494,6 +496,41 @@ fn android_transfer_failure_retains_the_remote_video_for_recovery() {
     );
 }
 
+fn cancel_during_startup(
+    fixture: &Fixture,
+    platform: Platform,
+    target: &str,
+    marker: &str,
+) -> super::StartFailure {
+    let env = BTreeMap::from([
+        ("PATH".into(), fixture.0.display().to_string()),
+        ("TARGET".into(), target.into()),
+    ]);
+    let cancelled = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !fixture.0.join(marker).exists() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let result = Session::start(
+            platform,
+            &fixture.0,
+            &fixture.0.join("artifacts"),
+            &env,
+            Some(target),
+            Duration::from_secs(50),
+            deadline,
+            &cancelled,
+            None,
+        );
+        result.err().unwrap()
+    })
+}
+
 #[test]
 fn cancellation_during_readiness_reaps_the_recorder_and_removes_temporary_files() {
     let fixture = Fixture::new();
@@ -502,38 +539,50 @@ fn cancellation_during_readiness_reaps_the_recorder_and_removes_temporary_files(
         "",
     );
     fixture.tool("xcrun", &gated);
-    let env = BTreeMap::from([
-        ("PATH".into(), fixture.0.display().to_string()),
-        ("TARGET".into(), "gated".into()),
-    ]);
-    let cancelled = AtomicBool::new(false);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while !fixture.0.join("started").exists() {
-                assert!(Instant::now() < deadline);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            cancelled.store(true, std::sync::atomic::Ordering::Release);
-        });
-        let result = Session::start(
-            Platform::Ios,
-            &fixture.0,
-            &fixture.0.join("artifacts"),
-            &env,
-            Some("gated"),
-            Duration::from_secs(50),
-            deadline,
-            &cancelled,
-            None,
-        );
-        assert!(result.err().unwrap().1.contains("cancelled"));
-    });
+    let error = cancel_during_startup(&fixture, Platform::Ios, "gated", "started");
+    assert_eq!(error.message, "Recording cancelled");
+    assert_eq!(error.stop, Some(super::OperationStop::Cancelled));
     assert!(fixture.0.join("interrupted").exists());
     assert_eq!(
         fs::read_dir(fixture.0.join("artifacts")).unwrap().count(),
         0
     );
+}
+
+#[test]
+fn cancellation_during_recorder_capability_probe_survives_error_context() {
+    let fixture = Fixture::new();
+    fixture.tool(
+        "adb",
+        "import pathlib,time\npathlib.Path('started').touch()\ntime.sleep(10)",
+    );
+    let error = cancel_during_startup(&fixture, Platform::Android, "gated", "started");
+    assert_eq!(
+        error.message,
+        "Unable to inspect Android recorder capabilities: Inventory command cancelled"
+    );
+    assert_eq!(error.stop, Some(super::OperationStop::Cancelled));
+}
+
+#[test]
+fn timeout_during_recorder_discovery_retains_the_inventory_deadline() {
+    let fixture = Fixture::new();
+    fixture.tool("xcrun", "import time\ntime.sleep(10)");
+    let env = BTreeMap::from([("PATH".into(), fixture.0.display().to_string())]);
+    let result = Session::start(
+        Platform::Ios,
+        &fixture.0,
+        &fixture.0.join("artifacts"),
+        &env,
+        None,
+        Duration::from_secs(50),
+        Instant::now() + Duration::from_millis(250),
+        &AtomicBool::new(false),
+        None,
+    );
+    let error = result.err().unwrap();
+    assert_eq!(error.message, "Inventory command deadline exceeded");
+    assert_eq!(error.stop, Some(super::OperationStop::Timeout));
 }
 
 #[test]
@@ -552,7 +601,9 @@ fn expired_startup_budget_runs_no_device_commands() {
         &AtomicBool::new(false),
         None,
     );
-    assert!(result.err().unwrap().1.contains("deadline"));
+    let error = result.err().unwrap();
+    assert_eq!(error.message, "Recording deadline exceeded");
+    assert_eq!(error.stop, Some(super::OperationStop::Timeout));
     assert!(!fixture.0.join("discovered").exists());
     assert!(!fixture.0.join("artifacts").exists());
 }

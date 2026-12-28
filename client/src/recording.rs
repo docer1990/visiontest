@@ -4,6 +4,8 @@ mod process;
 #[cfg(test)]
 mod tests;
 
+use crate::host_operations::OperationStop;
+use crate::host_process::InventoryStop;
 use crate::management::devices::select_simulator;
 use crate::read_operations::Platform;
 use crate::trace::{Span, Stage, trace_result};
@@ -21,6 +23,20 @@ const FINALIZATION: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(5);
 static FINALIZING: AtomicBool = AtomicBool::new(false);
 
+#[derive(Debug)]
+struct RecordingStop(OperationStop);
+
+impl std::fmt::Display for RecordingStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            OperationStop::Cancelled => "Recording cancelled",
+            OperationStop::Timeout => "Recording deadline exceeded",
+        })
+    }
+}
+
+impl std::error::Error for RecordingStop {}
+
 #[derive(Clone, Copy)]
 struct Limit<'a> {
     deadline: Instant,
@@ -31,11 +47,11 @@ impl Limit<'_> {
     fn check(self) -> Result<()> {
         ensure!(
             !self.cancelled.load(Ordering::Acquire),
-            "Recording cancelled"
+            RecordingStop(OperationStop::Cancelled)
         );
         ensure!(
             Instant::now() < self.deadline,
-            "Recording deadline exceeded"
+            RecordingStop(OperationStop::Timeout)
         );
         Ok(())
     }
@@ -93,6 +109,13 @@ impl Drop for Temporary {
     }
 }
 
+#[derive(Debug)]
+pub struct StartFailure {
+    pub code: u8,
+    pub message: String,
+    pub stop: Option<OperationStop>,
+}
+
 pub struct Session {
     recorder: Recorder,
     remote: Option<android::Remote>,
@@ -113,7 +136,7 @@ impl Session {
         deadline: Instant,
         cancelled: &AtomicBool,
         trace: Option<&Span>,
-    ) -> Result<Self, (u8, String)> {
+    ) -> Result<Self, StartFailure> {
         let limit = Limit {
             deadline: deadline.min(Instant::now() + Duration::from_secs(10)),
             cancelled,
@@ -180,7 +203,15 @@ impl Session {
             limit.check()?;
             Ok(session)
         })();
-        result.map_err(|err| (code, format!("{err:#}")))
+        result.map_err(|err| StartFailure {
+            code,
+            message: format!("{err:#}"),
+            stop: match err.downcast_ref::<InventoryStop>() {
+                Some(InventoryStop::Cancelled) => Some(OperationStop::Cancelled),
+                Some(InventoryStop::Timeout) => Some(OperationStop::Timeout),
+                None => err.downcast_ref::<RecordingStop>().map(|stop| stop.0),
+            },
+        })
     }
 
     pub fn check(&mut self) -> Result<(), String> {

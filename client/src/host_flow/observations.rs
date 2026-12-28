@@ -21,7 +21,10 @@ pub(super) fn read(
         cancelled,
         can_send,
     )
-    .map_err(|error| Failure::new(error.code, error.kind, error.message))?;
+    .map_err(|error| Failure {
+        stop: error.probe_stop,
+        ..Failure::new(error.code, error.kind, error.message)
+    })?;
     let unsatisfied = matches!(command, HostCommand::Inspection(inspection) if inspection.is_wait())
         && result["satisfied"] == false;
     let (kind, message) = if result["error"].is_object() {

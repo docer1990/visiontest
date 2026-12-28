@@ -419,7 +419,72 @@ def check_flow_reads(cli, platform, server, root):
         server.inspection_replies = [absent]
 
 
-def check_inspection(cli, platform, server):
+def check_cli_trace(path, outcome, *stages):
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    path.unlink()
+    assert records[-1].get("complete") is True, records[-1]
+    for stage in (*stages, "operation", "invocation"):
+        event, = (r for r in records if r.get("stage") == stage)
+        assert event["outcome"] == outcome, event
+        if outcome != "thrown":
+            assert "errorCategory" not in event, event
+    return records
+
+
+def check_cancelled_evidence(cli, binary, env, root, server):
+    trace = root / "cancelled-evidence.jsonl"
+    entered, release = threading.Event(), threading.Event()
+    normal = server.action_reply
+    server.action_reply = {"result": {"success": False, "error": "original"}}
+    server.hold = ("expire_evidence", entered, release)
+    with subprocess.Popen(
+        [binary, "--trace-performance", trace, "flow", "-p", "ios", "--step", "press_home",
+         "--on-failure", "hierarchy", "--evidence-timeout", "15000"],
+        env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as client:
+        try:
+            assert entered.wait(timeout=5), "failure evidence did not start"
+            client.kill()
+            client.wait(timeout=5)
+            deadline = time.monotonic() + 5
+            while json.loads(cli("daemon", "status", "--json").stdout)["active"]:
+                assert time.monotonic() < deadline, "daemon did not cancel evidence"
+                time.sleep(0.05)
+            records = check_cli_trace(trace, "thrown")
+            assert any(r.get("stage") == "http.exchange" and r["outcome"] == "cancelled"
+                       for r in records), records
+        finally:
+            server.action_reply = normal
+            server.hold = None
+            release.set()
+            if client.poll() is None:
+                client.kill()
+
+
+def check_cli_http_cancellation(binary, env, root, server):
+    trace = root / "cancelled.jsonl"
+    entered, release = threading.Event(), threading.Event()
+    before = len(server.actions)
+    server.hold = ("action", entered, release)
+    with subprocess.Popen(
+        [binary, "--standalone", "--trace-performance", trace, "press_home", "-p", "android"],
+        env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as client:
+        try:
+            assert entered.wait(timeout=5), "action was not dispatched"
+            client.send_signal(signal.SIGTERM)
+            output, error = client.communicate(timeout=5)
+            assert client.returncode == 1 and not output and b"do not replay" in error, error
+            assert len(server.actions) == before + 1
+            check_cli_trace(trace, "cancelled", "http.exchange")
+        finally:
+            server.hold = None
+            release.set()
+            if client.poll() is None:
+                client.kill()
+
+
+def check_inspection(cli, platform, server, root):
     ios = platform == "ios"
     scope = {"bundleId": "example.app"} if ios else {}
     options = ("-p", platform) + (("--bundle-id", "example.app") if ios else ())
@@ -501,13 +566,16 @@ def check_inspection(cli, platform, server):
             assert result.returncode == 0 and json.loads(result.stdout) == {
                 "found": False, "condition": "gone", "satisfied": True,
             }, result
+        trace = root / "wait.jsonl"
         with expect_inspection(server, find, selector, error):
-            result = cli(*wait, "--gone")
+            result = cli("--trace-performance", trace, *wait, "--gone")
             assert result.returncode == 1 and not result.stdout and b"Lookup failed" in result.stderr, result
+            check_cli_trace(trace, "thrown", "poll")
         with expect_inspection(server, find, selector, absent):
-            result = cli(*wait, "--timeout", "300")
+            result = cli("--trace-performance", trace, *wait, "--timeout", "300")
             assert result.returncode == 1 and not result.stdout, result
             assert b"not found" in result.stderr and b"waited up to 300ms" in result.stderr, result
+            check_cli_trace(trace, "timeout", "poll")
 
     with expect_inspection(server, find, selector, present):
         assert json.loads(mcp("find_element", selector)) == raw
@@ -549,7 +617,30 @@ def check_wait_cancellation(binary, env, root, platform, server):
                 client.kill()
 
 
-def check_step_timeouts(cli, ios):
+def check_flow_probe_timeout(cli, ios, root, step, mode, diagnostic):
+    entered, release = threading.Event(), threading.Event()
+    ios.hold = ("health", entered, release)
+    trace = root / "probe-timeout.jsonl"
+    before = len(ios.actions)
+    try:
+        result = cli(*mode, "--trace-performance", trace, "flow", "-p", "ios", "--json",
+                     "--step-timeout", "15000", "--step", step)
+        assert entered.is_set() and result.returncode == 3, result
+        report = json.loads(result.stdout)
+        assert report["error"] == {"type": "CliExit", "message": diagnostic}, report
+        assert result.stderr.decode().strip() == diagnostic, result
+        assert report["steps"][0]["certainty"] == "confirmed" and len(ios.actions) == before
+        check_cli_trace(trace, "timeout", "health")
+    finally:
+        ios.hold = None
+        release.set()
+
+
+def check_step_timeouts(cli, ios, root):
+    check_flow_probe_timeout(cli, ios, root, "press_home", (),
+                             "Automation server is not running. Run 'start_automation_server' first.")
+    check_flow_probe_timeout(cli, ios, root, "screenshot", ("--standalone",),
+                             "iOS automation server is not running. Use 'ios_start_automation_server' first.")
     flow = ("flow", "-p", "ios", "--json", "--step-timeout", "500",
             "--step", "press_home", "--step", "tap_by_coordinates 100 200")
     before = len(ios.actions)
@@ -557,8 +648,10 @@ def check_step_timeouts(cli, ios):
         entered, release = threading.Event(), threading.Event()
         ios.hold = (phase, entered, release)
         try:
-            result = cli(*flow)
+            trace = root / "step-timeout.jsonl"
+            result = cli("--trace-performance", trace, *flow)
             assert entered.is_set() and result.returncode == 1, (phase, result)
+            check_cli_trace(trace, "timeout")
             report = json.loads(result.stdout)
             assert report["error"]["type"] == "TimeoutException", report
             assert [(step["status"], step["certainty"]) for step in report["steps"]] == [
@@ -956,8 +1049,10 @@ esac
             check_element_actions(cli, platform, backend)
             check_element_cancellation(binary, env, root, platform, backend)
             check_flow_reads(cli, platform, backend, root)
-            check_inspection(cli, platform, backend)
+            check_inspection(cli, platform, backend, root)
             check_wait_cancellation(binary, env, root, platform, backend)
+        check_cli_http_cancellation(binary, env, root, android)
+        check_cancelled_evidence(cli, binary, env, root, ios)
         check_recording(cli, root, ios, binary, env)
         timeout_env = dict(env, VISIONTEST_DAEMON_DIR=str(root / "timeout-daemon"))
 
@@ -965,7 +1060,7 @@ esac
             return cli(*args, environment=timeout_env)
 
         try:
-            check_step_timeouts(timeout_cli, ios)
+            check_step_timeouts(timeout_cli, ios, root)
         finally:
             timeout_cli("daemon", "stop")
         actions = [

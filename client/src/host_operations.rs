@@ -15,10 +15,34 @@ use crate::trace::trace_result;
 #[derive(Debug)]
 pub struct OperationFailure {
     pub code: u8,
+    pub stop: Option<OperationStop>,
     pub http_status: Option<u16>,
     pub message: String,
     pub uncertain: bool,
     pub received_reply: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationStop {
+    Timeout,
+    Cancelled,
+}
+
+impl OperationStop {
+    fn from_http(error: &HttpError) -> Option<Self> {
+        match error {
+            HttpError::Deadline { .. } => Some(Self::Timeout),
+            HttpError::Cancelled { .. } => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    fn failure(self, message: String) -> OperationFailure {
+        OperationFailure {
+            stop: Some(self),
+            ..failure(message)
+        }
+    }
 }
 
 pub struct RpcSession<'a> {
@@ -57,24 +81,23 @@ pub fn execute_operation_if(
     })
 }
 
-fn check_health(
+pub fn check_health(
     platform: Platform,
     http: &HostHttp,
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> Result<(), OperationFailure> {
-    let healthy = http
-        .health(
-            deadline.min(Instant::now() + Duration::from_secs(5)),
-            cancelled,
-        )
-        .unwrap_or(false);
+    let healthy = http.health(
+        deadline.min(Instant::now() + Duration::from_secs(5)),
+        cancelled,
+    );
     if cancelled.load(Ordering::Relaxed) {
-        return Err(failure("Request cancelled".into()));
+        return Err(OperationStop::Cancelled.failure("Request cancelled".into()));
     }
-    if !healthy {
+    if !matches!(healthy, Ok(true)) {
         return Err(OperationFailure {
             code: 3,
+            stop: healthy.as_ref().err().and_then(OperationStop::from_http),
             http_status: None,
             received_reply: false,
             uncertain: false,
@@ -96,6 +119,7 @@ fn failure(message: String) -> OperationFailure {
     OperationFailure {
         code: 1,
         message,
+        stop: None,
         http_status: None,
         received_reply: false,
         uncertain: false,
@@ -106,6 +130,7 @@ fn http_failure(error: HttpError, action: bool) -> OperationFailure {
     let uncertain = action && error.possibly_dispatched();
     OperationFailure {
         code: 1,
+        stop: OperationStop::from_http(&error),
         http_status: match &error {
             HttpError::Status { code, .. } => Some(*code),
             _ => None,
@@ -160,10 +185,12 @@ fn execute_healthy(
             Err(PollError::Timeout(message)) if mcp => Ok(format!(
                 "Operation timed out: {message} [Code: ERR_TIMEOUT]"
             )),
-            Err(PollError::Timeout(message)) => Err(failure(message)),
+            Err(PollError::Timeout(message)) => Err(OperationStop::Timeout.failure(message)),
             Err(PollError::Protocol(error)) => protocol_failure(mcp, error),
             Err(PollError::Http(error)) => Err(http_failure(error, false)),
-            Err(PollError::Cancelled) => Err(failure("Request cancelled".into())),
+            Err(PollError::Cancelled) => {
+                Err(OperationStop::Cancelled.failure("Request cancelled".into()))
+            }
         };
     }
     let action = command.is_action();
@@ -402,6 +429,47 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn stopping_a_probe_preserves_the_cli_code_and_the_reason() {
+        let http = HostHttp::for_platform(Platform::Android).unwrap();
+        for (cancelled, code, stop) in [
+            (true, 1, OperationStop::Cancelled),
+            (false, 3, OperationStop::Timeout),
+        ] {
+            let error = check_health(
+                Platform::Android,
+                &http,
+                Instant::now(),
+                &AtomicBool::new(cancelled),
+            )
+            .unwrap_err();
+            assert_eq!((error.code, error.stop), (code, Some(stop)));
+        }
+    }
+
+    #[test]
+    fn rpc_deadlines_preserve_action_uncertainty_and_ignore_error_prose() {
+        for possibly_dispatched in [false, true] {
+            let error = http_failure(
+                HttpError::Deadline {
+                    possibly_dispatched,
+                },
+                true,
+            );
+            assert_eq!(error.stop, Some(OperationStop::Timeout));
+            assert_eq!(error.uncertain, possibly_dispatched);
+        }
+        let status = http_failure(
+            HttpError::Status {
+                code: 504,
+                body: b"timeout: request cancelled".to_vec(),
+            },
+            false,
+        );
+        assert_eq!(status.stop, None);
+        assert_eq!(status.http_status, Some(504));
+    }
+
+    #[test]
     fn trace_keeps_handled_screenshot_failures_as_returned_cli_results() {
         for (stage, response, message) in [
             ("screenshot.parse", json!({}), "response missing 'result'"),
@@ -618,7 +686,7 @@ mod tests {
                 Ok(br#"{"result":{"found":false}}"#.to_vec())
             },
         );
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().stop, Some(OperationStop::Timeout));
     }
 
     #[test]
@@ -672,7 +740,9 @@ mod tests {
                     Ok(br#"{"result":{"found":true}}"#.to_vec())
                 },
             );
-            assert!(result.unwrap_err().message.contains("cancelled"));
+            let error = result.unwrap_err();
+            assert_eq!(error.stop, Some(OperationStop::Cancelled));
+            assert!(error.message.contains("cancelled"));
             assert_eq!(polls, 1);
             assert!(start.elapsed() < Duration::from_millis(450));
         });

@@ -64,6 +64,7 @@ fn failure(message: impl Into<String>) -> OperationFailure {
         message: message.into(),
         uncertain: false,
         received_reply: false,
+        stop: None,
         http_status: None,
     }
 }

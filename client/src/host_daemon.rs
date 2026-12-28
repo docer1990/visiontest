@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use visiontest::host_operations::OperationStop;
 use visiontest::trace::{DIAGNOSTIC, Session, Span};
 
 const POLL: Duration = Duration::from_millis(25);
@@ -72,9 +73,9 @@ impl Request {
         )
     }
 
-    fn finish_trace(&self, code: u8, stderr: &mut String) {
+    fn finish_trace(&self, code: u8, stop: Option<OperationStop>, stderr: &mut String) {
         if let Some(span) = &self.trace {
-            span.finish(code);
+            host_dispatch::finish_span(span, code, stop);
         }
         if self.trace_failed
             || self
@@ -384,15 +385,12 @@ impl Host<'_> {
         };
         if !admitted {
             let mut message = "Daemon busy; request was not executed".to_owned();
-            request.finish_trace(1, &mut message);
+            request.finish_trace(1, None, &mut message);
             return respond(connection, request.id(), 1, "", &message, false);
         }
         if let Ok(Some(job)) = self.wait_for_control(&request, queue_deadline) {
             let (code, stdout, mut stderr) = job.expired(&request.cancelled).streams;
-            if let Some(span) = &request.trace {
-                span.timeout();
-            }
-            request.finish_trace(code, &mut stderr);
+            request.finish_trace(code, Some(OperationStop::Timeout), &mut stderr);
             return respond(connection, request.id(), code, &stdout, &stderr, false);
         }
         // Losing the control socket cancels any in-flight operation.
@@ -471,26 +469,19 @@ impl Host<'_> {
         let connection = Connection::new(request.socket.try_clone()?, &request.cancelled)?;
         if Instant::now() >= job.queue_deadline(request.accepted + QUEUE_AGE) {
             let (code, stdout, mut stderr) = job.expired(&request.cancelled).streams;
-            if let Some(span) = &request.trace {
-                span.timeout();
-            }
-            request.finish_trace(code, &mut stderr);
+            request.finish_trace(code, Some(OperationStop::Timeout), &mut stderr);
             return respond(&connection, request.id(), code, &stdout, &stderr, false);
         }
         let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             execute(job, request, &self.fences)
         }))
         .unwrap_or_else(|_| ExecutionOutput {
+            stop: None,
             streams: (1, String::new(), "Daemon execution failed".into()),
             received_reply: false,
         });
         let (code, stdout, mut stderr) = output.streams;
-        if request.cancelled.load(Ordering::Acquire)
-            && let Some(span) = &request.trace
-        {
-            span.cancelled();
-        }
-        request.finish_trace(code, &mut stderr);
+        request.finish_trace(code, output.stop, &mut stderr);
         respond(
             &connection,
             request.id(),
@@ -666,6 +657,7 @@ mod tests {
     fn confirmed_tap_failure_reaches_completion_frame() -> Result<()> {
         let output = ExecutionOutput::from(visiontest::host_operations::OperationFailure {
             code: 1,
+            stop: None,
             http_status: None,
             message: "Element tap failed: blocked".into(),
             uncertain: false,
@@ -748,6 +740,7 @@ mod tests {
             operation: "get_device_info",
             platform: None,
             span: None,
+            stop: None,
             failed: false,
         };
         trace.forward(&mut message);
@@ -957,6 +950,7 @@ mod tests {
             let result = host.execute(&pending, job, &|_, _, _| {
                 dispatched.store(true, Ordering::Relaxed);
                 ExecutionOutput {
+                    stop: None,
                     streams: (0, String::new(), String::new()),
                     received_reply: false,
                 }
@@ -982,6 +976,7 @@ mod tests {
             }
             cancelled.send(flag.load(Ordering::Relaxed)).unwrap();
             ExecutionOutput {
+                stop: None,
                 streams: (0, String::new(), String::new()),
                 received_reply: false,
             }

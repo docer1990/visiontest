@@ -90,7 +90,10 @@ impl Flow {
                 http.trace(),
             )
             .map(|session| (http, session))
-            .map_err(|(code, message)| Failure::new(code, "RecordingException", message))
+            .map_err(|error| Failure {
+                stop: error.stop,
+                ..Failure::new(error.code, "RecordingException", error.message)
+            })
         });
         let (http, session) = match session {
             Ok(pair) => pair,

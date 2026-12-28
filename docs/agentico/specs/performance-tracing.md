@@ -92,6 +92,11 @@ the enclosing span can still return normally. Sink failures cannot change an
 operation return value or replace its throwable. Coroutine cancellation remains
 effective if a sink cancels the active job.
 
+When a wait or HTTP request stops a Rust CLI command, both `operation` and
+`invocation` retain the timeout or cancellation in standalone and daemon mode.
+For flows, the primary failure determines the stop reason. Exit codes, diagnostic
+text and action certainty remain independent of trace classification.
+
 `operationOutcome` is independently `success`, `failure`, or `unknown`, defaulting
 to `unknown`. Only an authoritative result boundary sets it, on the active span.
 A normal return, element absence (`found: false`), malformed result, or lack of an

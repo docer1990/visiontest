@@ -12,6 +12,7 @@ use uuid::Uuid;
 pub struct FlowReadFailure {
     pub kind: &'static str,
     pub code: u8,
+    pub probe_stop: Option<OperationStop>,
     pub message: String,
 }
 
@@ -20,6 +21,7 @@ impl FlowReadFailure {
         Self {
             kind,
             code: 1,
+            probe_stop: None,
             message: message.into(),
         }
     }
@@ -82,6 +84,7 @@ pub fn flow_read(
     readiness.map_err(|error| FlowReadFailure {
         kind: "CliExit",
         code: error.code,
+        probe_stop: error.stop,
         message: error.message,
     })?;
     let request = command.request();

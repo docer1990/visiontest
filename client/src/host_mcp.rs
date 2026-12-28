@@ -2351,7 +2351,7 @@ mod tests {
             ),
             |_, _| {
                 calls += 1;
-                Err(OperationFailure { code: 3, http_status: None, received_reply: false, uncertain: false, message: "iOS automation server is not running. Use 'ios_start_automation_server' first.".into() })
+                Err(OperationFailure { code: 3, stop: None, http_status: None, received_reply: false, uncertain: false, message: "iOS automation server is not running. Use 'ios_start_automation_server' first.".into() })
             },
         );
         assert_eq!(calls, 1);
@@ -2760,6 +2760,7 @@ mod tests {
                     }
                     return Err(OperationFailure {
                         code: 1,
+                        stop: None,
                         http_status: None,
                         received_reply: false,
                         uncertain: true,

@@ -71,6 +71,11 @@ jq -r 'select(.stage != null) | [.invocationSequence, .operation, .stage, (.dura
 remain unknown. A normal return, absent element, English result text, or successful
 child span does not establish the enclosing operation's success.
 
+When a wait or HTTP request stops an experimental Rust CLI command, look for
+`timeout` or `cancelled` on both `operation` and `invocation`. A timeout after
+dispatch can still leave the action outcome unknown. Check the CLI diagnostic
+before deciding whether to retry.
+
 Timings use the JVM monotonic clock. Divide nanoseconds by 1,000,000 for
 milliseconds. Durations are inclusive and may overlap; adding parent and child
 durations double counts work. Self time requires subtracting the union of child

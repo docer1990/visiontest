@@ -6,15 +6,24 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use visiontest::host_cli::{HostCommand, parse_command};
-use visiontest::host_operations::{OperationFailure, execute_operation_if};
+use visiontest::host_operations::{OperationFailure, OperationStop, execute_operation_if};
 use visiontest::host_process::run_inventory;
 use visiontest::management::{self, Mode, Operation};
 use visiontest::read_operations::Platform;
 use visiontest::target_admission::{AdmissionError, admit_target_for};
-use visiontest::trace::{Stage, trace_result};
+use visiontest::trace::{Span, Stage, trace_result};
+
+pub fn finish_span(span: &Span, code: u8, stop: Option<OperationStop>) {
+    match stop {
+        Some(OperationStop::Timeout) => span.timeout(),
+        Some(OperationStop::Cancelled) => span.cancelled(),
+        None => span.finish(code),
+    }
+}
 
 pub struct ExecutionOutput {
     pub streams: (u8, String, String),
+    pub stop: Option<OperationStop>,
     pub received_reply: bool,
 }
 
@@ -42,6 +51,7 @@ impl Job {
         let message = "Daemon queue wait expired before execution";
         match self.prepared {
             Prepared::Command(_) => ExecutionOutput {
+                stop: Some(OperationStop::Timeout),
                 streams: (1, String::new(), message.into()),
                 received_reply: false,
             },
@@ -51,6 +61,7 @@ impl Job {
                 |_| {
                     Err(OperationFailure {
                         code: 1,
+                        stop: Some(OperationStop::Timeout),
                         http_status: None,
                         received_reply: false,
                         uncertain: false,
@@ -72,6 +83,7 @@ pub fn prepare(
 ) -> Result<Job, OperationFailure> {
     let invalid = || OperationFailure {
         code: 1,
+        stop: None,
         http_status: None,
         received_reply: false,
         uncertain: false,
@@ -105,6 +117,7 @@ pub fn prepare(
         let usage = |error: anyhow::Error| OperationFailure {
             code: host_flow::preflight_code(&error),
             message: format!("{error:#}"),
+            stop: None,
             http_status: None,
             received_reply: false,
             uncertain: false,
@@ -118,6 +131,7 @@ pub fn prepare(
         Prepared::Command(parse_command(&args).map_err(|error| OperationFailure {
             code: error.code,
             message: error.message,
+            stop: None,
             http_status: None,
             received_reply: false,
             uncertain: false,
@@ -132,7 +146,13 @@ pub fn prepare(
 }
 
 pub fn execute(job: Job, request: &Request, fences: &Fences) -> ExecutionOutput {
-    with_warnings(|warn| dispatch(job, request, fences, warn))
+    let command = matches!(job.prepared, Prepared::Command(_));
+    let mut output = with_warnings(|warn| dispatch(job, request, fences, warn));
+    // A disconnect during evidence or recording cleanup cannot replace a flow's primary failure.
+    if command && output.stop.is_none() && request.cancelled.load(Ordering::Acquire) {
+        output.stop = Some(OperationStop::Cancelled);
+    }
+    output
 }
 
 fn with_warnings(
@@ -154,16 +174,31 @@ fn finish_admission(
     request: &Request,
     accepted: impl FnOnce(&Option<String>),
     cleanup: impl FnOnce(),
-) -> Result<Option<String>, AdmissionError> {
+) -> Result<Option<String>, OperationFailure> {
+    let failure = |error: AdmissionError, stop| OperationFailure {
+        code: error.exit_code(),
+        stop,
+        http_status: None,
+        received_reply: false,
+        uncertain: false,
+        message: error.to_string(),
+    };
     if !request.can_send() {
-        return Err(AdmissionError::Rejected("Request cancelled".into()));
+        return Err(failure(
+            AdmissionError::Rejected("Request cancelled".into()),
+            Some(OperationStop::Cancelled),
+        ));
     }
-    admission.inspect(accepted).inspect_err(|_| cleanup())
+    admission.inspect(accepted).map_err(|error| {
+        cleanup();
+        failure(error, None)
+    })
 }
 
 impl From<OperationFailure> for ExecutionOutput {
     fn from(error: OperationFailure) -> Self {
         Self {
+            stop: error.stop,
             streams: (error.code, String::new(), error.message),
             received_reply: error.received_reply,
         }
@@ -195,7 +230,7 @@ fn dispatch(
         if mutation && fence.load(Ordering::Acquire) {
             return Err(OperationFailure {
                 message: "Platform fenced after an uncertain action. Restart the native backend and daemon before further actions.".into(),
-                code: 1, http_status: None, received_reply: false, uncertain: false,
+                code: 1, stop: None, http_status: None, received_reply: false, uncertain: false,
             });
         }
         let admission = if diagnostics {
@@ -256,13 +291,6 @@ fn dispatch(
             },
             management::cleanup,
         )
-        .map_err(|error| OperationFailure {
-            code: error.exit_code(),
-            http_status: None,
-            received_reply: false,
-            uncertain: false,
-            message: error.to_string(),
-        })
     };
     Ok(match prepared {
         Prepared::Flow(flow, deadline) => flow.run(
@@ -297,6 +325,7 @@ fn dispatch(
                 }
             })?;
             ExecutionOutput {
+                stop: None,
                 streams: command_output(stdout, mutation, crate::protocol::OUTPUT),
                 received_reply: mutation,
             }
@@ -371,7 +400,10 @@ pub fn run_operation(
         error
     });
     if let Some(span) = operation {
-        span.finish(result.as_ref().err().map_or(0, |e| e.code));
+        match &result {
+            Ok(_) => span.finish(0),
+            Err(error) => finish_span(&span, error.code, error.stop),
+        }
     }
     result
 }
@@ -391,6 +423,37 @@ fn command_output(stdout: String, action: bool, limit: usize) -> (u8, String, St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn flow_admission_preserves_cancellation_for_pending_eof_and_cancelled_requests() {
+        for pending_eof in [true, false] {
+            let (request, client) = Request::test_pair();
+            let job = prepare(
+                &serde_json::json!({
+                    "arguments": ["flow", "-p", "android", "--step", "press_home", "--json"],
+                    "cwd": "/",
+                    "environment": {"ANDROID_ADB_SERVER_PORT": "invalid"}
+                }),
+                &|| false,
+                &mut || unreachable!(),
+            )
+            .unwrap();
+            if pending_eof {
+                drop(client);
+                assert!(!request.cancelled.load(Ordering::Acquire));
+            } else {
+                request.cancelled.store(true, Ordering::Release);
+            }
+            let output = execute(job, &request, &Fences::default());
+            let (code, stdout, stderr) = output.streams;
+            let report: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(code, 1);
+            assert_eq!(stderr, "Request cancelled");
+            assert_eq!(report["error"]["type"], "AdmissionError");
+            assert_eq!(report["steps"][0]["status"], "skipped");
+            assert_eq!(output.stop, Some(OperationStop::Cancelled));
+        }
+    }
+
     #[test]
     fn disconnected_admission_skips_session_updates_and_cleanup() {
         let (request, client) = Request::test_pair();
@@ -447,6 +510,7 @@ mod tests {
                 warn("missing override");
                 if code == 0 {
                     Ok(ExecutionOutput {
+                        stop: None,
                         streams: (0, "ok".into(), String::new()),
                         received_reply: true,
                     })
@@ -455,6 +519,7 @@ mod tests {
                         code,
                         message: "failed".into(),
                         uncertain: false,
+                        stop: None,
                         http_status: None,
                         received_reply: false,
                     })

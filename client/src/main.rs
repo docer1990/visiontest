@@ -18,6 +18,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Instant;
 use std::{env, fs};
+use visiontest::host_operations::OperationStop;
 use visiontest::read_operations::Platform;
 use visiontest::trace::{DIAGNOSTIC, Session, Span};
 
@@ -401,6 +402,7 @@ struct CliTrace<'a> {
     operation: &'static str,
     platform: Option<Platform>,
     span: Option<Span>,
+    stop: Option<OperationStop>,
     failed: bool,
 }
 impl CliTrace<'_> {
@@ -433,7 +435,7 @@ impl CliTrace<'_> {
     fn finish(mut self, code: u8) {
         self.start(code);
         if let Some(span) = self.span {
-            span.finish(code);
+            host_dispatch::finish_span(&span, code, self.stop);
             self.failed = !span.close_session();
         }
         if self.failed {
@@ -486,6 +488,7 @@ fn run_rust_host(mut arguments: Vec<String>, entry: Instant) -> Result<u8> {
         operation: trace_operation(command),
         platform: None,
         span: None,
+        stop: None,
         failed: false,
     };
     let result = run_host_command(arguments, version, &mut trace);
@@ -562,6 +565,7 @@ fn run_host_command(arguments: Vec<String>, version: &str, trace: &mut CliTrace<
                 }
                 Err(error) => {
                     let _ = writeln!(io::stderr().lock(), "{}", error.message);
+                    trace.stop = error.stop;
                     error.code
                 }
             },

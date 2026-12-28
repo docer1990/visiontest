@@ -1,6 +1,6 @@
 mod observations;
 mod video;
-use crate::host_dispatch::ExecutionOutput;
+use crate::host_dispatch::{ExecutionOutput, finish_span};
 use crate::protocol::{FRAME, read_stdin};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 use visiontest::actions::action_response;
 use visiontest::host_cli::HostCommand;
 use visiontest::host_http::{HostHttp, HttpError};
-use visiontest::host_operations::{RpcSession, rpc_deadline, send_rpc_if};
+use visiontest::host_operations::{
+    OperationStop, RpcSession, check_health, rpc_deadline, send_rpc_if,
+};
 use visiontest::inspection::{InspectionKind, InspectionOutput};
 use visiontest::read_operations::{Platform, RpcOutcome};
 use visiontest::trace::{Span, Stage};
@@ -23,7 +25,6 @@ use visiontest::trace::{Span, Stage};
 const STEP_BUDGET: Duration = Duration::from_secs(35);
 const FLOW_BUDGET: Duration = Duration::from_secs(120);
 const FILE_READ_BUDGET: Duration = Duration::from_secs(5);
-const HEALTH_BUDGET: Duration = Duration::from_secs(5);
 
 const MAX_STEPS: usize = 4096;
 const MAX_STEP_TOKENS: usize = 64;
@@ -113,6 +114,7 @@ struct Observations {
 struct Failure {
     code: u8,
     kind: &'static str,
+    stop: Option<OperationStop>,
     message: String,
     uncertain: bool,
     result: Value,
@@ -125,6 +127,7 @@ impl Failure {
         Self {
             code,
             kind,
+            stop: None,
             message,
             uncertain: false,
             result: Value::Null,
@@ -232,7 +235,10 @@ impl Flow {
                     "Flow deadline exceeded during target discovery",
                 ))
             } else {
-                result.map_err(|e| Failure::new(e.code, "AdmissionError", e.message))
+                result.map_err(|e| Failure {
+                    stop: e.stop,
+                    ..Failure::new(e.code, "AdmissionError", e.message)
+                })
             }
         };
         let operation = context.trace.map(|t| t.child(Stage::Operation));
@@ -260,15 +266,16 @@ impl Flow {
                 None,
             )
         };
+        let stop = failure.as_ref().and_then(|f| match f.kind {
+            "TimeoutException" => Some(OperationStop::Timeout),
+            "InterruptedException" => Some(OperationStop::Cancelled),
+            _ => f.stop,
+        });
         if let Some(span) = operation {
             if !failure.as_ref().is_some_and(|f| f.uncertain) {
                 span.operation_outcome(failure.is_none());
             }
-            match failure.as_ref().map(|f| f.kind) {
-                Some("TimeoutException") => span.timeout(),
-                Some("InterruptedException") => span.cancelled(),
-                _ => span.finish(failure.as_ref().map_or(0, |f| f.code)),
-            }
+            finish_span(&span, failure.as_ref().map_or(0, |f| f.code), stop);
         }
         if failure.as_ref().is_some_and(|f| f.uncertain) {
             on_uncertain();
@@ -295,6 +302,7 @@ impl Flow {
             None => (0, stdout, String::new()),
         };
         ExecutionOutput {
+            stop,
             streams,
             received_reply,
         }
@@ -389,6 +397,7 @@ pub fn run_standalone(
                         trace: trace.span.as_ref(),
                     },
                 );
+                trace.stop = output.stop;
                 received_reply = output.received_reply;
                 output.streams
             }
@@ -808,9 +817,7 @@ fn perform_step(
     if !command.is_action() {
         return observations::read(flow, command, http, deadline, cancelled, can_send);
     }
-    let healthy = http
-        .health(deadline.min(Instant::now() + HEALTH_BUDGET), cancelled)
-        .unwrap_or(false);
+    let readiness = check_health(command.platform(), http, deadline, cancelled);
     if cancelled.load(Ordering::Relaxed) {
         return Err(Failure::new(
             1,
@@ -821,13 +828,14 @@ fn perform_step(
     if Instant::now() >= deadline {
         return Err(Failure::step_timeout());
     }
-    if !healthy {
-        return Err(Failure::new(
+    readiness.map_err(|error| Failure {
+        stop: error.stop,
+        ..Failure::new(
             3,
             "CliExit",
             "Automation server is not running. Run 'start_automation_server' first.",
-        ));
-    }
+        )
+    })?;
     let raw = send_rpc_if(
         &RpcSession {
             http,
@@ -1046,6 +1054,41 @@ mod tests {
     }
 
     #[test]
+    fn recorder_startup_preserves_cancellation_after_admission() {
+        let flow = parse(&words(&[
+            "flow",
+            "-p",
+            "ios",
+            "--step",
+            "press_home",
+            "--record",
+            "--json",
+        ]))
+        .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let deadline = flow.deadline();
+        let output = flow.run(
+            &cancelled,
+            deadline,
+            |_| {
+                cancelled.store(true, Ordering::Release);
+                Ok(Some("admitted".into()))
+            },
+            &|| false,
+            || unreachable!(),
+            RunContext::default(),
+        );
+        let (code, stdout, stderr) = output.streams;
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(code, 1);
+        assert_eq!(stderr, "Recording cancelled");
+        assert_eq!(report["recording"]["phase"], "start");
+        assert_eq!(report["error"]["type"], "RecordingException");
+        assert_eq!(report["steps"][0]["status"], "skipped");
+        assert_eq!(output.stop, Some(OperationStop::Cancelled));
+    }
+
+    #[test]
     fn failed_recording_admission_skips_all_requested_reads() {
         let flow = parse(&words(&[
             "flow",
@@ -1155,6 +1198,7 @@ mod tests {
                     received_reply: false,
                     code: 4,
                     message: "No available simulator".into(),
+                    stop: None,
                     http_status: None,
                     uncertain: false,
                 })
@@ -1428,6 +1472,7 @@ mod tests {
                     received_reply: false,
                     code: 4,
                     message: "No available simulator".into(),
+                    stop: None,
                     http_status: None,
                     uncertain: false,
                 })

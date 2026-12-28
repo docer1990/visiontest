@@ -35,6 +35,12 @@ pub(crate) enum Operation {
     Interactive(Option<Compact>),
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum WaitCompletion<T> {
+    Matched(T),
+    Failed(T),
+}
+
 fn parse_inspection_response(response: &[u8]) -> Result<RpcOutcome> {
     ensure!(
         !has_reserved_number_key(response),
@@ -44,6 +50,10 @@ fn parse_inspection_response(response: &[u8]) -> Result<RpcOutcome> {
 }
 
 impl Inspection {
+    pub fn is_wait(&self) -> bool {
+        matches!(self.operation, Operation::Wait { .. })
+    }
+
     pub(crate) fn new(
         platform: Platform,
         kind: InspectionKind,
@@ -105,14 +115,18 @@ impl Inspection {
             .join(", ")
     }
 
-    pub(crate) fn flow_wait(&self, response: &[u8], gone: bool) -> Result<Option<Value>> {
+    pub(crate) fn flow_wait(
+        &self,
+        response: &[u8],
+        gone: bool,
+    ) -> Result<Option<WaitCompletion<Value>>> {
         let mut result = self.structured_result(response)?;
         ensure!(
             result.get("success").is_none_or(Value::is_boolean),
             "Automation result.success must be boolean"
         );
         if result["error"].is_object() || result["success"] == false {
-            return Ok(Some(result));
+            return Ok(Some(WaitCompletion::Failed(result)));
         }
         if let Some(message) = result["error"].as_str() {
             bail!("{message}");
@@ -122,7 +136,7 @@ impl Inspection {
         }
         result["condition"] = json!(if gone { "gone" } else { "appeared" });
         result["satisfied"] = json!(true);
-        Ok(Some(result))
+        Ok(Some(WaitCompletion::Matched(result)))
     }
 
     pub(crate) fn match_wait(&self, response: &[u8], gone: bool) -> Result<Option<String>> {
@@ -308,7 +322,10 @@ mod tests {
             };
             for found in [true, false] {
                 let failed = json!({"found":found,"success":false});
-                assert_eq!(poll(failed.clone()).unwrap(), Some(failed));
+                assert_eq!(
+                    poll(failed.clone()).unwrap(),
+                    Some(WaitCompletion::Failed(failed))
+                );
                 assert!(poll(json!({"found":found,"success":"false"})).is_err());
                 assert!(poll(json!({"found":found,"value":42})).is_err());
                 assert_eq!(
@@ -322,14 +339,18 @@ mod tests {
             assert_eq!(poll(json!({"found":gone})).unwrap(), None);
             assert_eq!(
                 poll(json!({"found":!gone,"extra":[1,true]})).unwrap(),
-                Some(json!({"found":!gone,"extra":[1,true],"satisfied":true,
-                    "condition": if gone { "gone" } else { "appeared" }}))
+                Some(WaitCompletion::Matched(
+                    json!({"found":!gone,"extra":[1,true],"satisfied":true,
+                    "condition": if gone { "gone" } else { "appeared" }})
+                ))
             );
             assert_eq!(
                 inspection
                     .flow_wait(br#"{"error":{"code":-1,"message":"blocked"}}"#, gone)
                     .unwrap(),
-                Some(json!({"error":{"code":-1,"message":"blocked"}}))
+                Some(WaitCompletion::Failed(
+                    json!({"error":{"code":-1,"message":"blocked"}})
+                ))
             );
         }
     }

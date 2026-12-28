@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -101,6 +102,170 @@ fn cli_routing_and_relative_paths_are_scoped_to_each_caller() {
         }
     }
     assert!(!f.0.join("mcp.jsonl").exists());
+}
+
+#[test]
+fn trace_paths_are_normalized_before_opening_the_file() {
+    let f = Fixture::new();
+    for (name, args) in [
+        ("local", &["--version"][..]),
+        (
+            "daemon",
+            &["available_device", "-p", "android", "--json"][..],
+        ),
+    ] {
+        let out = f
+            .command()
+            .arg(format!("--trace-performance=adb/../{name}.jsonl"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        f.records(&format!("{name}.jsonl"));
+    }
+    let out = f
+        .command()
+        .env("VISIONTEST_TRACE_PERFORMANCE", "adb/../mcp.jsonl")
+        .arg("serve")
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    f.records("mcp.jsonl");
+}
+
+#[test]
+fn init_closes_preparation_at_agent_validation() {
+    let f = Fixture::new();
+    for (agent, code) in [("unknown", 2), ("codex", 0)] {
+        let out = f
+            .command()
+            .args(["--trace-performance", agent, "init", "--agent", agent])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code));
+        let records = f.records(agent);
+        let prepare = records
+            .iter()
+            .find(|r| r["stage"] == "cli.prepare")
+            .unwrap();
+        assert_eq!(
+            prepare["outcome"],
+            if code == 0 { "returned" } else { "thrown" }
+        );
+        if code == 2 {
+            assert_eq!(prepare["errorCategory"], "validation");
+        }
+    }
+}
+
+#[test]
+fn lifecycle_invocation_includes_the_control_response_wait() {
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    let f = Fixture::new();
+    let dir = f.0.join("d");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = UnixListener::bind(dir.join("s")).unwrap();
+    let ready =
+        json!({"kind":"ready","appVersion":"test","build":"a".repeat(64),"protocol":1,"pid":1});
+    fs::write(dir.join("ready.json"), ready.to_string()).unwrap();
+    for file in ["s", "ready.json"] {
+        fs::set_permissions(dir.join(file), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let delay = Duration::from_millis(100);
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        for (kind, reply) in [
+            ("hello", ready),
+            (
+                "status",
+                json!({"kind":"status","details":{"running":true}}),
+            ),
+        ] {
+            let mut size = [0; 4];
+            socket.read_exact(&mut size).unwrap();
+            let mut data = vec![0; u32::from_be_bytes(size) as usize];
+            socket.read_exact(&mut data).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&data).unwrap()["kind"],
+                kind
+            );
+            if kind == "status" {
+                std::thread::sleep(delay);
+            }
+            let data = serde_json::to_vec(&reply).unwrap();
+            socket
+                .write_all(&(data.len() as u32).to_be_bytes())
+                .unwrap();
+            socket.write_all(&data).unwrap();
+        }
+    });
+    let out = f
+        .command()
+        .args([
+            "--trace-performance",
+            "status.jsonl",
+            "daemon",
+            "status",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    fs::remove_file(dir.join("ready.json")).unwrap();
+    assert!(out.status.success(), "{out:?}");
+    server.join().unwrap();
+    let records = f.records("status.jsonl");
+    let invocation = records.iter().find(|r| r["stage"] == "invocation").unwrap();
+    assert!(invocation["durationNs"].as_u64().unwrap() >= delay.as_nanos() as u64);
+}
+
+#[test]
+fn trace_conflicts_with_posix_and_flock_owners_without_appending() {
+    let f = Fixture::new();
+    let path = f.0.join("trace");
+    fs::write(&path, "unfinished").unwrap();
+    for posix in [true, false] {
+        let owner = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        if posix {
+            // SAFETY: owner is live at offset zero. Length zero locks through EOF like FileChannel.
+            assert_eq!(
+                unsafe { libc::lockf(owner.as_raw_fd(), libc::F_TLOCK, 0) },
+                0
+            );
+        } else {
+            owner.try_lock().unwrap();
+        }
+        let out = f
+            .command()
+            .args(["--trace-performance=trace", "--version"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            out.stderr,
+            b"VisionTest performance trace is unavailable or incomplete.\n"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"unfinished");
+    }
+}
+
+#[test]
+fn rejected_opens_do_not_release_the_same_daemons_trace_lock() {
+    use std::time::Instant;
+    use visiontest::trace::Session;
+
+    let f = Fixture::new();
+    let open = || Session::open(&f.0.join("trace"), "cli", "test", Instant::now());
+    let session = open().unwrap();
+    assert!(open().is_err());
+    assert!(open().is_err());
+    assert!(session.close());
+    assert!(open().unwrap().close());
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use crate::host_cli::HostCommand;
 use crate::host_http::{HostHttp, HttpError};
-use crate::inspection::{Inspection, InspectionOutput, Operation};
+use crate::inspection::{Inspection, InspectionOutput, Operation, WaitCompletion};
 use crate::read_operations::Platform;
 use crate::trace::{Metric, Span, Stage};
 use std::path::Path;
@@ -19,6 +19,11 @@ pub struct OperationFailure {
     pub message: String,
     pub uncertain: bool,
     pub received_reply: bool,
+}
+
+pub struct RpcSession<'a> {
+    pub http: &'a HostHttp,
+    pub invalidate: Option<&'a dyn Fn()>,
 }
 
 fn invalidates_session(error: &HttpError) -> bool {
@@ -41,13 +46,14 @@ pub fn execute_operation_if(
     let platform = command.platform();
     let http = HostHttp::traced(platform, ctx.trace).map_err(|error| failure(error.to_string()))?;
     check_health(platform, &http, deadline, cancelled)?;
+    let session = RpcSession {
+        http: &http,
+        invalidate: (ctx.mode == crate::management::Mode::Daemon)
+            .then_some(&crate::management::cleanup),
+    };
     let request = command.request();
     execute_healthy(command, cwd, deadline, cancelled, ctx.trace, |deadline| {
-        send_rpc_if(&http, &request, deadline, cancelled, can_send).inspect_err(|error| {
-            if ctx.mode == crate::management::Mode::Daemon && invalidates_session(error) {
-                crate::management::cleanup();
-            }
-        })
+        send_rpc_if(&session, &request, deadline, cancelled, can_send)
     })
 }
 
@@ -137,11 +143,13 @@ fn execute_healthy(
     mut send: impl FnMut(Instant) -> Result<Vec<u8>, HttpError>,
 ) -> Result<String, OperationFailure> {
     if let HostCommand::Inspection(inspection) = &command
-        && matches!(inspection.operation, Operation::Wait { .. })
+        && inspection.is_wait()
     {
         let mcp = inspection.output == InspectionOutput::Mcp;
         return match poll(inspection, deadline, cancelled, trace, send, |raw, gone| {
-            inspection.match_wait(raw, gone)
+            Ok(inspection
+                .match_wait(raw, gone)?
+                .map(WaitCompletion::Matched))
         }) {
             Ok(output) => {
                 if let Some(trace) = trace {
@@ -169,9 +177,7 @@ fn execute_healthy(
         }
     );
     let mcp_inspection = matches!(&command, HostCommand::Inspection(inspection) if inspection.output == InspectionOutput::Mcp);
-    match trace_result(trace, Stage::ResponseProcess, |_| {
-        command.render_traced(&raw, cwd, trace)
-    }) {
+    match command.render_traced(&raw, cwd, trace) {
         Ok(result) => Ok(result),
         Err(error) if error.is::<crate::host_cli::ConfirmedTapFailure>() => {
             protocol_failure(mcp_action, error).map_err(|error| OperationFailure {
@@ -212,7 +218,7 @@ fn poll<T>(
     cancelled: &AtomicBool,
     trace: Option<&Span>,
     send: impl FnMut(Instant) -> Result<Vec<u8>, HttpError>,
-    inspect: impl Fn(&[u8], bool) -> anyhow::Result<Option<T>>,
+    inspect: impl Fn(&[u8], bool) -> anyhow::Result<Option<WaitCompletion<T>>>,
 ) -> Result<T, PollError> {
     let span = trace.map(|parent| parent.child(Stage::Poll));
     let result = poll_until_matched(
@@ -225,7 +231,10 @@ fn poll<T>(
     );
     if let Some(span) = span {
         match &result {
-            Ok(_) => span.finish(0),
+            Ok(completion) => {
+                span.operation_outcome(matches!(completion, WaitCompletion::Matched(_)));
+                span.finish(0);
+            }
             Err(PollError::Timeout(_)) => span.timeout(),
             Err(PollError::Cancelled | PollError::Http(HttpError::Cancelled { .. })) => {
                 span.cancelled()
@@ -233,7 +242,9 @@ fn poll<T>(
             Err(_) => span.finish(1),
         }
     }
-    result
+    result.map(|completion| match completion {
+        WaitCompletion::Matched(value) | WaitCompletion::Failed(value) => value,
+    })
 }
 
 fn poll_until_matched<T>(
@@ -242,8 +253,8 @@ fn poll_until_matched<T>(
     cancelled: &AtomicBool,
     trace: Option<&Span>,
     mut send: impl FnMut(Instant) -> Result<Vec<u8>, HttpError>,
-    inspect: impl Fn(&[u8], bool) -> anyhow::Result<Option<T>>,
-) -> Result<T, PollError> {
+    inspect: impl Fn(&[u8], bool) -> anyhow::Result<Option<WaitCompletion<T>>>,
+) -> Result<WaitCompletion<T>, PollError> {
     let Operation::Wait { gone, timeout } = inspection.operation else {
         unreachable!("Only wait commands poll")
     };
@@ -311,18 +322,63 @@ fn poll_until_matched<T>(
 }
 
 pub fn send_rpc_if(
-    http: &HostHttp,
+    session: &RpcSession<'_>,
     request: &serde_json::Value,
     deadline: Instant,
     cancelled: &AtomicBool,
     can_send: impl FnOnce() -> bool,
 ) -> Result<Vec<u8>, HttpError> {
+    let http = session.http;
     let prepare = http.trace().map(|trace| trace.child(Stage::RequestPrepare));
     let body = request.to_string();
     if let Some(prepare) = prepare {
         prepare.finish(0);
     }
-    http.post_json_if(body.as_bytes(), deadline, cancelled, can_send)
+    let raw = http
+        .post_json_if(body.as_bytes(), deadline, cancelled, can_send)
+        .inspect_err(|error| {
+            if let Some(invalidate) = session.invalidate
+                && invalidates_session(error)
+            {
+                invalidate();
+            }
+        })?;
+    if let Some(parent) = http.trace() {
+        let response = parent.child(Stage::ResponseProcess);
+        if let Some(success) = response_outcome(&raw) {
+            response.operation_outcome(success);
+        }
+        response.finish(0);
+    }
+    Ok(raw)
+}
+
+fn response_outcome(raw: &[u8]) -> Option<bool> {
+    // Bound trace-only parsing independently of the operation's own protocol checks.
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for &byte in raw {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b'[' | b'{' if !quoted => {
+                depth += 1;
+                if depth > 64 {
+                    return None;
+                }
+            }
+            b']' | b'}' if !quoted => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    let body = crate::actions::parse_response_envelope(raw).ok()?;
+    match (body.get("result"), body.get("error")) {
+        (None, Some(error)) if error.is_object() => Some(false),
+        (Some(result), None) => result["success"].as_bool(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -344,6 +400,65 @@ mod tests {
     use super::*;
     use crate::inspection::{InspectionKind, InspectionOutput};
     use serde_json::json;
+
+    #[test]
+    fn trace_keeps_handled_screenshot_failures_as_returned_cli_results() {
+        for (stage, response, message) in [
+            ("screenshot.parse", json!({}), "response missing 'result'"),
+            (
+                "screenshot.parse",
+                json!({"result":{"success":false,"error":"private"}}),
+                "failed on the iOS automation server: private",
+            ),
+            (
+                "screenshot.decode",
+                json!({"result":{"success":true,"pngBase64":"!"}}),
+                "invalid base64 PNG data",
+            ),
+            (
+                "screenshot.write",
+                json!({"result":{"success":true,"pngBase64":"AQID"}}),
+                "unable to write PNG",
+            ),
+        ] {
+            let cwd = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let path = cwd.join("trace.jsonl");
+            let session =
+                crate::trace::Session::open(&path, "cli", "test", Instant::now()).unwrap();
+            let invocation = session
+                .invocation("screenshot", Some(Platform::Ios))
+                .unwrap();
+            let operation = invocation.child(Stage::Operation);
+            let render = |trace| {
+                HostCommand::Screenshot {
+                    platform: Platform::Ios,
+                    output: Some(".".into()), // Replacing a directory with a PNG must fail.
+                }
+                .render_traced(response.to_string().as_bytes(), &cwd, trace)
+                .unwrap()
+            };
+            let output = render(Some(&operation));
+            assert_eq!(output, render(None));
+            assert!(output.contains(message), "{output}");
+            operation.finish(0);
+            invocation.finish(0);
+            assert!(session.close());
+            let text = std::fs::read_to_string(path).unwrap();
+            std::fs::remove_dir_all(cwd).unwrap();
+            assert!(!text.contains("private") && !text.contains("AQID"));
+            let records: Vec<serde_json::Value> = text
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            for name in [stage, "operation"] {
+                let event = records.iter().find(|r| r["stage"] == name).unwrap();
+                assert_eq!(event["outcome"], "returned", "{event}");
+                assert_eq!(event["operationOutcome"], "failure");
+                assert!(event.get("errorCategory").is_none());
+                assert!(event.get("metrics").is_none());
+            }
+        }
+    }
 
     #[test]
     fn trace_measures_screenshot_stages_and_polling_without_recording_payloads() {
@@ -400,7 +515,11 @@ mod tests {
         assert_eq!(stage("screenshot.parse")["outcome"], "returned");
         assert_eq!(stage("screenshot.decode")["metrics"]["decodedBytes"], 3);
         assert_eq!(stage("screenshot.write")["outcome"], "returned");
+        for name in ["screenshot.parse", "screenshot.decode", "screenshot.write"] {
+            assert_eq!(stage(name)["operationOutcome"], "success");
+        }
         assert_eq!(stage("poll")["metrics"]["pollCount"], 3);
+        assert_eq!(stage("poll")["operationOutcome"], "success");
         let waits: Vec<_> = events
             .iter()
             .filter(|e| e["stage"] == "poll.wait")

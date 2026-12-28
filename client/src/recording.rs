@@ -11,6 +11,7 @@ use anyhow::{Context, Result, ensure};
 use process::{Recorder, Tool};
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -50,9 +51,19 @@ struct Temporary(PathBuf);
 
 impl Temporary {
     fn create(artifacts: &Path, extension: &str) -> Result<Self> {
-        fs::create_dir_all(artifacts)?;
+        fs::create_dir_all(
+            artifacts
+                .parent()
+                .context("Missing recording parent directory")?,
+        )?;
+        fs::DirBuilder::new().mode(0o700).create(artifacts)?;
         let path = artifacts.join(format!(".recording-{}.{extension}", Uuid::new_v4()));
-        fs::File::create_new(&path).context("Unable to create recording destination")?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .context("Unable to create recording destination")?;
         let temporary = Self(path);
         if extension == "mov" {
             fs::remove_file(&temporary.0)?;
@@ -62,6 +73,7 @@ impl Temporary {
 
     fn publish(&self, deadline: Instant) -> Result<PathBuf> {
         container::validate(&self.0, deadline)?;
+        fs::set_permissions(&self.0, fs::Permissions::from_mode(0o600))?;
         let destination = self
             .0
             .with_file_name("recording")
@@ -191,12 +203,13 @@ impl Session {
             cancelled: &FINALIZING,
         };
         if let Some(remote) = &mut self.remote {
-            if let Err(error) =
-                remote.finish(&mut self.recorder, &self.temporary.0, self.premature, stop)
-            {
-                let _ = remote.cleanup(false, Limit { deadline, ..stop });
+            let cleanup = Limit { deadline, ..stop };
+            if let Err(error) = remote.stop(&mut self.recorder, self.premature, stop) {
+                let _ = remote.cleanup(cleanup);
                 return Err(error);
             }
+            remote.transfer(&self.temporary.0, stop)?;
+            remote.cleanup(cleanup)?;
             return self.temporary.publish(deadline);
         }
         if !self.premature {
@@ -222,7 +235,7 @@ impl Drop for Session {
             cancelled: &FINALIZING,
         };
         if let Some(remote) = &mut self.remote {
-            if remote.cleanup(true, limit).is_ok() {
+            if remote.cleanup(limit).is_ok() {
                 let _ = self.recorder.wait(limit);
             }
         } else if self.recorder.interrupt().is_ok() {

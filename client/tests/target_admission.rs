@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::Path};
 use visiontest::{
     read_operations::Platform,
-    target_admission::{AdmissionError, admit_target},
+    target_admission::{AdmissionError, admit_target, admit_target_for},
 };
 
 #[test]
@@ -112,6 +112,30 @@ fn rejects_malformed_ios_inventory_even_with_a_booted_simulator() {
             .unwrap_err();
             assert!(matches!(error, AdmissionError::Rejected(_)), "{field}");
         }
+    }
+}
+
+#[test]
+fn recording_requires_a_nonblank_string_udid_for_each_booted_simulator() {
+    for entry in [
+        r#"{"state":"Booted"}"#,
+        r#"{"state":"Booted","udid":null}"#,
+        r#"{"state":"Booted","udid":true}"#,
+        r#"{"state":"Booted","udid":123}"#,
+        r#"{"state":"Booted","udid":""}"#,
+        r#"{"state":"Booted","udid":"  "}"#,
+    ] {
+        let inventory = format!(r#"{{"devices":{{"runtime.iOS-27":[{entry}]}}}}"#);
+        let error = admit_target_for(
+            Platform::Ios,
+            Path::new("/work"),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+            |_, _| Ok(inventory.clone()),
+        )
+        .unwrap_err();
+        assert!(matches!(error, AdmissionError::Rejected(_)), "{entry}");
     }
 }
 

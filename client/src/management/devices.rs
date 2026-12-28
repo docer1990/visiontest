@@ -1,5 +1,6 @@
 use super::{Context, Operation, Result, failure, no_device, reported_error, uncertain};
 use crate::read_operations::Platform;
+use crate::trace::Stage;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -50,20 +51,22 @@ pub(super) fn android_serial(ctx: &Context<'_>) -> Result<String> {
     if let Some(serial) = ctx.target {
         return Ok(serial.into());
     }
-    for delay in [0, 500, 1000] {
-        ctx.sleep(Duration::from_millis(delay))?;
-        let inventory = ctx.adb(&["devices"]).map_err(|_| {
-            ctx.check()
-                .err()
-                .unwrap_or_else(|| failure("Unable to start ADB"))
-        })?;
-        let devices = crate::target_admission::android_inventory(&inventory)
-            .map_err(|error| failure(error.to_string()))?;
-        if let Some(serial) = devices.into_iter().next() {
-            return Ok(serial);
+    ctx.timed(Stage::DeviceDiscovery, |ctx| {
+        for delay in [0, 500, 1000] {
+            ctx.sleep(Duration::from_millis(delay))?;
+            let inventory = ctx.adb(&["devices"]).map_err(|_| {
+                ctx.check()
+                    .err()
+                    .unwrap_or_else(|| failure("Unable to start ADB"))
+            })?;
+            let devices = crate::target_admission::android_inventory(&inventory)
+                .map_err(|error| failure(error.to_string()))?;
+            if let Some(serial) = devices.into_iter().next() {
+                return Ok(serial);
+            }
         }
-    }
-    Err(no_device("no Android devices available"))
+        Err(no_device("no Android devices available"))
+    })
 }
 
 fn android(ctx: &Context<'_>, op: &Operation, json: bool) -> Result<String> {
@@ -168,6 +171,7 @@ fn android(ctx: &Context<'_>, op: &Operation, json: bool) -> Result<String> {
                 .launch_adb(&[&["-s", &serial, "shell"][..], &args].concat())
                 .map_err(|mut err| {
                     if err.http_status.is_some() {
+                        ctx.operation_outcome(false);
                         err.message = format!("Error executing command: {}", args.join(" "));
                     }
                     err
@@ -183,6 +187,7 @@ fn android(ctx: &Context<'_>, op: &Operation, json: bool) -> Result<String> {
             .iter()
             .any(|marker| raw.contains(marker))
             {
+                ctx.operation_outcome(false);
                 return reported_error(
                     ctx,
                     format!("Error launching app: {id}"),
@@ -190,6 +195,7 @@ fn android(ctx: &Context<'_>, op: &Operation, json: bool) -> Result<String> {
                     "ERR_CMD_FAILED",
                 );
             }
+            ctx.operation_outcome(true);
             Ok(format!("Successfully launched the app: {id}"))
         }
         _ => unreachable!("only device operations reach this module"),
@@ -248,12 +254,14 @@ pub(crate) struct Simulator {
 }
 
 fn simulator(ctx: &Context<'_>) -> Result<Simulator> {
-    let output = simctl(
-        ctx,
-        &["list", "devices", "available", "--json"],
-        "Failed to list devices",
-    )?;
-    select_simulator(&output, ctx.target)
+    ctx.timed(Stage::DeviceDiscovery, |ctx| {
+        let output = simctl(
+            ctx,
+            &["list", "devices", "available", "--json"],
+            "Failed to list devices",
+        )?;
+        select_simulator(&output, ctx.target)
+    })
 }
 
 pub(crate) fn select_simulator(output: &str, target: Option<&str>) -> Result<Simulator> {
@@ -392,7 +400,12 @@ fn ios(ctx: &Context<'_>, op: &Operation, json: bool) -> Result<String> {
             )),
         },
         Operation::Launch(id) => {
-            simctl(ctx, &["launch", &target, id], "Failed to launch app")?;
+            simctl(ctx, &["launch", &target, id], "Failed to launch app").inspect_err(|err| {
+                if err.http_status.is_some() {
+                    ctx.operation_outcome(false);
+                }
+            })?;
+            ctx.operation_outcome(true);
             Ok(format!("Successfully launched the iOS app: {id}"))
         }
         _ => unreachable!("only device operations reach this module"),
@@ -511,6 +524,147 @@ mod tests {
             mode: Mode::Standalone,
         });
         fs::remove_dir_all(cwd).unwrap();
+    }
+
+    fn traced(ctx: Context<'_>, run: impl FnOnce(&Context<'_>)) -> Vec<Value> {
+        let path = ctx.cwd.join("trace.jsonl");
+        let mode = if ctx.mode == Mode::Mcp { "mcp" } else { "cli" };
+        let session = crate::trace::Session::open(&path, mode, "test", Instant::now()).unwrap();
+        let invocation = session
+            .invocation("available_device", Some(ctx.platform))
+            .unwrap();
+        run(&Context {
+            trace: Some(&invocation),
+            ..ctx
+        });
+        invocation.finish(0);
+        assert!(session.close());
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event.get("stage").is_some())
+            .collect()
+    }
+
+    #[test]
+    fn trace_discovery_parents_only_the_inventory_subprocess() {
+        for mode in [Mode::Standalone, Mode::Mcp] {
+            for (platform, stage, script) in [
+                (
+                    Platform::Android,
+                    "adb",
+                    r#"if [ "$1" = devices ]; then printf 'List of devices attached\nA\tdevice\n'; fi"#,
+                ),
+                (
+                    Platform::Ios,
+                    "simctl",
+                    r#"echo '{"devices":{"x.iOS-26":[{"udid":"A","state":"Booted"}]}}'"#,
+                ),
+            ] {
+                with_tool(platform, script, |ctx| {
+                    let spans = traced(Context { mode, ..ctx }, |ctx| {
+                        assert!(
+                            ctx.execute(&Operation::Available, true)
+                                .unwrap()
+                                .contains("\"id\":\"A\"")
+                        );
+                    });
+                    let discovery = spans
+                        .iter()
+                        .find(|s| s["stage"] == "device.discovery")
+                        .unwrap();
+                    assert_eq!(discovery["operationOutcome"], "unknown");
+                    assert_eq!(spans[0]["stage"], stage);
+                    assert_eq!(spans[0]["parentSpanId"], discovery["spanId"]);
+                    if matches!(platform, Platform::Android) {
+                        assert_eq!(spans[2]["stage"], "adb");
+                        assert_eq!(spans[2]["parentSpanId"], discovery["parentSpanId"]);
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn trace_simctl_classifies_exits_before_inventory_error_handling() {
+        for (script, outcome) in [
+            ("echo 'list failed' >&2; exit 23", "failure"),
+            ("echo '{\"devices\":{}}'", "success"),
+        ] {
+            with_tool(Platform::Ios, script, |ctx| {
+                let spans = traced(ctx, |ctx| {
+                    let error = ctx.execute(&Operation::Available, false).unwrap_err();
+                    if outcome == "failure" {
+                        assert_eq!(error.message, "Failed to list devices: list failed");
+                    } else {
+                        assert_eq!(error.code, 4);
+                    }
+                });
+                assert_eq!(spans[0]["stage"], "simctl");
+                assert_eq!(spans[0]["operationOutcome"], outcome);
+                assert_eq!(spans[0]["outcome"], "returned");
+                assert!(spans[0].get("errorCategory").is_none());
+                assert_eq!(spans[1]["operationOutcome"], "unknown");
+                assert_eq!(spans[1]["outcome"], "thrown");
+            });
+        }
+    }
+
+    #[test]
+    fn trace_nonzero_adb_exit_remains_a_thrown_failure() {
+        with_tool(Platform::Android, "exit 7", |ctx| {
+            let spans = traced(ctx, |ctx| {
+                let error = ctx.execute(&Operation::Available, false).unwrap_err();
+                assert_eq!(error.message, "Unable to start ADB");
+            });
+            assert_eq!(spans[0]["stage"], "adb");
+            assert_eq!(spans[0]["outcome"], "thrown");
+            assert_eq!(spans[0]["operationOutcome"], "unknown");
+        });
+    }
+
+    #[test]
+    fn trace_inner_timeout_precedes_the_command_deadline() {
+        with_tool(Platform::Ios, "exec /bin/sleep 10", |ctx| {
+            let spans = traced(ctx, |ctx| {
+                let mut cmd = ctx.command("xcrun").unwrap();
+                let error = ctx.output(Stage::Simctl, &mut cmd, true, 0).unwrap_err();
+                assert!(error.uncertain);
+                assert!(
+                    error
+                        .message
+                        .contains("Inventory command deadline exceeded")
+                );
+                assert!(Instant::now() < ctx.deadline);
+            });
+            assert_eq!(spans[0]["stage"], "simctl");
+            assert_eq!(spans[0]["outcome"], "timeout");
+            assert_eq!(spans[0]["operationOutcome"], "unknown");
+            assert!(spans[0].get("errorCategory").is_none());
+        });
+    }
+
+    #[test]
+    fn trace_cancelled_inventory_is_distinct_from_a_timeout() {
+        with_tool(Platform::Android, "exit 1", |ctx| {
+            let spans = traced(ctx, |ctx| {
+                let error = crate::management::trace_output(ctx.trace, Stage::Adb, || {
+                    crate::host_process::run_inventory(
+                        std::path::Path::new("adb"),
+                        &["devices"],
+                        ctx.cwd,
+                        ctx.environment,
+                        ctx.deadline,
+                        &AtomicBool::new(true),
+                    )
+                })
+                .unwrap_err();
+                assert_eq!(error.to_string(), "Inventory command cancelled");
+            });
+            assert_eq!(spans[0]["outcome"], "cancelled");
+            assert!(spans[0].get("errorCategory").is_none());
+        });
     }
 
     #[test]

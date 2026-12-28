@@ -45,8 +45,8 @@ impl Output {
     }
 }
 
-pub fn run(args: &[String], cwd: &Path, version: &str) -> Result<u8> {
-    let output = init(args, cwd, version);
+pub fn run(args: &[String], cwd: &Path, version: &str, prepared: impl FnOnce(u8)) -> Result<u8> {
+    let output = init(args, cwd, version, prepared);
     let output = match output {
         Ok(output) => output,
         Err(error) => Output::failure(1, format!("{error:#}")),
@@ -60,8 +60,10 @@ pub fn run(args: &[String], cwd: &Path, version: &str) -> Result<u8> {
     Ok(output.code)
 }
 
-fn init(args: &[String], cwd: &Path, version: &str) -> Result<Output> {
-    let paths = match parse(args.get(1..).unwrap_or_default()) {
+fn init(args: &[String], cwd: &Path, version: &str, prepared: impl FnOnce(u8)) -> Result<Output> {
+    let selection = parse(args.get(1..).unwrap_or_default());
+    prepared(if selection.is_err() { 2 } else { 0 });
+    let paths = match selection {
         Ok(Some(paths)) => paths,
         Ok(None) => return Ok(Output::success(HELP)),
         Err(error) => return Ok(Output::failure(2, error)),
@@ -172,7 +174,12 @@ mod tests {
     fn validates_entire_selection_before_writing() -> Result<()> {
         let cwd = std::env::temp_dir().join(format!("visiontest-init-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&cwd)?;
-        let result = init(&words(&["init", "--agent", "claude,,other"]), &cwd, "1.2.3")?;
+        let result = init(
+            &words(&["init", "--agent", "claude,,other"]),
+            &cwd,
+            "1.2.3",
+            |code| assert_eq!(code, 2),
+        )?;
         assert_eq!(result.code, 2);
         assert!(result.stdout.is_empty());
         assert_eq!(
@@ -189,7 +196,10 @@ mod tests {
         let cwd = std::env::temp_dir().join(format!("visiontest-init-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&cwd)?;
         let args = words(&["init", "--agent= claude,opencode, codex "]);
-        let result = init(&args, &cwd, "1.2.3")?;
+        let result = init(&args, &cwd, "1.2.3", |code| {
+            assert_eq!(code, 0);
+            assert!(fs::read_dir(&cwd).unwrap().next().is_none());
+        })?;
         assert_eq!(result.code, 0);
         assert!(result.stderr.is_empty());
         assert!(
@@ -207,7 +217,7 @@ mod tests {
                 )
             );
             fs::write(&path, "obsolete")?;
-            init(&args, &cwd, "1.2.3")?;
+            init(&args, &cwd, "1.2.3", |_| {})?;
             assert_eq!(fs::read_to_string(path)?, content);
         }
         fs::remove_dir_all(cwd)?;

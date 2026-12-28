@@ -293,10 +293,9 @@ impl Remote {
         Ok(())
     }
 
-    pub fn finish(
+    pub fn stop(
         &mut self,
         recorder: &mut Recorder,
-        path: &Path,
         premature: bool,
         limit: Limit<'_>,
     ) -> Result<()> {
@@ -315,26 +314,24 @@ impl Remote {
             "Android recorder failed to finalize ({code}, {status}): {}",
             recorder.diagnostics()
         );
+        Ok(())
+    }
+
+    pub fn transfer(&self, path: &Path, limit: Limit<'_>) -> Result<()> {
         let media = format!("{}/recording.mp4", self.dir);
-        self.adb
-            .run(
-                &[
-                    "pull",
-                    &media,
-                    path.to_str().context("Invalid recording path")?,
-                ],
-                limit,
-            )
+        path.to_str()
+            .context("Invalid recording path")
+            .and_then(|path| self.adb.run(&["pull", &media, path], limit))
             .with_context(|| {
                 format!(
                     "Unable to pull Android recording; retained {media} on {}",
                     self.adb.args.last().unwrap()
                 )
             })?;
-        self.remove(limit)
+        Ok(())
     }
 
-    pub fn cleanup(&mut self, remove: bool, limit: Limit<'_>) -> Result<()> {
+    pub fn cleanup(&mut self, limit: Limit<'_>) -> Result<()> {
         let until = Instant::now() + Duration::from_secs(1);
         while self.pid.is_none() && Instant::now() < until {
             if self.status(limit).is_ok() {
@@ -359,10 +356,7 @@ impl Remote {
         if !self.stopped {
             self.await_stop(limit)?;
         }
-        if remove {
-            self.remove(limit)?;
-        }
-        Ok(())
+        self.remove(limit)
     }
 }
 #[cfg(test)]

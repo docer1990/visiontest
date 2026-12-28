@@ -245,13 +245,18 @@ fn matches_action_id(id: &serde_json::Number) -> bool {
     exponent == required
 }
 
-pub fn action_response(raw: &[u8]) -> Result<RpcOutcome> {
+pub(crate) fn parse_response_envelope(raw: &[u8]) -> Result<Map<String, Value>> {
     ensure!(!has_reserved_number_key(raw), "Reserved JSON number key");
     let mut decoder = serde_json::Deserializer::from_slice(raw);
     let body = decoder
         .deserialize_map(ActionEnvelope::Root)
         .context("Malformed automation response")?;
     decoder.end().context("Malformed automation response")?;
+    Ok(body)
+}
+
+pub fn action_response(raw: &[u8]) -> Result<RpcOutcome> {
+    let body = parse_response_envelope(raw)?;
     ensure!(
         body.get("jsonrpc") == Some(&json!("2.0")),
         "Invalid JSON-RPC version"

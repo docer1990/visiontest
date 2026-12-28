@@ -135,6 +135,27 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::AtomicBool;
 
+#[test]
+fn recording_destinations_are_private_before_capture_and_after_tool_recreation() {
+    let fixture = Fixture::new();
+    for extension in ["mp4", "mov"] {
+        let artifacts = fixture.0.join("flow-artifacts").join(extension);
+        let temporary = super::Temporary::create(&artifacts, extension).unwrap();
+        let mode = |path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&artifacts), 0o700);
+        if extension == "mp4" {
+            assert_eq!(mode(&temporary.0), 0o600);
+            fs::remove_file(&temporary.0).unwrap();
+        }
+        fs::write(&temporary.0, movie(b"vide", 5, 28)).unwrap();
+        fs::set_permissions(&temporary.0, fs::Permissions::from_mode(0o644)).unwrap();
+        let path = temporary
+            .publish(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(mode(&path), 0o600);
+    }
+}
+
 const IOS: &str = r#"
 import pathlib, sys, signal, time, os
 args=sys.argv[1:]
@@ -187,6 +208,48 @@ impl Fixture {
             None,
         )
     }
+}
+
+#[test]
+fn recording_traces_simctl_exit_status_separately_from_timeout() {
+    let fixture = Fixture::new();
+    fixture.tool(
+        "xcrun",
+        "import sys, time\nif sys.argv[1]=='wait': time.sleep(60)\nsys.exit(int(sys.argv[1]))",
+    );
+    let env = BTreeMap::from([("PATH".into(), fixture.0.display().to_string())]);
+    let path = fixture.0.join("trace.jsonl");
+    let trace = crate::trace::Session::open(&path, "cli", "test", Instant::now()).unwrap();
+    let span = trace.invocation("flow", Some(Platform::Ios)).unwrap();
+    let tool =
+        super::Tool::new(std::path::Path::new("xcrun"), &fixture.0, &env, Some(&span)).unwrap();
+    for (arg, budget) in [("0", 5000), ("7", 5000), ("wait", 100)] {
+        let result = tool.run(
+            &[arg],
+            super::Limit {
+                deadline: Instant::now() + Duration::from_millis(budget),
+                cancelled: &AtomicBool::new(false),
+            },
+        );
+        assert_eq!(result.is_ok(), arg == "0");
+    }
+    span.finish(1);
+    assert!(trace.close());
+    let records = fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| record["stage"] == "simctl")
+        .map(|record| serde_json::json!([record["outcome"], record["operationOutcome"]]))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        records,
+        [
+            serde_json::json!(["returned", "success"]),
+            serde_json::json!(["returned", "failure"]),
+            serde_json::json!(["timeout", "unknown"]),
+        ]
+    );
 }
 
 #[test]
@@ -251,6 +314,54 @@ fn ios_rejects_nonmatching_readiness_and_missing_devices() {
     );
 }
 
+#[test]
+fn android_wrapper_publishes_the_owned_child_status_on_exit_and_hangup() {
+    for (mode, expected) in [("exit", 7), ("hangup", 17)] {
+        let fixture = Fixture::new();
+        fixture.tool(
+            "screenrecord",
+            r#"
+import os, pathlib, signal, sys, time
+signal.alarm(5)
+remote = pathlib.Path("remote")
+pid = str(os.getpid())
+pathlib.Path("recorder.pid").write_text(pid)
+if sys.argv[1] == "exit":
+    sys.exit(7)
+def stop(*args):
+    assert not (remote / "done").exists()
+    sys.exit(17)
+signal.signal(signal.SIGINT, stop)
+while not (remote / "owner").exists() or not (remote / "owner").read_text().strip():
+    time.sleep(.005)
+wrapper = int(sys.argv[2])
+assert wrapper == os.getppid() and wrapper > 1
+os.kill(wrapper, signal.SIGHUP)
+signal.pause()
+"#,
+        );
+        let script = include_str!("wrapper.sh")
+            .replace("@dir", "remote")
+            .replace("@token", "fixture")
+            .replace("@command", &format!("./screenrecord {mode} $$"))
+            .replace("@live", r#"[ "$pid" = "$(cat recorder.pid)" ]"#);
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .current_dir(&fixture.0)
+            .output()
+            .unwrap();
+        let read = |name| fs::read_to_string(fixture.0.join(name)).unwrap();
+        let owner = format!("fixture {}\n", read("recorder.pid"));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), owner);
+        assert_eq!(read("remote/owner"), owner);
+        assert_eq!(read("remote/done"), format!("{expected}\n"), "{output:?}");
+        assert!(!fixture.0.join("remote/done.tmp").exists());
+        if mode == "exit" {
+            assert_eq!(output.status.code(), Some(expected));
+        }
+    }
+}
+
 const ANDROID: &str = r#"
 import os, sys, pathlib, signal, shlex, re, time
 args=sys.argv[1:]
@@ -279,7 +390,7 @@ else:
         def finish(*args):
             remote.write_bytes(pathlib.Path("movie").read_bytes())
             pathlib.Path("done").touch()
-            sys.exit(0)
+            sys.exit(9 if target=='nonzero' else 0)
         signal.signal(signal.SIGINT,finish)
         pathlib.Path("owner").write_text(token+' '+str(os.getpid()))
         print(pathlib.Path("owner").read_text(),flush=True)
@@ -304,13 +415,15 @@ else:
                 pathlib.Path("publish").touch()
             pathlib.Path("checked").touch()
             sys.exit(0)
-        print(owner,"STOPPED 0" if pathlib.Path("done").exists() else "LIVE")
+        status="STOPPED 9" if target=='nonzero' else "STOPPED 0"
+        print(owner,status if pathlib.Path("done").exists() else "LIVE")
     elif 'kill -INT' in script:
         assert ('[ "$pid" = '+pid+' ] || exit 1') in script and '/proc/$pid/cmdline' in script
         assert script.endswith('kill -INT "$pid"')
         os.kill(int(pid),signal.SIGINT)
     elif 'rm -f' in script:
         assert pathlib.Path("done").exists()
+        assert ('[ "$pid" = '+pid+' ] || exit 1') in script
         remote.unlink()
     else:
         sys.exit(99)
@@ -345,6 +458,21 @@ fn android_failed_start_waits_for_completion_before_removing_remote_video() {
     );
     assert!(fixture.0.join("done").is_file());
     assert!(!fixture.0.join("remote").exists());
+}
+
+#[test]
+fn android_nonzero_stop_removes_the_owned_remote_recording() {
+    let fixture = Fixture::new();
+    fixture.tool("adb", ANDROID);
+    fs::write(fixture.0.join("head"), header()).unwrap();
+    let session = fixture.start(Platform::Android, Some("nonzero")).unwrap();
+    let error = session.finish().unwrap_err();
+    assert!(error.contains("failed to finalize (9,"), "{error}");
+    assert!(!fixture.0.join("remote").exists());
+    assert_eq!(
+        fs::read_dir(fixture.0.join("artifacts")).unwrap().count(),
+        0
+    );
 }
 
 #[test]
@@ -433,8 +561,8 @@ fn expired_startup_budget_runs_no_device_commands() {
 fn android_changed_pid_cannot_authorize_a_signal_or_transfer() {
     let fixture = Fixture::new();
     let body = ANDROID.replace(
-        "print(owner,\"STOPPED 0\"",
-        "print(token+' 2147483647' if pathlib.Path('tamper').exists() else owner,\"STOPPED 0\"",
+        "print(owner,status",
+        "print(token+' 2147483647' if pathlib.Path('tamper').exists() else owner,status",
     );
     fixture.tool("adb", &body);
     fs::write(fixture.0.join("head"), header()).unwrap();

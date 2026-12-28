@@ -11,7 +11,10 @@ pub(super) fn read(
 ) -> Result<Value, Failure> {
     let result = flow_read(
         command,
-        http,
+        RpcSession {
+            http,
+            invalidate: flow.invalidate_session.as_ref().map(|f| f as &dyn Fn()),
+        },
         &flow.cwd,
         &flow.artifacts,
         deadline,
@@ -19,6 +22,8 @@ pub(super) fn read(
         can_send,
     )
     .map_err(|error| Failure::new(error.code, error.kind, error.message))?;
+    let unsatisfied = matches!(command, HostCommand::Inspection(inspection) if inspection.is_wait())
+        && result["satisfied"] == false;
     let (kind, message) = if result["error"].is_object() {
         (
             "RpcError",
@@ -26,12 +31,10 @@ pub(super) fn read(
                 .as_str()
                 .unwrap_or("Operation failed"),
         )
-    } else if result["success"] == false || result["satisfied"] == false {
+    } else if result["success"] == false || unsatisfied {
         let fallback = match command {
             HostCommand::Hierarchy { .. } => "Hierarchy collection failed",
-            HostCommand::Inspection(_) if result["satisfied"] == false => {
-                "Element wait condition was not satisfied"
-            }
+            HostCommand::Inspection(_) if unsatisfied => "Element wait condition was not satisfied",
             HostCommand::Inspection(_) => "Interactive element collection failed",
             _ => "Operation failed",
         };

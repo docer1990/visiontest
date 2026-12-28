@@ -247,6 +247,43 @@ fn preexisting_cancel_and_expired_deadline_do_not_connect() {
 }
 
 #[test]
+fn incomplete_upload_does_not_credit_the_entire_request() {
+    use visiontest::trace::Session;
+    let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let session = Session::open(&path, "cli", "test", Instant::now()).unwrap();
+    let invocation = session.invocation("get_device_info", None).unwrap();
+    let (listener, address) = listener();
+    let client = HostHttp::new(address)
+        .unwrap()
+        .with_trace(Some(&invocation));
+    let body = vec![b'x'; 16 * 1024 * 1024];
+    let end = Instant::now() + Duration::from_millis(500);
+    // Let TCP accept the connection without draining the receive window.
+    let error = client
+        .post_json(&body, end, &AtomicBool::new(false))
+        .unwrap_err();
+    drop(listener);
+    assert!(matches!(
+        error,
+        HttpError::Deadline {
+            possibly_dispatched: true
+        }
+    ));
+    invocation.timeout();
+    assert!(session.close());
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let exchange = text
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|r| r["stage"] == "http.exchange")
+        .unwrap();
+    let sent = exchange["metrics"]["requestBytes"].as_u64().unwrap();
+    assert!(sent > 0 && sent < body.len() as u64, "{sent}");
+    assert!(exchange["metrics"].get("responseBytes").is_none());
+}
+
+#[test]
 fn traced_body_failures_preserve_received_timing_and_original_error() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use serde_json::{Value, json};
@@ -317,9 +354,17 @@ fn traced_body_failures_preserve_received_timing_and_original_error() {
     assert_eq!(native.len(), 2);
     for (record, outcome) in native.iter().zip(["thrown", "timeout"]) {
         assert_eq!(record["status"], "available");
-        assert!(records.iter().any(|span| span["stage"] == "http.exchange"
-            && span["spanId"] == record["requestSpanId"]
-            && span["outcome"] == outcome));
+        let host = records
+            .iter()
+            .find(|span| {
+                span["stage"] == "http.exchange" && span["spanId"] == record["requestSpanId"]
+            })
+            .unwrap();
+        assert_eq!(host["outcome"], outcome);
+        assert_eq!(
+            host["metrics"],
+            json!({"requestBytes":REQUEST.len(),"responseBytes":1})
+        );
     }
 }
 

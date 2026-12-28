@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -244,6 +245,18 @@ while not pathlib.Path("exit-gate").exists():
 stop()
 """)
     normal = server.action_reply
+    inventory = root / "bin" / "xcrun"
+    original = inventory.read_text()
+    try:
+        inventory.write_text(original.replace('"udid":"fixture"', '"udid":null'))
+        for mode in ((), ("--standalone",)):
+            before = (root / "commands").read_text()
+            invalid = cli(*mode, "flow", "-p", "ios", "--record", "--json", "--step", "press_home")
+            assert invalid.returncode == 1, invalid
+            assert b"Malformed simctl device inventory" in invalid.stdout, invalid
+            assert "simctl io" not in (root / "commands").read_text()[len(before):]
+    finally:
+        inventory.write_text(original)
     for mode in ((), ("--standalone",)):
         flow = (*mode, "flow", "-p", "ios", "--record", "--json", "--step", "press_home",
                 "--observe", "hierarchy", "--on-failure", "screenshot")
@@ -259,6 +272,8 @@ stop()
         report = json.loads(result.stdout)
         video = Path(report["recording"]["path"])
         assert video.read_bytes() == movie
+        assert video.stat().st_mode & 0o777 == 0o600
+        assert video.parent.stat().st_mode & 0o777 == 0o700
         assert video.parent == Path(report["observations"][0]["result"]["path"]).parent
         assert not list(video.parent.glob(".*"))
         (root / "movie").write_bytes(b"invalid")
@@ -606,6 +621,52 @@ def check_blocked_mcp_output(binary, env, root, android):
         assert len(android.actions) == before
 
 
+def check_management_trace(binary, env, root, servers):
+    # Keep artifact discovery independent of the source tree and any local builds.
+    cwd = root / "trace-management"
+    cwd.mkdir()
+    executable = shutil.copy2(binary, cwd / "visiontest")
+    trace = cwd / "trace.jsonl"
+    environment = dict(env, VISIONTEST_DIR=str(cwd), VISIONTEST_TRACE_PERFORMANCE=str(trace))
+
+    def check(platform, command, expected, message, app=None, code=0, offline=False):
+        android = platform == "android"
+        tool = command if android else "ios_" + command
+        if android and app:
+            tool += "_android"
+        args = {("packageName" if android else "bundleId"): app} if app else {}
+        for mcp in (False, True):
+            servers[9008 if android else 9009].unavailable_once = offline
+            argv = ["serve"] if mcp else [
+                "--standalone", "--trace-performance", trace, command, "-p", platform, *args.values(),
+            ]
+            result = subprocess.run([executable, *argv], cwd=cwd, env=environment, timeout=10,
+                                    input=tool_call(1, tool, args) if mcp else b"", capture_output=True)
+            assert result.returncode == (0 if mcp else code), result
+            if mcp:
+                text = json.loads(result.stdout)["result"]["content"][0]["text"]
+            else:
+                text = (result.stderr if code else result.stdout).decode()
+            assert message in text, result
+            records = [json.loads(line) for line in trace.read_text().splitlines()]
+            trace.unlink()
+            operation, = (r for r in records if r.get("stage") == "operation")
+            assert operation["operationOutcome"] == expected, operation
+            assert operation["outcome"] == ("thrown" if code and not mcp else "returned"), operation
+
+    for platform in ("android", "ios"):
+        check(platform, "launch_app", "success", "Successfully launched", "dev.demo")
+        check(platform, "launch_app", "failure",
+              "Error launching app" if platform == "android" else "Failed to launch app",
+              "dev.missing", code=1)
+        check(platform, "automation_server_status", "success", "is running and accessible")
+        check(platform, "automation_server_status", "failure", "is not running", offline=True)
+    check("android", "install_automation_server", "failure", "Automation server APK not found")
+    (cwd / "automation-server-test.apk").touch()
+    check("android", "install_automation_server", "failure", "Main APK not found")
+    check("ios", "start_automation_server", "failure", "Neither pre-built", offline=True)
+
+
 def check_management(cli, binary, env, root, servers):
     app = "dev.demo"
     log = root / "commands"
@@ -702,17 +763,20 @@ exec /bin/sleep 30
         assert b"not running" in again.stdout, again
     finally:
         inventory.write_text(original)
-    servers[9009].unavailable_once = True
-    restarted = cli("start_automation_server", "-p", "ios", environment=ios_env)
-    assert b"started successfully" in restarted.stdout, restarted
-    servers[9009].fail_posts = True
-    try:
-        failed = cli("get_device_info", "-p", "ios", environment=ios_env)
-        assert failed.returncode == 1, failed
-        disposed = cli("stop_automation_server", "-p", "ios", environment=ios_env)
-        assert b"not running" in disposed.stdout, disposed
-    finally:
-        servers[9009].fail_posts = False
+    for read in (("get_device_info",), ("flow", "--step", "screenshot"),
+                 ("flow", "--step", "wait_for_element --text Save")):
+        servers[9009].unavailable_once = True
+        restarted = cli("start_automation_server", "-p", "ios", environment=ios_env)
+        assert b"started successfully" in restarted.stdout, restarted
+        servers[9009].fail_posts = True
+        try:
+            failed = cli(*read, "-p", "ios", environment=ios_env)
+            assert failed.returncode == 1, failed
+            disposed = cli("stop_automation_server", "-p", "ios", environment=ios_env)
+            assert b"not running" in disposed.stdout, disposed
+            assert not json.loads(cli("daemon", "status", "--json").stdout)["fenced"]
+        finally:
+            servers[9009].fail_posts = False
     disconnected = dict(env, PATH=str(root / "absent"))
     for platform in ("android", "ios"):
         result = cli("automation_server_status", "-p", platform, environment=disconnected)
@@ -739,6 +803,7 @@ case "$*" in
     "-s fixture shell pm list packages") echo package:dev.demo ;;
     "-s fixture shell dumpsys package dev.demo") echo versionName=1 ;;
     "-s fixture shell monkey -p dev.demo "*) echo 'Events injected: 1' ;;
+    "-s fixture shell monkey -p dev.missing "*) echo 'Monkey aborted' ;;
     "-s fixture install -r "*|"-s fixture shell am force-stop "*|"-s fixture forward --remove tcp:9008") exit 0 ;;
     *) exit 5 ;;
 esac
@@ -820,6 +885,7 @@ esac
 
         stack.callback(cli, "daemon", "stop")
         check_management(cli, binary, env, root, servers)
+        check_management_trace(binary, env, root, servers)
         for platform in ("android", "ios"):
             info = cli("get_device_info", "-p", platform, "--json")
             assert info.returncode == 0, info

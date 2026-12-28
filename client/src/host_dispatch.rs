@@ -10,7 +10,7 @@ use visiontest::host_operations::{OperationFailure, execute_operation_if};
 use visiontest::host_process::run_inventory;
 use visiontest::management::{self, Mode, Operation};
 use visiontest::read_operations::Platform;
-use visiontest::target_admission::{AdmissionError, admit_target};
+use visiontest::target_admission::{AdmissionError, admit_target_for};
 use visiontest::trace::{Stage, trace_result};
 
 pub struct ExecutionOutput {
@@ -110,6 +110,7 @@ pub fn prepare(
             uncertain: false,
         };
         let mut flow = host_flow::parse(&args).map_err(usage)?;
+        flow.invalidate_session = Some(management::cleanup);
         flow.prepare(cwd, cancelled, read_input).map_err(usage)?;
         let deadline = flow.deadline();
         Prepared::Flow(flow, deadline)
@@ -188,6 +189,7 @@ fn dispatch(
         Prepared::Flow(flow, _) => (flow.platform, flow.mutates_device()),
     };
     let fence = fences.platform(platform);
+    let recording = matches!(&prepared, Prepared::Flow(flow, _) if flow.recording_requested());
     let diagnostics = matches!(&prepared,Prepared::Command(HostCommand::Management{op,..}) if !op.requires_target(platform));
     let admit = |deadline: Option<Instant>| {
         if mutation && fence.load(Ordering::Acquire) {
@@ -206,33 +208,40 @@ fn dispatch(
             }
         } else {
             trace_result(request.trace.as_ref(), Stage::DeviceDiscovery, |parent| {
-                admit_target(platform, cwd, &environment, &routing, |program, args| {
-                    let stage = match platform {
-                        Platform::Android => Stage::Adb,
-                        Platform::Ios => Stage::Simctl,
-                    };
-                    let output = trace_result(parent, stage, |_| {
-                        run_inventory(
-                            program,
-                            args,
-                            cwd,
-                            &environment,
-                            deadline.map_or_else(
-                                || Instant::now() + Duration::from_secs(5),
-                                |end| end.min(Instant::now() + Duration::from_secs(5)),
-                            ),
-                            cancelled,
-                        )
-                    })
-                    .map_err(|error| AdmissionError::Rejected(error.to_string()))?;
-                    if !output.status.success() {
-                        return Err(AdmissionError::Rejected(format!(
-                            "Daemon target inventory failed: {}",
-                            String::from_utf8_lossy(&output.stderr)
-                        )));
-                    }
-                    Ok(String::from_utf8_lossy(&output.stdout).into())
-                })
+                admit_target_for(
+                    platform,
+                    cwd,
+                    &environment,
+                    &routing,
+                    recording,
+                    |program, args| {
+                        let stage = match platform {
+                            Platform::Android => Stage::Adb,
+                            Platform::Ios => Stage::Simctl,
+                        };
+                        let output = management::trace_output(parent, stage, || {
+                            run_inventory(
+                                program,
+                                args,
+                                cwd,
+                                &environment,
+                                deadline.map_or_else(
+                                    || Instant::now() + Duration::from_secs(5),
+                                    |end| end.min(Instant::now() + Duration::from_secs(5)),
+                                ),
+                                cancelled,
+                            )
+                        })
+                        .map_err(|error| AdmissionError::Rejected(error.to_string()))?;
+                        if !output.status.success() {
+                            return Err(AdmissionError::Rejected(format!(
+                                "Daemon target inventory failed: {}",
+                                String::from_utf8_lossy(&output.stderr)
+                            )));
+                        }
+                        Ok(String::from_utf8_lossy(&output.stdout).into())
+                    },
+                )
                 .map(Some)
             })
         };

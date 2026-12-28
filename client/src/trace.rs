@@ -106,6 +106,7 @@ pub struct Session {
 }
 
 fn open_file(path: &Path) -> io::Result<File> {
+    let path = crate::host_process::normalize(&std::path::absolute(path)?);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -123,6 +124,21 @@ fn open_file(path: &Path) -> io::Result<File> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     file.try_lock()?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        // Linux flock does not conflict with FileChannel's POSIX locks. An OFD lock
+        // belongs to this open file and survives other daemon requests closing theirs.
+        // SAFETY: zero gives a whole-file range and the required zero l_pid.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        // SAFETY: the live descriptor and initialized flock have the required libc layout.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &mut lock) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
     Ok(file)
 }
 

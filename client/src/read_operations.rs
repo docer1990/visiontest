@@ -1,4 +1,3 @@
-use crate::trace::trace_result;
 use crate::trace::{Metric, Span, Stage};
 use anyhow::{Context, Result, ensure};
 use base64::alphabet;
@@ -172,23 +171,37 @@ pub fn save_screenshot(
     save_screenshot_traced(platform, response, target, None)
 }
 
+fn screenshot_stage<T>(
+    parent: Option<&Span>,
+    stage: Stage,
+    run: impl FnOnce(Option<&Span>) -> Result<T, ScreenshotError>,
+) -> Result<T, ScreenshotError> {
+    let span = parent.map(|parent| parent.child(stage));
+    let result = run(span.as_ref());
+    if let Some(span) = span {
+        span.operation_outcome(result.is_ok());
+        span.finish(0);
+    }
+    result
+}
+
 pub(crate) fn save_screenshot_traced(
     platform: Platform,
     response: &[u8],
     target: &Path,
     trace: Option<&Span>,
 ) -> Result<(), ScreenshotError> {
-    let png = trace_result(trace, Stage::ScreenshotParse, |_| {
+    let png = screenshot_stage(trace, Stage::ScreenshotParse, |_| {
         screenshot_payload(platform, response)
     })?;
-    let bytes = trace_result(trace, Stage::ScreenshotDecode, |span| {
+    let bytes = screenshot_stage(trace, Stage::ScreenshotDecode, |span| {
         let bytes = decode_screenshot(platform, png)?;
         if let Some(span) = span {
             span.metric(Metric::DecodedBytes, bytes.len() as u64);
         }
-        Ok::<_, ScreenshotError>(bytes)
+        Ok(bytes)
     })?;
-    trace_result(trace, Stage::ScreenshotWrite, |_| {
+    screenshot_stage(trace, Stage::ScreenshotWrite, |_| {
         write_screenshot(target, &bytes)
     })
 }

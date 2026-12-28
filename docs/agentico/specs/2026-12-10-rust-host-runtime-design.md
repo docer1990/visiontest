@@ -270,6 +270,16 @@ through evidence collection and video finalization. Never retry a mutation.
 Use the admitted device for recording and bound startup, evidence and cleanup
 separately as defined by the recording contract.
 
+For recorded flows, create the invocation directory with owner-only access
+and publish videos with mode `0600`. Require a nonblank string UDID for an
+iOS recording in both CLI modes. On Android, remove owned temporary files
+after a confirmed recorder failure within the same finalization deadline.
+Preserve the remote path for recovery when transfer fails.
+
+Daemon flow reads invalidate retained state on the same transport failures
+as individual reads. Cancellation before dispatch preserves the session.
+Failed reads do not fence mutations. Interpret `satisfied` only for wait steps.
+
 Keep local tracing opt-in and separate from user output under TD-015 and the
 [performance contract](2026-10-05-performance-baseline-design.md). Rust tests
 and isolated process fixtures check these contracts without changing the shipped

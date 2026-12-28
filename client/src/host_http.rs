@@ -1,3 +1,4 @@
+mod transfer;
 use crate::read_operations::Platform;
 use crate::trace::{Metric, Span, Stage};
 use http_body_util::{BodyExt, Full};
@@ -24,6 +25,8 @@ struct Response {
 #[derive(Default)]
 struct ExchangeState {
     dispatched: Cell<bool>,
+    sent: Cell<Option<u64>>,
+    received: Cell<Option<u64>>,
     timing: Cell<Option<header::HeaderValue>>,
 }
 
@@ -197,12 +200,12 @@ impl HostHttp {
             })
         });
         if let Some(span) = span {
-            if let Some(request) = body {
-                if state.dispatched.get() {
-                    span.metric(Metric::RequestBytes, request.len() as u64);
+            if body.is_some() {
+                if let Some(sent) = state.sent.get() {
+                    span.metric(Metric::RequestBytes, sent);
                 }
-                if let Ok(response) = &result {
-                    span.metric(Metric::ResponseBytes, response.body.len() as u64);
+                if let Some(received) = state.received.get() {
+                    span.metric(Metric::ResponseBytes, received);
                 }
                 span.native_response(
                     state
@@ -242,6 +245,7 @@ impl HostHttp {
         let socket = TcpStream::connect(self.address)
             .await
             .map_err(|error| transport(error.into()))?;
+        let socket = transfer::Transport::new(socket, trace.and(body).map(|_| &state.sent));
         let (mut client, connection) = http1::handshake(TokioIo::new(socket))
             .await
             .map_err(|error| transport(error.into()))?;
@@ -283,6 +287,7 @@ impl HostHttp {
             let mut buffer = Vec::new();
             if body.is_some() {
                 if trace.is_some() {
+                    state.received.set(Some(0));
                     state
                         .timing
                         .set(response.headers_mut().remove("X-VisionTest-Timing"));
@@ -294,6 +299,11 @@ impl HostHttp {
                 while let Some(frame) = body.frame().await {
                     let frame = frame.map_err(|error| transport(error.into()))?;
                     if let Some(data) = frame.data_ref() {
+                        if trace.is_some() {
+                            state
+                                .received
+                                .set(Some(buffer.len() as u64 + data.len() as u64));
+                        }
                         if data.len() > MAX_BODY_BYTES - buffer.len() {
                             return Err(HttpError::BodyTooLarge);
                         }

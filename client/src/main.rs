@@ -496,8 +496,9 @@ fn run_rust_host(mut arguments: Vec<String>, entry: Instant) -> Result<u8> {
 fn run_host_command(arguments: Vec<String>, version: &str, trace: &mut CliTrace<'_>) -> Result<u8> {
     use sha2::{Digest, Sha256};
     if arguments.first().is_some_and(|command| command == "init") {
-        trace.start(0);
-        return host_init::run(&arguments, &env::current_dir()?, version);
+        return host_init::run(&arguments, &env::current_dir()?, version, |code| {
+            trace.start(code)
+        });
     }
     if host_flow::help_requested(&arguments) {
         return Ok(standalone_output_code(
@@ -577,7 +578,10 @@ fn run_host_command(arguments: Vec<String>, version: &str, trace: &mut CliTrace<
                 writeln!(io::stdout().lock(), "{LIFECYCLE_USAGE}")?;
                 return Ok(0);
             }
-            ["start" | "status" | "stop"] | ["start" | "status" | "stop", "--json"] => false,
+            ["start" | "status" | "stop"] | ["start" | "status" | "stop", "--json"] => {
+                trace.start(0);
+                false
+            }
             _ => {
                 let _ = writeln!(io::stderr().lock(), "{LIFECYCLE_USAGE}");
                 return Ok(2);

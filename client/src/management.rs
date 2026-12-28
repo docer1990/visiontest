@@ -4,13 +4,13 @@ mod ios;
 
 use crate::host_http::HostHttp;
 use crate::host_operations::OperationFailure;
-use crate::host_process::{collect_output, resolve_executable};
+use crate::host_process::{InventoryStop, collect_output, resolve_executable};
 use crate::read_operations::Platform;
 use crate::target_admission::caller_adb;
-use crate::trace::Stage;
+use crate::trace::{Span, Stage};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -116,7 +116,37 @@ fn code_root() -> Option<PathBuf> {
     project_root(std::env::current_exe().ok()?.parent()?)
 }
 
+pub fn trace_output(
+    parent: Option<&Span>,
+    stage: Stage,
+    run: impl FnOnce() -> anyhow::Result<Output>,
+) -> anyhow::Result<Output> {
+    let span = parent.map(|parent| parent.child(stage));
+    let result = run();
+    if let Some(span) = span {
+        match &result {
+            Ok(output) if stage == Stage::Simctl && output.status.code().is_some() => {
+                span.operation_outcome(output.status.success());
+                span.finish(0);
+            }
+            Ok(output) => span.finish(u8::from(!output.status.success())),
+            Err(error) => match error.downcast_ref::<InventoryStop>() {
+                Some(InventoryStop::Cancelled) => span.cancelled(),
+                Some(InventoryStop::Timeout) => span.timeout(),
+                None => span.finish(1),
+            },
+        }
+    }
+    result
+}
+
 impl Context<'_> {
+    fn operation_outcome(&self, success: bool) {
+        if let Some(span) = self.trace {
+            span.operation_outcome(success);
+        }
+    }
+
     pub fn execute(&self, op: &Operation, json: bool) -> Result<String> {
         self.check()?;
         let result = match op {
@@ -226,9 +256,12 @@ impl Context<'_> {
         Ok(cmd)
     }
 
-    fn timed<T>(&self, stage: Stage, run: impl FnOnce() -> Result<T>) -> Result<T> {
+    fn timed<T>(&self, stage: Stage, run: impl FnOnce(&Context<'_>) -> Result<T>) -> Result<T> {
         let span = self.trace.map(|trace| trace.child(stage));
-        let result = run();
+        let result = run(&Context {
+            trace: span.as_ref(),
+            ..*self
+        });
         if let Some(span) = span {
             if self.cancelled.load(Ordering::Acquire) {
                 span.cancelled();
@@ -244,15 +277,13 @@ impl Context<'_> {
     fn spawn_adb(&self, args: &[&str]) -> Result<Child> {
         let mut cmd = self.adb_command(args)?;
         self.check()?;
-        self.timed(Stage::ProcessLaunch, || {
+        self.timed(Stage::ProcessLaunch, |_| {
             cmd.spawn().map_err(|e| failure(e.to_string()))
         })
     }
 
     fn adb(&self, args: &[&str]) -> Result<String> {
-        self.timed(Stage::Adb, || {
-            self.output(&mut self.adb_command(args)?, false, 5)
-        })
+        self.output(Stage::Adb, &mut self.adb_command(args)?, false, 5)
     }
 
     fn launch_adb(&self, args: &[&str]) -> Result<String> {
@@ -260,9 +291,7 @@ impl Context<'_> {
             ["-s", _, "install" | "forward", ..] => 60,
             _ => 5,
         };
-        self.timed(Stage::Adb, || {
-            self.output(&mut self.adb_command(args)?, true, timeout)
-        })
+        self.output(Stage::Adb, &mut self.adb_command(args)?, true, timeout)
     }
 
     fn simctl(&self, args: &[&str]) -> Result<String> {
@@ -275,27 +304,33 @@ impl Context<'_> {
         if mutation && self.fenced {
             return Err(failure(MCP_FENCED));
         }
-        self.timed(Stage::Simctl, || {
-            self.output(
-                self.command("xcrun")?.arg("simctl").args(args),
-                mutation,
-                timeout,
-            )
-        })
+        self.output(
+            Stage::Simctl,
+            self.command("xcrun")?.arg("simctl").args(args),
+            mutation,
+            timeout,
+        )
     }
 
-    fn output(&self, cmd: &mut Command, mutation: bool, timeout: u64) -> Result<String> {
+    fn output(
+        &self,
+        stage: Stage,
+        cmd: &mut Command,
+        mutation: bool,
+        timeout: u64,
+    ) -> Result<String> {
         self.check()?;
-        let mut child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| failure(e.to_string()))?;
-        let deadline = self
-            .deadline
-            .min(Instant::now() + Duration::from_secs(timeout));
-        let output = collect_output(&mut child, deadline, self.cancelled).map_err(|e| {
-            if mutation {
+        let mut dispatched = false;
+        let output = trace_output(self.trace, stage, || {
+            let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+            dispatched = true;
+            let deadline = self
+                .deadline
+                .min(Instant::now() + Duration::from_secs(timeout));
+            collect_output(&mut child, deadline, self.cancelled)
+        })
+        .map_err(|e| {
+            if mutation && dispatched {
                 uncertain(failure(e.to_string()))
             } else {
                 failure(e.to_string())

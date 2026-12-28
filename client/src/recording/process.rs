@@ -49,23 +49,23 @@ impl Tool {
             .map(String::as_str)
             .chain(args.iter().copied())
             .collect();
-        trace_result(self.trace.as_ref(), self.stage, |_| {
-            let out = run_inventory(
+        let out = crate::management::trace_output(self.trace.as_ref(), self.stage, || {
+            run_inventory(
                 &self.executable,
                 &args,
                 &self.cwd,
                 &self.env,
                 limit.deadline,
                 limit.cancelled,
-            )?;
-            ensure!(
-                out.status.success(),
-                "Recording command failed ({}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-            Ok(out)
-        })
+            )
+        })?;
+        ensure!(
+            out.status.success(),
+            "Recording command failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        Ok(out)
     }
 
     pub fn spawn(&self, args: &[&str], limit: Limit<'_>) -> Result<Recorder> {

@@ -59,7 +59,7 @@ fn check_budget(deadline: Instant, cancelled: &AtomicBool) -> Result<(), FlowRea
 
 pub fn flow_read(
     command: &HostCommand,
-    backend: &HostHttp,
+    session: RpcSession<'_>,
     cwd: &Path,
     artifacts: &Path,
     deadline: Instant,
@@ -76,6 +76,7 @@ pub fn flow_read(
         ));
     }
     check_budget(deadline, cancelled)?;
+    let backend = session.http;
     let readiness = check_health(command.platform(), backend, deadline, cancelled);
     check_budget(deadline, cancelled)?;
     readiness.map_err(|error| FlowReadFailure {
@@ -91,7 +92,7 @@ pub fn flow_read(
         deadline,
         cancelled,
         backend.trace(),
-        |limit| send_rpc_if(backend, &request, limit, cancelled, can_send),
+        |limit| send_rpc_if(&session, &request, limit, cancelled, can_send),
     )
 }
 
@@ -105,7 +106,7 @@ fn read_healthy(
     mut send: impl FnMut(Instant) -> Result<Vec<u8>, HttpError>,
 ) -> Result<Value, FlowReadFailure> {
     if let HostCommand::Inspection(inspection) = command
-        && matches!(inspection.operation, Operation::Wait { .. })
+        && inspection.is_wait()
     {
         return poll(inspection, deadline, cancelled, trace, send, |raw, gone| {
             inspection.flow_wait(raw, gone)
@@ -121,42 +122,36 @@ fn read_healthy(
     }
     let raw = send(rpc_deadline(command, deadline))?;
     check_budget(deadline, cancelled)?;
-    let result = trace_result(trace, Stage::ResponseProcess, |span| {
-        let result = match command {
-            HostCommand::Inspection(inspection) => inspection
-                .structured_result(&raw)
-                .map_err(FlowReadFailure::protocol)?,
-            HostCommand::Hierarchy { .. } => save_hierarchy(&raw, artifacts)?,
-            HostCommand::Screenshot { platform, output } => {
-                let name = output
-                    .as_ref()
-                    .filter(|s| !s.trim().is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        let label = match platform {
-                            Platform::Android => "android",
-                            Platform::Ios => "ios",
-                        };
-                        format!("screenshots/{label}_flow_{}.png", Uuid::new_v4())
-                    });
-                let path = screenshot_target(cwd, &name);
-                match save_screenshot_traced(*platform, &raw, &path, span) {
-                    Ok(()) => json!({"success":true,"path":path.to_string_lossy()}),
-                    Err(error) => json!({"success":false,"error":error.to_string()}),
-                }
+    let result = match command {
+        HostCommand::Inspection(inspection) => inspection
+            .structured_result(&raw)
+            .map_err(FlowReadFailure::protocol)?,
+        HostCommand::Hierarchy { .. } => save_hierarchy(&raw, artifacts)?,
+        HostCommand::Screenshot { platform, output } => {
+            let name = output
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    let label = match platform {
+                        Platform::Android => "android",
+                        Platform::Ios => "ios",
+                    };
+                    format!("screenshots/{label}_flow_{}.png", Uuid::new_v4())
+                });
+            let path = screenshot_target(cwd, &name);
+            match save_screenshot_traced(*platform, &raw, &path, trace) {
+                Ok(()) => json!({"success":true,"path":path.to_string_lossy()}),
+                Err(error) => json!({"success":false,"error":error.to_string()}),
             }
-            _ => {
-                return Err(FlowReadFailure::new(
-                    "IllegalArgumentException",
-                    "Unsupported flow read",
-                ));
-            }
-        };
-        if let Some(span) = span {
-            span.operation_outcome(result["success"] == true);
         }
-        Ok(result)
-    })?;
+        _ => {
+            return Err(FlowReadFailure::new(
+                "IllegalArgumentException",
+                "Unsupported flow read",
+            ));
+        }
+    };
     check_budget(deadline, cancelled)?;
     Ok(result)
 }
@@ -350,6 +345,51 @@ mod tests {
     }
 
     #[test]
+    fn flow_read_invalidates_only_failed_transports_after_admission() {
+        use std::io::{BufRead, BufReader};
+        for dispatch in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let http = HostHttp::new(listener.local_addr().unwrap()).unwrap();
+            let _keep_open = (!dispatch).then(|| listener.try_clone().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                for line in BufReader::new(&socket).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                drop(listener);
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            });
+            let cleaned = std::cell::Cell::new(false);
+            let result = flow_read(
+                &wait(),
+                RpcSession {
+                    http: &http,
+                    invalidate: Some(&|| cleaned.set(true)),
+                },
+                Path::new("."),
+                Path::new("."),
+                Instant::now() + Duration::from_secs(2),
+                &AtomicBool::new(false),
+                &|| dispatch,
+            );
+            server.join().unwrap();
+            assert_eq!(
+                result.unwrap_err().kind,
+                if dispatch {
+                    "IOException"
+                } else {
+                    "InterruptedException"
+                }
+            );
+            assert_eq!(cleaned.get(), dispatch);
+        }
+    }
+
+    #[test]
     fn flow_read_checks_readiness_before_polling() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let http = HostHttp::new(listener.local_addr().unwrap()).unwrap();
@@ -363,7 +403,10 @@ mod tests {
                 };
             let error = flow_read(
                 &wait(),
-                &http,
+                RpcSession {
+                    http: &http,
+                    invalidate: None,
+                },
                 Path::new("."),
                 Path::new("."),
                 deadline,
@@ -377,6 +420,65 @@ mod tests {
                 assert_eq!(error.code, 3);
             }
         }
+    }
+
+    #[test]
+    fn poll_trace_distinguishes_matches_from_returned_flow_failures() {
+        let path = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let session = crate::trace::Session::open(&path, "cli", "test", Instant::now()).unwrap();
+        let cases = [
+            (json!({"result":{"found":false}}), "returned", "success"),
+            (
+                json!({"result":{"success":false,"found":false,"satisfied":true}}),
+                "returned",
+                "failure",
+            ),
+            (
+                json!({"error":{"code":-1,"message":"blocked"}}),
+                "returned",
+                "failure",
+            ),
+            (json!({"result":{"found":null}}), "thrown", "unknown"),
+        ];
+        for (body, outcome, _) in &cases {
+            let trace = session.invocation("flow", Some(Platform::Ios)).unwrap();
+            let result = read_healthy(
+                &wait(),
+                Path::new("."),
+                Path::new("."),
+                Instant::now() + Duration::from_secs(2),
+                &AtomicBool::new(false),
+                Some(&trace),
+                |_| Ok(body.to_string().into_bytes()),
+            );
+            assert_eq!(result.is_err(), *outcome == "thrown");
+            trace.finish(0);
+        }
+        assert!(session.close());
+        let contents = fs::read_to_string(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let events: Vec<Value> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let polls = events
+            .iter()
+            .filter(|event| event["stage"] == "poll")
+            .map(|event| (&event["outcome"], &event["operationOutcome"]))
+            .collect::<Vec<_>>();
+        assert_eq!(polls.len(), cases.len());
+        for ((outcome, operation), (_, expected, expected_operation)) in
+            polls.into_iter().zip(cases)
+        {
+            assert_eq!(outcome, expected);
+            assert_eq!(operation, expected_operation);
+        }
+        assert!(
+            events
+                .iter()
+                .filter(|event| event["stage"] == "invocation")
+                .all(|event| event["operationOutcome"] == "unknown")
+        );
     }
 
     #[test]

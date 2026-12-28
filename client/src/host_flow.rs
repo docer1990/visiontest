@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use visiontest::actions::action_response;
 use visiontest::host_cli::HostCommand;
 use visiontest::host_http::{HostHttp, HttpError};
-use visiontest::host_operations::{rpc_deadline, send_rpc_if};
+use visiontest::host_operations::{RpcSession, rpc_deadline, send_rpc_if};
 use visiontest::inspection::{InspectionKind, InspectionOutput};
 use visiontest::read_operations::{Platform, RpcOutcome};
 use visiontest::trace::{Span, Stage};
@@ -91,6 +91,7 @@ pub struct RunContext<'a> {
 
 pub struct Flow {
     pub platform: Platform,
+    pub invalidate_session: Option<fn()>,
     json: bool,
     input: Input,
     step_budget: Duration,
@@ -152,6 +153,10 @@ impl Failure {
 }
 
 impl Flow {
+    pub fn recording_requested(&self) -> bool {
+        self.record
+    }
+
     pub fn mutates_device(&self) -> bool {
         let Input::Inline(steps) = &self.input else {
             unreachable!("flow inputs must be prepared")
@@ -568,6 +573,7 @@ pub fn parse(args: &[String]) -> Result<Flow> {
     };
     Ok(Flow {
         platform,
+        invalidate_session: None,
         json,
         input,
         step_budget,
@@ -823,7 +829,10 @@ fn perform_step(
         ));
     }
     let raw = send_rpc_if(
-        http,
+        &RpcSession {
+            http,
+            invalidate: None,
+        },
         &command.request(),
         rpc_deadline(command, deadline),
         cancelled,
@@ -1214,6 +1223,125 @@ mod tests {
             steps[0].command.request()["params"],
             json!({"x": -1, "y": 0})
         );
+    }
+
+    fn serve_reply(raw: &str, trace: Option<&Span>) -> (HostHttp, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http = HostHttp::new(listener.local_addr().unwrap())
+            .unwrap()
+            .with_trace(trace);
+        let raw = raw.to_owned();
+        let server = thread::spawn(move || {
+            for (method, body) in [("GET /health", ""), ("POST /jsonrpc", raw.as_str())] {
+                let (mut socket, _) = listener.accept().unwrap();
+                assert!(read_request(&mut socket).0.starts_with(method));
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (http, server)
+    }
+
+    #[test]
+    fn interactive_observations_preserve_unrelated_satisfied_fields() {
+        let flow = parse(&words(&[
+            "flow",
+            "-p",
+            "ios",
+            "--step",
+            "press_home",
+            "--observe",
+            "interactive-elements",
+        ]))
+        .unwrap();
+        let result = json!({"success":true,"count":0,"elements":[],"satisfied":false});
+        let (http, server) = serve_reply(&json!({"result":result}).to_string(), None);
+        let observation = observations::read(
+            &flow,
+            &flow.observations.interactive,
+            &http,
+            flow.deadline(),
+            &AtomicBool::new(false),
+            &|| true,
+        );
+        server.join().unwrap();
+        assert_eq!(observation.ok(), Some(result));
+    }
+
+    #[test]
+    fn action_response_trace_preserves_returned_failures_and_uncertainty() {
+        let flow = parse(&words(&["flow", "-p", "ios", "--step", "press_home"])).unwrap();
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let session =
+            visiontest::trace::Session::open(&path, "cli", "test", Instant::now()).unwrap();
+        let nested = |n| {
+            format!(
+                r#"{{"result":{{"success":true,"text":"\"[[[","extra":{}0{}}}}}"#,
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+        };
+        let cases = [
+            (r#"{"result":{"success":true}}"#, "success", "succeeded"),
+            (r#"{"result":{"success":false}}"#, "failure", "failed"),
+            (
+                r#"{"error":{"code":-1,"message":"blocked"}}"#,
+                "failure",
+                "failed",
+            ),
+            (r#"{"result":{"success":"true"}}"#, "unknown", "uncertain"),
+            (
+                r#"{"result":{"success":true},"error":null}"#,
+                "unknown",
+                "uncertain",
+            ),
+            (
+                r#"{"result":{"success":false,"success":true}}"#,
+                "unknown",
+                "uncertain",
+            ),
+            (
+                r#"{"result":{"success":true,"extra":{"$serde_json::private::Number":"5"}}}"#,
+                "unknown",
+                "uncertain",
+            ),
+            ("{", "unknown", "uncertain"),
+            (&nested(62), "success", "succeeded"),
+            (&nested(63), "unknown", "succeeded"),
+        ];
+        for (body, _, status) in cases {
+            let trace = session.invocation("flow", Some(Platform::Ios)).unwrap();
+            let raw = body.replacen('{', r#"{"jsonrpc":"2.0","id":1,"#, 1);
+            let (http, server) = serve_reply(&raw, Some(&trace));
+            let (report, _, _) = execute(
+                &flow,
+                Ok(http),
+                &AtomicBool::new(false),
+                flow.deadline(),
+                &|| true,
+                None,
+            );
+            server.join().unwrap();
+            assert_eq!(report["steps"][0]["status"], status);
+            trace.finish(0);
+        }
+        assert!(session.close());
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let responses = contents
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["stage"] == "response.process")
+            .map(|event| {
+                assert_eq!(event["outcome"], "returned");
+                event["operationOutcome"].clone()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(responses, cases.map(|(_, outcome, _)| outcome));
     }
 
     #[test]

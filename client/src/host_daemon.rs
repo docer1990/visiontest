@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use visiontest::host_operations::OperationStop;
+use visiontest::trace::{DIAGNOSTIC, Session, Span};
 
 const POLL: Duration = Duration::from_millis(25);
 const IDLE: Duration = Duration::from_secs(15 * 60);
@@ -50,6 +52,8 @@ pub(crate) struct Request {
     socket: UnixStream,
     accepted: Instant,
     pub(crate) cancelled: AtomicBool,
+    pub(crate) trace: Option<Span>,
+    trace_failed: bool,
 }
 
 impl Request {
@@ -61,10 +65,26 @@ impl Request {
                 id: "test".into(),
                 socket,
                 accepted: Instant::now(),
+                trace: None,
+                trace_failed: false,
                 cancelled: AtomicBool::new(false),
             },
             client,
         )
+    }
+
+    fn finish_trace(&self, code: u8, stop: Option<OperationStop>, stderr: &mut String) {
+        if let Some(span) = &self.trace {
+            host_dispatch::finish_span(span, code, stop);
+        }
+        if self.trace_failed
+            || self
+                .trace
+                .as_ref()
+                .is_some_and(|span| !span.close_session())
+        {
+            stderr.insert_str(0, &format!("{DIAGNOSTIC}\n"));
+        }
     }
 
     fn id(&self) -> &str {
@@ -267,6 +287,7 @@ impl Host<'_> {
         stream: UnixStream,
         message: Value,
     ) -> Result<()> {
+        let entry = Instant::now();
         let id = request_id(&message)?;
         let flow = message["arguments"][0] == "flow";
         if flow {
@@ -284,6 +305,31 @@ impl Host<'_> {
             }
             state.preparing += 1;
         }
+        let path = message["tracePath"]
+            .as_str()
+            .filter(|path| !path.trim().is_empty());
+        let trace = path.and_then(|path| {
+            use visiontest::read_operations::Platform;
+            let file = Path::new(message["cwd"].as_str()?).join(path);
+            // Only the elapsed client interval crosses the process boundary.
+            let origin = message["traceClientPrepareNs"]
+                .as_u64()
+                .filter(|&ns| ns <= i64::MAX as u64)
+                .and_then(|ns| entry.checked_sub(Duration::from_nanos(ns)))
+                .unwrap_or(entry);
+            let session = Session::open(&file, "cli", self.version, origin).ok()?;
+            let platform = match message["tracePlatform"].as_str() {
+                Some("android") => Some(Platform::Android),
+                Some("ios") => Some(Platform::Ios),
+                _ => None,
+            };
+            session.invocation_at(
+                crate::trace_operation(message["arguments"][0].as_str().unwrap_or("")),
+                platform,
+                entry,
+            )
+        });
+        let trace_failed = path.is_some() && trace.is_none();
         let job = host_dispatch::prepare(
             &message,
             &|| file_cancelled(&self.closed, &stream),
@@ -294,9 +340,20 @@ impl Host<'_> {
             state.preparing -= 1;
             state.last_activity = Instant::now();
         }
+        if let Some(span) = &trace {
+            span.prepared(job.as_ref().err().map_or(0, |error| error.code));
+        }
         let job = match job {
             Ok(job) => job,
-            Err(error) => return respond(connection, id, error.code, "", &error.message, false),
+            Err(mut error) => {
+                if let Some(span) = &trace {
+                    span.finish(error.code);
+                }
+                if trace_failed || trace.is_some_and(|span| !span.close_session()) {
+                    error.message.insert_str(0, &format!("{DIAGNOSTIC}\n"));
+                }
+                return respond(connection, id, error.code, "", &error.message, false);
+            }
         };
         // A cancellation or disconnect may have arrived while parsing a large
         // flow or reading its file. No further input is legal after preflight.
@@ -307,6 +364,8 @@ impl Host<'_> {
             id: id.to_owned(),
             socket: stream,
             accepted: Instant::now(),
+            trace,
+            trace_failed,
             cancelled: AtomicBool::new(false),
         });
         drop(message);
@@ -325,17 +384,13 @@ impl Host<'_> {
             }
         };
         if !admitted {
-            return respond(
-                connection,
-                request.id(),
-                1,
-                "",
-                "Daemon busy; request was not executed",
-                false,
-            );
+            let mut message = "Daemon busy; request was not executed".to_owned();
+            request.finish_trace(1, None, &mut message);
+            return respond(connection, request.id(), 1, "", &message, false);
         }
         if let Ok(Some(job)) = self.wait_for_control(&request, queue_deadline) {
-            let (code, stdout, stderr) = job.expired(&request.cancelled).streams;
+            let (code, stdout, mut stderr) = job.expired(&request.cancelled).streams;
+            request.finish_trace(code, Some(OperationStop::Timeout), &mut stderr);
             return respond(connection, request.id(), code, &stdout, &stderr, false);
         }
         // Losing the control socket cancels any in-flight operation.
@@ -413,17 +468,20 @@ impl Host<'_> {
         }
         let connection = Connection::new(request.socket.try_clone()?, &request.cancelled)?;
         if Instant::now() >= job.queue_deadline(request.accepted + QUEUE_AGE) {
-            let (code, stdout, stderr) = job.expired(&request.cancelled).streams;
+            let (code, stdout, mut stderr) = job.expired(&request.cancelled).streams;
+            request.finish_trace(code, Some(OperationStop::Timeout), &mut stderr);
             return respond(&connection, request.id(), code, &stdout, &stderr, false);
         }
         let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             execute(job, request, &self.fences)
         }))
         .unwrap_or_else(|_| ExecutionOutput {
+            stop: None,
             streams: (1, String::new(), "Daemon execution failed".into()),
             received_reply: false,
         });
-        let (code, stdout, stderr) = output.streams;
+        let (code, stdout, mut stderr) = output.streams;
+        request.finish_trace(code, output.stop, &mut stderr);
         respond(
             &connection,
             request.id(),
@@ -599,7 +657,9 @@ mod tests {
     fn confirmed_tap_failure_reaches_completion_frame() -> Result<()> {
         let output = ExecutionOutput::from(visiontest::host_operations::OperationFailure {
             code: 1,
+            stop: None,
             http_status: None,
+            mcp_failure: None,
             message: "Element tap failed: blocked".into(),
             uncertain: false,
             received_reply: true,
@@ -670,6 +730,44 @@ mod tests {
     }
 
     #[test]
+    fn daemon_preparation_includes_the_forwarded_client_interval() -> Result<()> {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut message = request(json!({}));
+        message["arguments"] = json!(["get_device_info"]);
+        let mut trace = crate::CliTrace {
+            path: Some(path.to_string_lossy().into_owned()),
+            entry: Instant::now() - Duration::from_secs(2),
+            version: "test",
+            operation: "get_device_info",
+            platform: None,
+            span: None,
+            stop: None,
+            failed: false,
+        };
+        trace.forward(&mut message);
+        let (_client, server) = UnixStream::pair()?;
+        let interrupted = AtomicBool::new(false);
+        let connection = Connection::new(server.try_clone()?, &interrupted)?;
+        test_host("test").handle_execution(&connection, server, message.clone())?;
+        let text = std::fs::read_to_string(&path)?;
+        std::fs::remove_file(path)?;
+        let records = text
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let stage = |name: &str| records.iter().find(|r| r["stage"] == name).unwrap();
+        let prepare = stage("cli.prepare");
+        assert_eq!(prepare["startOffsetNs"], 0);
+        assert!(prepare["durationNs"].as_u64().unwrap() >= 2_000_000_000);
+        assert_eq!(
+            stage("invocation")["startOffsetNs"],
+            message["traceClientPrepareNs"]
+        );
+        assert_eq!(prepare["errorCategory"], "validation");
+        Ok(())
+    }
+
+    #[test]
     fn preflight_detects_pending_cancellation_and_disconnect() -> Result<()> {
         let (client, server) = UnixStream::pair()?;
         assert!(!control_pending(&server)?);
@@ -722,6 +820,8 @@ mod tests {
             id: "my-request".into(),
             socket,
             accepted: Instant::now(),
+            trace: None,
+            trace_failed: false,
             cancelled: AtomicBool::new(false),
         });
         peer.send(&json!({"kind":"cancel","requestId":request.id()}))?;
@@ -741,6 +841,8 @@ mod tests {
                 id: "my-request".into(),
                 socket,
                 accepted: Instant::now(),
+                trace: None,
+                trace_failed: false,
                 cancelled: AtomicBool::new(false),
             };
             assert!(request.can_send());
@@ -765,6 +867,8 @@ mod tests {
             id: "my-request".into(),
             socket,
             accepted: Instant::now(),
+            trace: None,
+            trace_failed: false,
             cancelled: AtomicBool::new(false),
         };
         assert!(request.can_send());
@@ -799,6 +903,8 @@ mod tests {
             id: "my-request".into(),
             socket,
             accepted: Instant::now(),
+            trace: None,
+            trace_failed: false,
             cancelled: AtomicBool::new(false),
         };
         thread::sleep(Duration::from_millis(2));
@@ -829,6 +935,8 @@ mod tests {
                 id: "my-request".into(),
                 socket,
                 accepted: Instant::now(),
+                trace: None,
+                trace_failed: false,
                 cancelled: AtomicBool::new(false),
             };
             let interrupted = AtomicBool::new(false);
@@ -843,6 +951,7 @@ mod tests {
             let result = host.execute(&pending, job, &|_, _, _| {
                 dispatched.store(true, Ordering::Relaxed);
                 ExecutionOutput {
+                    stop: None,
                     streams: (0, String::new(), String::new()),
                     received_reply: false,
                 }
@@ -868,6 +977,7 @@ mod tests {
             }
             cancelled.send(flag.load(Ordering::Relaxed)).unwrap();
             ExecutionOutput {
+                stop: None,
                 streams: (0, String::new(), String::new()),
                 received_reply: false,
             }

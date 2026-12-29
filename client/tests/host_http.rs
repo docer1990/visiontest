@@ -245,3 +245,232 @@ fn preexisting_cancel_and_expired_deadline_do_not_connect() {
         matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
     );
 }
+
+#[test]
+fn incomplete_upload_does_not_credit_the_entire_request() {
+    use visiontest::trace::Session;
+    let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let session = Session::open(&path, "cli", "test", Instant::now()).unwrap();
+    let invocation = session.invocation("get_device_info", None).unwrap();
+    let (listener, address) = listener();
+    let client = HostHttp::new(address)
+        .unwrap()
+        .with_trace(Some(&invocation));
+    let body = vec![b'x'; 16 * 1024 * 1024];
+    let end = Instant::now() + Duration::from_millis(500);
+    // Let TCP accept the connection without draining the receive window.
+    let error = client
+        .post_json(&body, end, &AtomicBool::new(false))
+        .unwrap_err();
+    drop(listener);
+    assert!(matches!(
+        error,
+        HttpError::Deadline {
+            possibly_dispatched: true
+        }
+    ));
+    invocation.timeout();
+    assert!(session.close());
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let exchange = text
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|r| r["stage"] == "http.exchange")
+        .unwrap();
+    let sent = exchange["metrics"]["requestBytes"].as_u64().unwrap();
+    assert!(sent > 0 && sent < body.len() as u64, "{sent}");
+    assert!(exchange["metrics"].get("responseBytes").is_none());
+}
+
+#[test]
+fn traced_body_failures_preserve_received_timing_and_original_error() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde_json::{Value, json};
+    use visiontest::read_operations::Platform;
+    use visiontest::trace::Session;
+
+    let path = std::env::temp_dir().join(format!("vt-{}.jsonl", uuid::Uuid::new_v4()));
+    let session = Session::open(&path, "cli", "test", Instant::now()).unwrap();
+    let invocation = session
+        .invocation("get_device_info", Some(Platform::Ios))
+        .unwrap();
+    let (listener, address) = listener();
+    let server = thread::spawn(move || {
+        for stall in [false, true] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (headers, body) = read_request(&mut stream);
+            assert_eq!(body, REQUEST);
+            let (invocation, request) = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("x-visiontest-trace: v1;"))
+                .unwrap()
+                .split_once(';')
+                .unwrap();
+            let timing = json!({"version":1,"invocationId":invocation,"requestSpanId":request,
+                "spans":[],"missingStages":[]});
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nX-VisionTest-Timing: {}\r\nContent-Length: 2\r\n\r\n{{",
+                URL_SAFE_NO_PAD.encode(timing.to_string())
+            )
+            .unwrap();
+            if stall {
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            }
+        }
+    });
+    let client = HostHttp::new(address)
+        .unwrap()
+        .with_trace(Some(&invocation));
+    let cancelled = AtomicBool::new(false);
+    assert!(matches!(
+        client.post_json(REQUEST, deadline(), &cancelled),
+        Err(HttpError::Transport {
+            possibly_dispatched: true,
+            ..
+        })
+    ));
+    let end = Instant::now() + Duration::from_millis(250);
+    assert!(matches!(
+        client.post_json(REQUEST, end, &cancelled),
+        Err(HttpError::Deadline {
+            possibly_dispatched: true
+        })
+    ));
+    server.join().unwrap();
+    invocation.finish(1);
+    assert!(session.close());
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let records = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let native = records
+        .iter()
+        .filter(|v| v["type"] == "native.timing")
+        .collect::<Vec<_>>();
+    assert_eq!(native.len(), 2);
+    for (record, outcome) in native.iter().zip(["thrown", "timeout"]) {
+        assert_eq!(record["status"], "available");
+        let host = records
+            .iter()
+            .find(|span| {
+                span["stage"] == "http.exchange" && span["spanId"] == record["requestSpanId"]
+            })
+            .unwrap();
+        assert_eq!(host["outcome"], outcome);
+        assert_eq!(
+            host["metrics"],
+            json!({"requestBytes":REQUEST.len(),"responseBytes":1})
+        );
+    }
+}
+
+#[test]
+fn traced_requests_import_only_correlated_native_metadata_and_preserve_bodies() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde_json::{Value, json};
+    use visiontest::read_operations::Platform;
+    use visiontest::trace::Session;
+    let path = std::env::temp_dir().join(format!("vt-{}.jsonl", uuid::Uuid::new_v4()));
+    let session = Session::open(&path, "cli", "test", Instant::now()).unwrap();
+    let invocation = session
+        .invocation("get_device_info", Some(Platform::Ios))
+        .unwrap();
+    let (listener, address) = listener();
+    let server = thread::spawn(move || {
+        for expected in [
+            "available",
+            "invalid",
+            "mismatched",
+            "missing",
+            "unsupported",
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (headers, body) = read_request(&mut stream);
+            assert_eq!(body, REQUEST);
+            let header = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("x-visiontest-trace: "))
+                .unwrap();
+            let ids: Vec<_> = header.split(';').collect();
+            assert_eq!(ids.len(), 3);
+            assert_eq!(ids[0], "v1");
+            assert!(
+                ids[1..]
+                    .iter()
+                    .all(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+            );
+            let mut timing = json!({"version":1,"invocationId":ids[1],"requestSpanId":ids[2],
+                "spans":[{"spanId":"12345678901234567890123456789012","parentSpanId":null,"stage":"request","startOffsetNs":0,"durationNs":25,"outcome":"returned","metrics":{"requestBytes":6}}],
+                "missingStages":["ui_sync"]});
+            match expected {
+                "invalid" => timing["spans"][0]["stage"] = json!("private-raw-text"),
+                "mismatched" => timing["requestSpanId"] = json!("12345678901234567890123456789012"),
+                "unsupported" => timing["version"] = json!(2),
+                _ => (),
+            }
+            let extra = if expected == "missing" {
+                String::new()
+            } else {
+                format!(
+                    "X-VisionTest-Timing: {}\r\n",
+                    URL_SAFE_NO_PAD.encode(timing.to_string())
+                )
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\n{extra}Content-Length: 2\r\n\r\n{{}}"
+            )
+            .unwrap();
+        }
+    });
+    let client = HostHttp::new(address)
+        .unwrap()
+        .with_trace(Some(&invocation));
+    for _ in 0..5 {
+        assert_eq!(
+            client
+                .post_json(REQUEST, deadline(), &AtomicBool::new(false))
+                .unwrap(),
+            b"{}"
+        );
+    }
+    server.join().unwrap();
+    invocation.finish(0);
+    assert!(session.close());
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(!text.contains("private-raw-text"));
+    let records = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let native: Vec<_> = records
+        .iter()
+        .filter(|v| v["type"] == "native.timing")
+        .collect();
+    assert_eq!(native.len(), 5);
+    assert_eq!(native[0]["spans"][0]["metrics"]["requestBytes"], 6);
+    for (n, status) in native.iter().zip([
+        "available",
+        "invalid",
+        "mismatched",
+        "missing",
+        "unsupported",
+    ]) {
+        assert_eq!(n["status"], status);
+        let host = records
+            .iter()
+            .find(|r| r["spanId"] == n["requestSpanId"])
+            .unwrap();
+        assert_eq!(host["stage"], "http.exchange");
+        assert_eq!(
+            host["metrics"],
+            json!({"requestBytes":REQUEST.len(),"responseBytes":2})
+        );
+        assert_eq!(host["invocationId"], n["invocationId"]);
+    }
+}

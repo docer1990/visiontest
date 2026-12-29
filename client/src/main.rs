@@ -16,7 +16,11 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, atomic::AtomicBool};
+use std::time::Instant;
 use std::{env, fs};
+use visiontest::host_operations::OperationStop;
+use visiontest::read_operations::Platform;
+use visiontest::trace::{DIAGNOSTIC, Session, Span};
 
 const BUILD: &str = include_str!(concat!(env!("OUT_DIR"), "/daemon-build.sha256"));
 const VERSION: &str = include_str!(concat!(env!("OUT_DIR"), "/version"));
@@ -77,6 +81,7 @@ fn route(arguments: &[String]) -> Route<'_> {
 }
 
 fn run() -> Result<u8> {
+    let entry = Instant::now();
     let arguments = env::args_os()
         .skip(1)
         .map(|arg| {
@@ -85,7 +90,7 @@ fn run() -> Result<u8> {
         })
         .collect::<Result<Vec<_>>>()?;
     if env::var_os("VISIONTEST_EXPERIMENTAL_RUST_HOST").is_some_and(|value| value == "1") {
-        return run_rust_host(arguments);
+        return run_rust_host(arguments, entry);
     }
     let version = VERSION.trim();
     let build = BUILD.trim();
@@ -377,15 +382,126 @@ fn standalone_output_code(output: &str, confirmed_action: bool) -> u8 {
     }
 }
 
-fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
-    use sha2::{Digest, Sha256};
+fn trace_operation(command: &str) -> &'static str {
+    match command {
+        "--help" | "-h" => "help",
+        "--version" => "version",
+        "daemon" | "serve" => "other",
+        _ => include_str!("root_help.txt")
+            .lines()
+            .filter_map(|line| line.strip_prefix("  ")?.split_ascii_whitespace().next())
+            .find(|name| !name.starts_with('-') && *name == command)
+            .unwrap_or("other"),
+    }
+}
+
+struct CliTrace<'a> {
+    path: Option<String>,
+    entry: Instant,
+    version: &'a str,
+    operation: &'static str,
+    platform: Option<Platform>,
+    span: Option<Span>,
+    stop: Option<OperationStop>,
+    failed: bool,
+}
+impl CliTrace<'_> {
+    fn start(&mut self, code: u8) {
+        let Some(path) = self.path.take() else {
+            return;
+        };
+        match Session::open(Path::new(&path), "cli", self.version, self.entry) {
+            Ok(session) => {
+                self.span = session.invocation(self.operation, self.platform);
+                if let Some(span) = &self.span {
+                    span.prepared(code);
+                }
+            }
+            Err(_) => self.failed = true,
+        }
+    }
+
+    fn forward(&mut self, request: &mut Value) {
+        if let Some(path) = self.path.take() {
+            request["tracePath"] = Value::from(path);
+            request["traceClientPrepareNs"] = json!(self.entry.elapsed().as_nanos());
+            request["tracePlatform"] = json!(self.platform.map(|p| match p {
+                Platform::Android => "android",
+                Platform::Ios => "ios",
+            }));
+        }
+    }
+
+    fn finish(mut self, code: u8) {
+        self.start(code);
+        if let Some(span) = self.span {
+            host_dispatch::finish_span(&span, code, self.stop);
+            self.failed = !span.close_session();
+        }
+        if self.failed {
+            let _ = writeln!(io::stderr().lock(), "{DIAGNOSTIC}");
+        }
+    }
+}
+
+fn run_rust_host(mut arguments: Vec<String>, entry: Instant) -> Result<u8> {
     let version = if VERSION.trim().is_empty() {
         env!("CARGO_PKG_VERSION")
     } else {
         VERSION.trim()
     };
+    if arguments.is_empty() || arguments[0] == "serve" {
+        host_mcp::serve(version, install_signal_handlers(true)?.as_ref(), entry)?;
+        return Ok(0);
+    }
+    let mut path = None;
+    let mut index = 0;
+    while let Some(arg) = arguments.get(index) {
+        if arg == "--standalone" {
+            index += 1;
+            continue;
+        }
+        let value = if arg == "--trace-performance" {
+            arguments.remove(index);
+            (index < arguments.len()).then(|| arguments.remove(index))
+        } else if let Some(path) = arg.strip_prefix("--trace-performance=") {
+            let path = path.to_owned();
+            arguments.remove(index);
+            Some(path)
+        } else {
+            break;
+        };
+        let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "--trace-performance must specify a nonblank local path"
+            );
+            return Ok(2);
+        };
+        path = Some(value);
+    }
+    let command = arguments.get(index).map_or("", String::as_str);
+    let mut trace = CliTrace {
+        path,
+        version,
+        entry,
+        operation: trace_operation(command),
+        platform: None,
+        span: None,
+        stop: None,
+        failed: false,
+    };
+    let result = run_host_command(arguments, version, &mut trace);
+    trace.finish(result.as_ref().copied().unwrap_or(1));
+    result
+}
+
+fn run_host_command(arguments: Vec<String>, version: &str, trace: &mut CliTrace<'_>) -> Result<u8> {
+    use sha2::{Digest, Sha256};
     if arguments.first().is_some_and(|command| command == "init") {
-        return host_init::run(&arguments, &env::current_dir()?, version);
+        return host_init::run(&arguments, &env::current_dir()?, version, |code| {
+            trace.start(code)
+        });
     }
     if host_flow::help_requested(&arguments) {
         return Ok(standalone_output_code(
@@ -394,21 +510,15 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
         ));
     }
     let internal_daemon = arguments == ["--internal-rust-daemon-host"];
-    let interrupted = install_signal_handlers(!internal_daemon)?;
     if matches!(arguments.as_slice(), [mode, command, ..] if mode == "--standalone" && command == "flow")
     {
-        return host_flow::run_standalone(&arguments, &interrupted);
+        // Recording cleanup can outlive the blocked-output watchdog.
+        let interrupted = install_signal_handlers(false)?;
+        return host_flow::run_standalone(&arguments, &interrupted, trace);
     }
+    let interrupted = install_signal_handlers(!internal_daemon)?;
 
     match arguments.as_slice() {
-        [] => {
-            host_mcp::serve(version, &interrupted)?;
-            return Ok(0);
-        }
-        [arg, ..] if arg == "serve" => {
-            host_mcp::serve(version, &interrupted)?;
-            return Ok(0);
-        }
         [arg] if arg == "--version" => {
             writeln!(io::stdout().lock(), "visiontest version {version}")?;
             return Ok(0);
@@ -436,6 +546,8 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
             }
         };
         let cwd = env::current_dir()?;
+        trace.platform = Some(command.platform());
+        trace.start(0);
         let action = command.is_action();
         return Ok(
             match host_dispatch::run_operation(
@@ -445,6 +557,7 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
                 || true,
                 &caller_environment(),
                 host_dispatch::CliMode::Standalone,
+                trace.span.as_ref(),
             ) {
                 Ok(mut output) => {
                     output.push('\n');
@@ -452,6 +565,7 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
                 }
                 Err(error) => {
                     let _ = writeln!(io::stderr().lock(), "{}", error.message);
+                    trace.stop = error.stop;
                     error.code
                 }
             },
@@ -468,7 +582,10 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
                 writeln!(io::stdout().lock(), "{LIFECYCLE_USAGE}")?;
                 return Ok(0);
             }
-            ["start" | "status" | "stop"] | ["start" | "status" | "stop", "--json"] => false,
+            ["start" | "status" | "stop"] | ["start" | "status" | "stop", "--json"] => {
+                trace.start(0);
+                false
+            }
             _ => {
                 let _ = writeln!(io::stderr().lock(), "{LIFECYCLE_USAGE}");
                 return Ok(2);
@@ -478,7 +595,10 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
         false
     } else if arguments.first().is_some_and(|arg| arg == "flow") {
         match host_flow::parse(&arguments) {
-            Ok(flow) => flow.requires_stdin(),
+            Ok(flow) => {
+                trace.platform = Some(flow.platform);
+                flow.requires_stdin()
+            }
             Err(error) => {
                 let _ = writeln!(io::stderr().lock(), "{error:#}");
                 return Ok(host_flow::preflight_code(&error));
@@ -489,9 +609,12 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
             write!(io::stdout().lock(), "{help}")?;
             return Ok(0);
         }
-        if let Err(error) = visiontest::host_cli::parse_command(&arguments) {
-            let _ = writeln!(io::stderr().lock(), "{}", error.message);
-            return Ok(error.code);
+        match visiontest::host_cli::parse_command(&arguments) {
+            Ok(command) => trace.platform = Some(command.platform()),
+            Err(error) => {
+                let _ = writeln!(io::stderr().lock(), "{}", error.message);
+                return Ok(error.code);
+            }
         }
         false
     };
@@ -566,8 +689,9 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
             let show_progress = route == Route::StartServer
                 && io::stderr().is_terminal()
                 && env::var_os("TERM").is_none_or(|term| term != "dumb");
-            let request = execution_request(arguments)?;
+            let mut request = execution_request(arguments)?;
             let connection = connect(start()?, true)?;
+            trace.forward(&mut request);
             if stdin_flow {
                 connection.execute_stdin_flow(request)
             } else {
@@ -579,25 +703,32 @@ fn run_rust_host(arguments: Vec<String>) -> Result<u8> {
 
 fn install_signal_handlers(bound_output_write: bool) -> Result<Arc<AtomicBool>> {
     let interrupted = Arc::new(AtomicBool::new(false));
-    if bound_output_write {
-        signal_hook::flag::register_conditional_shutdown(
-            libc::SIGALRM,
-            1,
-            Arc::clone(&interrupted),
-        )?;
-    }
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         signal_hook::flag::register(signal, Arc::clone(&interrupted))?;
-        if bound_output_write {
-            // SAFETY: alarm is async-signal-safe and bounds cancellation during a blocked write.
-            unsafe {
-                signal_hook::low_level::register(signal, || {
-                    libc::alarm(2);
-                })?;
-            }
-        }
+    }
+    if bound_output_write {
+        bound_output_on_interrupt(&interrupted)?;
     }
     Ok(interrupted)
+}
+
+fn bound_output_on_interrupt(interrupted: &Arc<AtomicBool>) -> Result<()> {
+    signal_hook::flag::register_conditional_shutdown(libc::SIGALRM, 1, Arc::clone(interrupted))?;
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: alarm is async-signal-safe and bounds cancellation during a blocked write.
+        unsafe {
+            signal_hook::low_level::register(signal, || {
+                libc::alarm(2);
+            })?;
+        }
+    }
+    if interrupted.load(std::sync::atomic::Ordering::Acquire) {
+        // SAFETY: a signal may already have arrived during recording finalization.
+        unsafe {
+            libc::alarm(2);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

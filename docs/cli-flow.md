@@ -251,6 +251,13 @@ path in the report; partial valid video may survive a failed recording. Validati
 does not guarantee that protected content is visible. Video bytes are never
 embedded in the report.
 
+With the experimental Rust host, a recorded flow creates an owner-only
+invocation directory (`0700`) and publishes the video with mode `0600`.
+Recording on iOS requires a nonblank string UDID from the simulator inventory.
+On Android, a failed transfer leaves the remote video available for recovery
+when possible. The diagnostic includes its path. If the recorder itself fails,
+the host attempts to remove its temporary files after confirming it has stopped.
+
 Preflight failures produce stderr diagnostics and empty stdout. Once execution
 begins, JSON mode emits a report even when a step throws. Diagnostics stay on
 stderr. This differs from individual commands, which leave stdout empty on thrown

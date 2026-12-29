@@ -1,4 +1,4 @@
-Usage: visiontest [--standalone] <command> [options]
+Usage: visiontest [--trace-performance PATH] [--standalone] <command> [options]
 
 Use -p android or -p ios for device commands.
 Run visiontest <command> --help for device command options.
@@ -46,6 +46,7 @@ Workflows and tools
   serve                      Run the MCP server over standard input and output
 
 Options
+  --trace-performance PATH   Append host performance spans to a local JSONL file
   --standalone               Run device commands without the daemon
   -h, --help                 Show this help
   --version                  Show the installed version

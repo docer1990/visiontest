@@ -1,15 +1,16 @@
 mod android;
-mod devices;
+pub(crate) mod devices;
 mod ios;
 
 use crate::host_http::HostHttp;
-use crate::host_operations::OperationFailure;
-use crate::host_process::{collect_output, resolve_executable};
+use crate::host_operations::{McpFailure, OperationFailure, OperationStop};
+use crate::host_process::{InventoryStop, collect_output, resolve_executable};
 use crate::read_operations::Platform;
 use crate::target_admission::caller_adb;
+use crate::trace::{Span, Stage};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,7 @@ pub enum Mode {
 pub const MCP_FENCED: &str = "Platform fenced after an uncertain action. Inspect the UI and restart the native backend and MCP session before further actions.";
 
 pub struct Context<'a> {
+    pub trace: Option<&'a crate::trace::Span>,
     pub platform: Platform,
     pub cwd: &'a Path,
     pub environment: &'a BTreeMap<String, String>,
@@ -62,7 +64,9 @@ fn failure(message: impl Into<String>) -> OperationFailure {
         message: message.into(),
         uncertain: false,
         received_reply: false,
+        stop: None,
         http_status: None,
+        mcp_failure: None,
     }
 }
 
@@ -114,7 +118,37 @@ fn code_root() -> Option<PathBuf> {
     project_root(std::env::current_exe().ok()?.parent()?)
 }
 
+pub fn trace_output(
+    parent: Option<&Span>,
+    stage: Stage,
+    run: impl FnOnce() -> anyhow::Result<Output>,
+) -> anyhow::Result<Output> {
+    let span = parent.map(|parent| parent.child(stage));
+    let result = run();
+    if let Some(span) = span {
+        match &result {
+            Ok(output) if stage == Stage::Simctl && output.status.code().is_some() => {
+                span.operation_outcome(output.status.success());
+                span.finish(0);
+            }
+            Ok(output) => span.finish(u8::from(!output.status.success())),
+            Err(error) => match error.downcast_ref::<InventoryStop>() {
+                Some(InventoryStop::Cancelled) => span.cancelled(),
+                Some(InventoryStop::Timeout) => span.timeout(),
+                None => span.finish(1),
+            },
+        }
+    }
+    result
+}
+
 impl Context<'_> {
+    fn operation_outcome(&self, success: bool) {
+        if let Some(span) = self.trace {
+            span.operation_outcome(success);
+        }
+    }
+
     pub fn execute(&self, op: &Operation, json: bool) -> Result<String> {
         self.check()?;
         let result = match op {
@@ -127,13 +161,12 @@ impl Context<'_> {
             },
         };
         match (self.platform, result) {
-            (Platform::Android, Err(error)) if error.message == "Unable to start ADB" => {
-                reported_error(
-                    self,
-                    error.message,
-                    "ADB initialization failed",
-                    "ERR_ADB_INIT",
-                )
+            (Platform::Android, Err(error))
+                if self.mode == Mode::Mcp
+                    && error.stop.is_none()
+                    && matches!(error.mcp_failure, Some(McpFailure::AdbInit)) =>
+            {
+                Ok(McpFailure::AdbInit.render(&error.message))
             }
             (Platform::Ios, Err(error)) if error.http_status.is_some() => reported_error(
                 self,
@@ -166,9 +199,15 @@ impl Context<'_> {
 
     fn check(&self) -> Result<()> {
         if self.cancelled.load(Ordering::Acquire) || !(self.can_send)() {
-            Err(failure("Request cancelled"))
+            Err(OperationFailure {
+                stop: Some(OperationStop::Cancelled),
+                ..failure("Request cancelled")
+            })
         } else if Instant::now() >= self.deadline {
-            Err(failure("Operation deadline exceeded"))
+            Err(OperationFailure {
+                stop: Some(OperationStop::Timeout),
+                ..failure("Operation deadline exceeded")
+            })
         } else {
             Ok(())
         }
@@ -176,7 +215,7 @@ impl Context<'_> {
 
     fn healthy(&self) -> bool {
         self.check().is_ok()
-            && HostHttp::for_platform(self.platform).is_ok_and(|http| {
+            && HostHttp::traced(self.platform, self.trace).is_ok_and(|http| {
                 http.health(
                     self.deadline.min(Instant::now() + Duration::from_secs(5)),
                     self.cancelled,
@@ -224,14 +263,35 @@ impl Context<'_> {
         Ok(cmd)
     }
 
+    fn timed<T>(&self, stage: Stage, run: impl FnOnce(&Context<'_>) -> Result<T>) -> Result<T> {
+        let span = self.trace.map(|trace| trace.child(stage));
+        let result = run(&Context {
+            trace: span.as_ref(),
+            ..*self
+        });
+        if let Some(span) = span {
+            let error = result.as_ref().err();
+            match error.and_then(|e| e.stop) {
+                Some(OperationStop::Cancelled) => span.cancelled(),
+                Some(OperationStop::Timeout) => span.timeout(),
+                None if self.cancelled.load(Ordering::Acquire) => span.cancelled(),
+                None if error.is_some() && Instant::now() >= self.deadline => span.timeout(),
+                None => span.finish(error.map_or(0, |e| e.code)),
+            }
+        }
+        result
+    }
+
     fn spawn_adb(&self, args: &[&str]) -> Result<Child> {
         let mut cmd = self.adb_command(args)?;
         self.check()?;
-        cmd.spawn().map_err(|e| failure(e.to_string()))
+        self.timed(Stage::ProcessLaunch, |_| {
+            cmd.spawn().map_err(|e| failure(e.to_string()))
+        })
     }
 
     fn adb(&self, args: &[&str]) -> Result<String> {
-        self.output(&mut self.adb_command(args)?, false, 5)
+        self.output(Stage::Adb, &mut self.adb_command(args)?, false, 5)
     }
 
     fn launch_adb(&self, args: &[&str]) -> Result<String> {
@@ -239,7 +299,7 @@ impl Context<'_> {
             ["-s", _, "install" | "forward", ..] => 60,
             _ => 5,
         };
-        self.output(&mut self.adb_command(args)?, true, timeout)
+        self.output(Stage::Adb, &mut self.adb_command(args)?, true, timeout)
     }
 
     fn simctl(&self, args: &[&str]) -> Result<String> {
@@ -253,27 +313,39 @@ impl Context<'_> {
             return Err(failure(MCP_FENCED));
         }
         self.output(
+            Stage::Simctl,
             self.command("xcrun")?.arg("simctl").args(args),
             mutation,
             timeout,
         )
     }
 
-    fn output(&self, cmd: &mut Command, mutation: bool, timeout: u64) -> Result<String> {
+    fn output(
+        &self,
+        stage: Stage,
+        cmd: &mut Command,
+        mutation: bool,
+        timeout: u64,
+    ) -> Result<String> {
         self.check()?;
-        let mut child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| failure(e.to_string()))?;
-        let deadline = self
-            .deadline
-            .min(Instant::now() + Duration::from_secs(timeout));
-        let output = collect_output(&mut child, deadline, self.cancelled).map_err(|e| {
-            if mutation {
-                uncertain(failure(e.to_string()))
+        let mut dispatched = false;
+        let output = trace_output(self.trace, stage, || {
+            let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+            dispatched = true;
+            let deadline = self
+                .deadline
+                .min(Instant::now() + Duration::from_secs(timeout));
+            collect_output(&mut child, deadline, self.cancelled)
+        })
+        .map_err(|e| {
+            let error = OperationFailure {
+                stop: OperationStop::from_inventory(&e),
+                ..failure(e.to_string())
+            };
+            if mutation && dispatched {
+                uncertain(error)
             } else {
-                failure(e.to_string())
+                error
             }
         })?;
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();

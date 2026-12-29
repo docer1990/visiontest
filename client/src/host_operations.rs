@@ -1,18 +1,81 @@
 use crate::host_cli::HostCommand;
 use crate::host_http::{HostHttp, HttpError};
-use crate::inspection::{Inspection, InspectionOutput, Operation};
+use crate::inspection::{Inspection, InspectionOutput, Operation, WaitCompletion};
 use crate::read_operations::Platform;
+use crate::trace::{Metric, Span, Stage};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod flow_read;
+pub use flow_read::{FlowReadFailure, flow_read};
+
+use crate::trace::trace_result;
+
+#[derive(Debug)]
+pub enum McpFailure {
+    WaitTimeout,
+    WaitProtocol,
+    AdbInit,
+}
+
+impl McpFailure {
+    pub fn render(self, message: &str) -> String {
+        match self {
+            Self::WaitTimeout => format!("Operation timed out: {message} [Code: ERR_TIMEOUT]"),
+            Self::WaitProtocol => {
+                format!("Command execution failed (code: -1): {message} [Code: ERR_CMD_FAILED]")
+            }
+            Self::AdbInit => format!("ADB initialization failed: {message} [Code: ERR_ADB_INIT]"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct OperationFailure {
+    pub mcp_failure: Option<McpFailure>,
     pub code: u8,
+    pub stop: Option<OperationStop>,
     pub http_status: Option<u16>,
     pub message: String,
     pub uncertain: bool,
     pub received_reply: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationStop {
+    Timeout,
+    Cancelled,
+}
+
+impl OperationStop {
+    pub fn from_inventory(error: &anyhow::Error) -> Option<Self> {
+        use crate::host_process::InventoryStop;
+        match error.downcast_ref::<InventoryStop>()? {
+            InventoryStop::Cancelled => Some(Self::Cancelled),
+            InventoryStop::Timeout => Some(Self::Timeout),
+        }
+    }
+
+    fn from_http(error: &HttpError) -> Option<Self> {
+        match error {
+            HttpError::Deadline { .. } => Some(Self::Timeout),
+            HttpError::Cancelled { .. } => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    fn failure(self, message: String) -> OperationFailure {
+        OperationFailure {
+            stop: Some(self),
+            ..failure(message)
+        }
+    }
+}
+
+pub struct RpcSession<'a> {
+    pub http: &'a HostHttp,
+    pub invalidate: Option<&'a dyn Fn()>,
 }
 
 fn invalidates_session(error: &HttpError) -> bool {
@@ -33,20 +96,43 @@ pub fn execute_operation_if(
     }
     let (cwd, deadline, cancelled, can_send) = (ctx.cwd, ctx.deadline, ctx.cancelled, ctx.can_send);
     let platform = command.platform();
-    let http = HostHttp::for_platform(platform).map_err(|error| failure(error.to_string()))?;
-    let healthy = http
-        .health(
-            deadline.min(Instant::now() + Duration::from_secs(5)),
-            cancelled,
-        )
-        .unwrap_or(false);
+    let http = HostHttp::traced(platform, ctx.trace).map_err(|error| failure(error.to_string()))?;
+    check_health(platform, &http, deadline, cancelled)?;
+    let session = RpcSession {
+        http: &http,
+        invalidate: (ctx.mode == crate::management::Mode::Daemon)
+            .then_some(&crate::management::cleanup),
+    };
+    let request = command.request();
+    execute_healthy(
+        command,
+        cwd,
+        deadline,
+        cancelled,
+        ctx.trace,
+        |deadline, parent| send_rpc_if(&session, &request, deadline, cancelled, can_send, parent),
+    )
+}
+
+pub fn check_health(
+    platform: Platform,
+    http: &HostHttp,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<(), OperationFailure> {
+    let healthy = http.health(
+        deadline.min(Instant::now() + Duration::from_secs(5)),
+        cancelled,
+    );
     if cancelled.load(Ordering::Relaxed) {
-        return Err(failure("Request cancelled".into()));
+        return Err(OperationStop::Cancelled.failure("Request cancelled".into()));
     }
-    if !healthy {
+    if !matches!(healthy, Ok(true)) {
         return Err(OperationFailure {
             code: 3,
+            stop: healthy.as_ref().err().and_then(OperationStop::from_http),
             http_status: None,
+            mcp_failure: None,
             received_reply: false,
             uncertain: false,
             message: match platform {
@@ -60,21 +146,16 @@ pub fn execute_operation_if(
             .into(),
         });
     }
-    let request = command.request();
-    execute_healthy(command, cwd, deadline, cancelled, |deadline| {
-        send_rpc_if(&http, &request, deadline, cancelled, can_send).inspect_err(|error| {
-            if ctx.mode == crate::management::Mode::Daemon && invalidates_session(error) {
-                crate::management::cleanup();
-            }
-        })
-    })
+    Ok(())
 }
 
 fn failure(message: String) -> OperationFailure {
     OperationFailure {
         code: 1,
         message,
+        stop: None,
         http_status: None,
+        mcp_failure: None,
         received_reply: false,
         uncertain: false,
     }
@@ -84,6 +165,8 @@ fn http_failure(error: HttpError, action: bool) -> OperationFailure {
     let uncertain = action && error.possibly_dispatched();
     OperationFailure {
         code: 1,
+        stop: OperationStop::from_http(&error),
+        mcp_failure: None,
         http_status: match &error {
             HttpError::Status { code, .. } => Some(*code),
             _ => None,
@@ -117,16 +200,40 @@ fn execute_healthy(
     cwd: &Path,
     deadline: Instant,
     cancelled: &AtomicBool,
-    mut send: impl FnMut(Instant) -> Result<Vec<u8>, HttpError>,
+    trace: Option<&Span>,
+    mut send: impl FnMut(Instant, Option<&Span>) -> Result<Vec<u8>, HttpError>,
 ) -> Result<String, OperationFailure> {
     if let HostCommand::Inspection(inspection) = &command
-        && let Operation::Wait { gone, timeout } = inspection.operation
+        && inspection.is_wait()
     {
-        return poll(inspection, gone, timeout, deadline, cancelled, send);
+        return match poll(inspection, deadline, cancelled, trace, send, |raw, gone| {
+            Ok(inspection
+                .match_wait(raw, gone)?
+                .map(WaitCompletion::Matched))
+        }) {
+            Ok(output) => {
+                if let Some(trace) = trace {
+                    trace.operation_outcome(true);
+                }
+                Ok(output)
+            }
+            Err(PollError::Timeout(message)) => Err(OperationFailure {
+                mcp_failure: Some(McpFailure::WaitTimeout),
+                ..OperationStop::Timeout.failure(message)
+            }),
+            Err(PollError::Protocol(error)) => Err(OperationFailure {
+                mcp_failure: Some(McpFailure::WaitProtocol),
+                ..failure(error.to_string())
+            }),
+            Err(PollError::Http(error)) => Err(http_failure(error, false)),
+            Err(PollError::Cancelled) => {
+                Err(OperationStop::Cancelled.failure("Request cancelled".into()))
+            }
+        };
     }
     let action = command.is_action();
-    let raw =
-        send(rpc_deadline(&command, deadline)).map_err(|error| http_failure(error, action))?;
+    let raw = send(rpc_deadline(&command, deadline), trace)
+        .map_err(|error| http_failure(error, action))?;
     let mcp_action = matches!(
         &command,
         HostCommand::Action {
@@ -135,7 +242,7 @@ fn execute_healthy(
         }
     );
     let mcp_inspection = matches!(&command, HostCommand::Inspection(inspection) if inspection.output == InspectionOutput::Mcp);
-    match command.render(&raw, cwd) {
+    match command.render_traced(&raw, cwd, trace) {
         Ok(result) => Ok(result),
         Err(error) if error.is::<crate::host_cli::ConfirmedTapFailure>() => {
             protocol_failure(mcp_action, error).map_err(|error| OperationFailure {
@@ -163,18 +270,62 @@ fn protocol_failure(mcp: bool, error: anyhow::Error) -> Result<String, Operation
     }
 }
 
-fn poll(
+enum PollError {
+    Timeout(String),
+    Http(HttpError),
+    Protocol(anyhow::Error),
+    Cancelled,
+}
+
+fn poll<T>(
     inspection: &Inspection,
-    gone: bool,
-    timeout: Duration,
     outer_deadline: Instant,
     cancelled: &AtomicBool,
-    mut send: impl FnMut(Instant) -> Result<Vec<u8>, HttpError>,
-) -> Result<String, OperationFailure> {
+    trace: Option<&Span>,
+    send: impl FnMut(Instant, Option<&Span>) -> Result<Vec<u8>, HttpError>,
+    inspect: impl Fn(&[u8], bool) -> anyhow::Result<Option<WaitCompletion<T>>>,
+) -> Result<T, PollError> {
+    let span = trace.map(|parent| parent.child(Stage::Poll));
+    let result = poll_until_matched(
+        inspection,
+        outer_deadline,
+        cancelled,
+        span.as_ref(),
+        send,
+        inspect,
+    );
+    if let Some(span) = span {
+        match &result {
+            Ok(completion) => {
+                span.operation_outcome(matches!(completion, WaitCompletion::Matched(_)));
+                span.finish(0);
+            }
+            Err(PollError::Timeout(_)) => span.timeout(),
+            Err(PollError::Cancelled | PollError::Http(HttpError::Cancelled { .. })) => {
+                span.cancelled()
+            }
+            Err(_) => span.finish(1),
+        }
+    }
+    result.map(|completion| match completion {
+        WaitCompletion::Matched(value) | WaitCompletion::Failed(value) => value,
+    })
+}
+
+fn poll_until_matched<T>(
+    inspection: &Inspection,
+    outer_deadline: Instant,
+    cancelled: &AtomicBool,
+    trace: Option<&Span>,
+    mut send: impl FnMut(Instant, Option<&Span>) -> Result<Vec<u8>, HttpError>,
+    inspect: impl Fn(&[u8], bool) -> anyhow::Result<Option<WaitCompletion<T>>>,
+) -> Result<WaitCompletion<T>, PollError> {
+    let Operation::Wait { gone, timeout } = inspection.operation else {
+        unreachable!("Only wait commands poll")
+    };
     const INTERVAL: Duration = Duration::from_millis(500);
     let started = Instant::now();
     let deadline = outer_deadline.min(started + timeout);
-    let mcp = inspection.output == InspectionOutput::Mcp;
     let timed_out = || {
         let condition = if gone { "still present" } else { "not found" };
         let message = format!(
@@ -183,17 +334,11 @@ fn poll(
             timeout.as_millis(),
             inspection.describe()
         );
-        if mcp {
-            Ok(format!(
-                "Operation timed out: {message} [Code: ERR_TIMEOUT]"
-            ))
-        } else {
-            Err(failure(message))
-        }
+        Err(PollError::Timeout(message))
     };
     let check_cancelled = || {
         if cancelled.load(Ordering::Acquire) {
-            return Err(failure("Request cancelled".into()));
+            return Err(PollError::Cancelled);
         }
         Ok(())
     };
@@ -202,45 +347,104 @@ fn poll(
         if Instant::now() >= deadline {
             return timed_out();
         }
-        let raw = match send(deadline) {
+        if let Some(span) = trace {
+            span.metric(Metric::PollCount, 1);
+        }
+        let raw = match send(deadline, trace) {
             Ok(raw) => raw,
             Err(HttpError::Deadline { .. }) => return timed_out(),
-            Err(error) => return Err(http_failure(error, false)),
+            Err(error) => return Err(PollError::Http(error)),
         };
-        let result = inspection.match_wait(&raw, gone);
+        let result = trace_result(trace, Stage::ResponseProcess, |_| inspect(&raw, gone));
         check_cancelled()?;
         if Instant::now() >= deadline {
             return timed_out();
         }
         match result {
             Ok(Some(text)) => return Ok(text),
-            Err(error) => return protocol_failure(mcp, error),
+            Err(error) => return Err(PollError::Protocol(error)),
             Ok(None) => (),
         }
-        let next = Instant::now() + INTERVAL;
+        let waiting = Instant::now();
+        let next = waiting + INTERVAL;
         if next > deadline {
             return timed_out();
         }
-        while let Some(left) = next.checked_duration_since(Instant::now()) {
-            check_cancelled()?;
+        let delay = trace.map(|parent| parent.child(Stage::PollWait));
+        while let Some(left) = next.checked_duration_since(Instant::now())
+            && !cancelled.load(Ordering::Acquire)
+        {
             std::thread::sleep(left.min(Duration::from_millis(25)));
+        }
+        if let (Some(parent), Some(delay)) = (trace, delay) {
+            let elapsed = waiting.elapsed().as_nanos() as u64;
+            parent.metric(Metric::WaitNs, elapsed);
+            delay.metric(Metric::WaitNs, elapsed);
+            check_cancelled()?;
+            delay.finish(0);
         }
     }
 }
 
 pub fn send_rpc_if(
-    http: &HostHttp,
+    session: &RpcSession<'_>,
     request: &serde_json::Value,
     deadline: Instant,
     cancelled: &AtomicBool,
     can_send: impl FnOnce() -> bool,
+    trace: Option<&Span>,
 ) -> Result<Vec<u8>, HttpError> {
-    http.post_json_if(
-        request.to_string().as_bytes(),
-        deadline,
-        cancelled,
-        can_send,
-    )
+    let http = session.http;
+    let prepare = trace.map(|trace| trace.child(Stage::RequestPrepare));
+    let body = request.to_string();
+    if let Some(prepare) = prepare {
+        prepare.finish(0);
+    }
+    let raw = http
+        .post_json_traced(body.as_bytes(), deadline, cancelled, can_send, trace)
+        .inspect_err(|error| {
+            if let Some(invalidate) = session.invalidate
+                && invalidates_session(error)
+            {
+                invalidate();
+            }
+        })?;
+    if let Some(parent) = trace {
+        let response = parent.child(Stage::ResponseProcess);
+        if let Some(success) = response_outcome(&raw) {
+            response.operation_outcome(success);
+        }
+        response.finish(0);
+    }
+    Ok(raw)
+}
+
+fn response_outcome(raw: &[u8]) -> Option<bool> {
+    // Bound trace-only parsing independently of the operation's own protocol checks.
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for &byte in raw {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b'[' | b'{' if !quoted => {
+                depth += 1;
+                if depth > 64 {
+                    return None;
+                }
+            }
+            b']' | b'}' if !quoted => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    let body = crate::actions::parse_response_envelope(raw).ok()?;
+    match (body.get("result"), body.get("error")) {
+        (None, Some(error)) if error.is_object() => Some(false),
+        (Some(result), None) => result["success"].as_bool(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -263,6 +467,186 @@ mod tests {
     use crate::inspection::{InspectionKind, InspectionOutput};
     use serde_json::json;
 
+    #[test]
+    fn stopping_a_probe_preserves_the_cli_code_and_the_reason() {
+        let http = HostHttp::for_platform(Platform::Android).unwrap();
+        for (cancelled, code, stop) in [
+            (true, 1, OperationStop::Cancelled),
+            (false, 3, OperationStop::Timeout),
+        ] {
+            let error = check_health(
+                Platform::Android,
+                &http,
+                Instant::now(),
+                &AtomicBool::new(cancelled),
+            )
+            .unwrap_err();
+            assert_eq!((error.code, error.stop), (code, Some(stop)));
+        }
+    }
+
+    #[test]
+    fn rpc_deadlines_preserve_action_uncertainty_and_ignore_error_prose() {
+        for possibly_dispatched in [false, true] {
+            let error = http_failure(
+                HttpError::Deadline {
+                    possibly_dispatched,
+                },
+                true,
+            );
+            assert_eq!(error.stop, Some(OperationStop::Timeout));
+            assert_eq!(error.uncertain, possibly_dispatched);
+        }
+        let status = http_failure(
+            HttpError::Status {
+                code: 504,
+                body: b"timeout: request cancelled".to_vec(),
+            },
+            false,
+        );
+        assert_eq!(status.stop, None);
+        assert_eq!(status.http_status, Some(504));
+    }
+
+    #[test]
+    fn trace_keeps_handled_screenshot_failures_as_returned_cli_results() {
+        for (stage, response, message) in [
+            ("screenshot.parse", json!({}), "response missing 'result'"),
+            (
+                "screenshot.parse",
+                json!({"result":{"success":false,"error":"private"}}),
+                "failed on the iOS automation server: private",
+            ),
+            (
+                "screenshot.decode",
+                json!({"result":{"success":true,"pngBase64":"!"}}),
+                "invalid base64 PNG data",
+            ),
+            (
+                "screenshot.write",
+                json!({"result":{"success":true,"pngBase64":"AQID"}}),
+                "unable to write PNG",
+            ),
+        ] {
+            let cwd = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let path = cwd.join("trace.jsonl");
+            let session =
+                crate::trace::Session::open(&path, "cli", "test", Instant::now()).unwrap();
+            let invocation = session
+                .invocation("screenshot", Some(Platform::Ios))
+                .unwrap();
+            let operation = invocation.child(Stage::Operation);
+            let render = |trace| {
+                HostCommand::Screenshot {
+                    platform: Platform::Ios,
+                    output: Some(".".into()), // Replacing a directory with a PNG must fail.
+                }
+                .render_traced(response.to_string().as_bytes(), &cwd, trace)
+                .unwrap()
+            };
+            let output = render(Some(&operation));
+            assert_eq!(output, render(None));
+            assert!(output.contains(message), "{output}");
+            operation.finish(0);
+            invocation.finish(0);
+            assert!(session.close());
+            let text = std::fs::read_to_string(path).unwrap();
+            std::fs::remove_dir_all(cwd).unwrap();
+            assert!(!text.contains("private") && !text.contains("AQID"));
+            let records: Vec<serde_json::Value> = text
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            for name in [stage, "operation"] {
+                let event = records.iter().find(|r| r["stage"] == name).unwrap();
+                assert_eq!(event["outcome"], "returned", "{event}");
+                assert_eq!(event["operationOutcome"], "failure");
+                assert!(event.get("errorCategory").is_none());
+                assert!(event.get("metrics").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn trace_measures_screenshot_stages_and_polling_without_recording_payloads() {
+        let cwd = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = cwd.join("trace.jsonl");
+        let session = crate::trace::Session::open(&path, "cli", "test", Instant::now()).unwrap();
+        let screenshot = HostCommand::Screenshot {
+            platform: Platform::Ios,
+            output: Some("private.png".into()),
+        };
+        for (command, name) in [
+            (screenshot, "screenshot"),
+            (wait(true, None, InspectionOutput::Json), "wait_for_element"),
+        ] {
+            let trace = session.invocation(name, Some(Platform::Ios)).unwrap();
+            let mut attempts = 0;
+            execute_healthy(
+                command,
+                &cwd,
+                Instant::now() + Duration::from_secs(3),
+                &AtomicBool::new(false),
+                Some(&trace),
+                |_, _| {
+                    let result = if name == "screenshot" {
+                        json!({"success":true,"pngBase64":"AQID"})
+                    } else {
+                        attempts += 1;
+                        json!({"found":attempts < 3})
+                    };
+                    Ok(json!({"result":result}).to_string().into_bytes())
+                },
+            )
+            .unwrap();
+            trace.finish(0);
+        }
+        assert!(session.close());
+        let contents = std::fs::read_to_string(path).unwrap();
+        std::fs::remove_dir_all(cwd).unwrap();
+        assert!(
+            !contents.contains("private.png")
+                && !contents.contains("AQID")
+                && !contents.contains("Save")
+        );
+        let events: Vec<serde_json::Value> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let stage = |name: &str| {
+            events
+                .iter()
+                .find(|e| e["stage"] == name)
+                .unwrap_or_else(|| panic!("Missing stage {name}"))
+        };
+        assert_eq!(stage("screenshot.parse")["outcome"], "returned");
+        assert_eq!(stage("screenshot.decode")["metrics"]["decodedBytes"], 3);
+        assert_eq!(stage("screenshot.write")["outcome"], "returned");
+        for name in ["screenshot.parse", "screenshot.decode", "screenshot.write"] {
+            assert_eq!(stage(name)["operationOutcome"], "success");
+        }
+        assert_eq!(stage("poll")["metrics"]["pollCount"], 3);
+        assert_eq!(stage("poll")["operationOutcome"], "success");
+        let waits: Vec<_> = events
+            .iter()
+            .filter(|e| e["stage"] == "poll.wait")
+            .map(|e| e["metrics"]["waitNs"].as_u64().unwrap())
+            .collect();
+        assert_eq!(waits.len(), 2);
+        assert!(waits.iter().all(|&wait| wait > 0));
+        assert_eq!(
+            stage("poll")["metrics"]["waitNs"],
+            waits.iter().sum::<u64>()
+        );
+        assert_eq!(stage("response.process")["outcome"], "returned");
+        assert!(
+            events
+                .iter()
+                .filter(|e| e["stage"] == "invocation")
+                .all(|e| e["operationOutcome"] == "success")
+        );
+    }
+
     fn wait(gone: bool, timeout: Option<u64>, output: InspectionOutput) -> HostCommand {
         let mut args = json!({"text":"Save", "bundleId":"app"});
         if let Some(timeout) = timeout {
@@ -280,13 +664,14 @@ mod tests {
     fn run(
         command: HostCommand,
         cancelled: &AtomicBool,
-        send: impl FnMut(Instant) -> Result<Vec<u8>, HttpError>,
+        send: impl FnMut(Instant, Option<&Span>) -> Result<Vec<u8>, HttpError>,
     ) -> Result<String, String> {
         execute_healthy(
             command,
             Path::new("."),
             Instant::now() + Duration::from_secs(35),
             cancelled,
+            None,
             send,
         )
         .map_err(|error| error.message)
@@ -300,7 +685,7 @@ mod tests {
             let output = run(
                 wait(gone, None, InspectionOutput::Text),
                 &AtomicBool::new(false),
-                |deadline| {
+                |deadline, _| {
                     polls.push(deadline);
                     let found = if polls.len() == 1 { gone } else { !gone };
                     Ok(json!({"result":{"found":found}}).to_string().into_bytes())
@@ -333,13 +718,14 @@ mod tests {
             Path::new("."),
             deadline,
             &AtomicBool::new(false),
-            |limit| {
+            None,
+            |limit, _| {
                 assert_eq!(limit, deadline);
                 std::thread::sleep(Duration::from_millis(15));
                 Ok(br#"{"result":{"found":false}}"#.to_vec())
             },
         );
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().stop, Some(OperationStop::Timeout));
     }
 
     #[test]
@@ -349,7 +735,7 @@ mod tests {
             let error = run(
                 wait(gone, Some(100), InspectionOutput::Json),
                 &AtomicBool::new(false),
-                |_| {
+                |_, _| {
                     polls += 1;
                     Ok(json!({"result":{"found":gone}}).to_string().into_bytes())
                 },
@@ -370,36 +756,73 @@ mod tests {
     #[test]
     fn wait_cancellation_interrupts_the_delay_before_a_second_poll() {
         let cancelled = AtomicBool::new(false);
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let session = crate::trace::Session::open(&path, "cli", "test", Instant::now()).unwrap();
+        let trace = session
+            .invocation("wait_for_element", Some(Platform::Ios))
+            .unwrap();
         std::thread::scope(|scope| {
             let mut polls = 0;
             let start = Instant::now();
-            let result = run(wait(true, None, InspectionOutput::Text), &cancelled, |_| {
-                polls += 1;
-                scope.spawn(|| {
-                    std::thread::sleep(Duration::from_millis(30));
-                    cancelled.store(true, Ordering::Release);
-                });
-                Ok(br#"{"result":{"found":true}}"#.to_vec())
-            });
-            assert!(result.unwrap_err().contains("cancelled"));
+            let result = execute_healthy(
+                wait(true, None, InspectionOutput::Text),
+                Path::new("."),
+                start + Duration::from_secs(3),
+                &cancelled,
+                Some(&trace),
+                |_, _| {
+                    polls += 1;
+                    scope.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(30));
+                        cancelled.store(true, Ordering::Release);
+                    });
+                    Ok(br#"{"result":{"found":true}}"#.to_vec())
+                },
+            );
+            let error = result.unwrap_err();
+            assert_eq!(error.stop, Some(OperationStop::Cancelled));
+            assert!(error.message.contains("cancelled"));
             assert_eq!(polls, 1);
             assert!(start.elapsed() < Duration::from_millis(450));
         });
+        trace.cancelled();
+        assert!(session.close());
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let events: Vec<serde_json::Value> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let poll = events.iter().find(|e| e["stage"] == "poll").unwrap();
+        let delay = events.iter().find(|e| e["stage"] == "poll.wait").unwrap();
+        assert_eq!(poll["outcome"], "cancelled");
+        assert_eq!(delay["outcome"], "cancelled");
+        assert!(delay["metrics"]["waitNs"].as_u64().is_some_and(|ns| ns > 0));
+        assert_eq!(poll["metrics"]["waitNs"], delay["metrics"]["waitNs"]);
     }
 
     #[test]
     fn mcp_wait_distinguishes_deadline_errors_and_protocol_errors() {
-        for (response, code) in [
-            (r#"{"result":{"found":true}}"#, "ERR_TIMEOUT"),
-            (r#"{"result":{}}"#, "ERR_CMD_FAILED"),
+        for (response, stop, message) in [
+            (
+                r#"{"result":{"found":true}}"#,
+                Some(OperationStop::Timeout),
+                "still present",
+            ),
+            (r#"{"result":{}}"#, None, "boolean 'found'"),
         ] {
-            let output = run(
+            let error = execute_healthy(
                 wait(true, Some(100), InspectionOutput::Mcp),
+                Path::new("."),
+                Instant::now() + Duration::from_secs(35),
                 &AtomicBool::new(false),
-                |_| Ok(response.as_bytes().to_vec()),
+                None,
+                |_, _| Ok(response.as_bytes().to_vec()),
             )
-            .unwrap();
-            assert!(output.contains(code), "{output}");
+            .unwrap_err();
+            assert_eq!(error.stop, stop);
+            assert!(error.message.contains(message), "{error:?}");
+            assert!(!error.message.contains("[Code:"));
         }
     }
 
@@ -440,7 +863,8 @@ mod tests {
                     Path::new("."),
                     Instant::now() + Duration::from_secs(45),
                     &AtomicBool::new(false),
-                    |_| {
+                    None,
+                    |_, _| {
                         sent += 1;
                         Ok(raw.as_bytes().to_vec())
                     },
@@ -502,7 +926,8 @@ mod tests {
                     Path::new("."),
                     limit,
                     &AtomicBool::new(false),
-                    |deadline| {
+                    None,
+                    |deadline, _| {
                         let budget = Duration::from_millis(expected_ms);
                         assert!(deadline >= (started + budget).min(limit));
                         assert!(

@@ -29,12 +29,16 @@ fn lifecycle(
         Ok(running)
     };
     match op {
-        Operation::Status => Ok(if probe()? {
-            "Automation server is running and accessible at localhost:9008"
-        } else {
-            "Automation server is not running. Use 'start_automation_server' to start it."
+        Operation::Status => {
+            let running = probe()?;
+            ctx.operation_outcome(running);
+            Ok(if running {
+                "Automation server is running and accessible at localhost:9008"
+            } else {
+                "Automation server is not running. Use 'start_automation_server' to start it."
+            }
+            .into())
         }
-        .into()),
         Operation::Install => install(ctx, &ctx.android_device()?),
         Operation::Start => start(ctx, &ctx.android_device()?, probe),
         Operation::Stop => stop(ctx, &ctx.android_device()?, probe),
@@ -73,6 +77,7 @@ fn install(ctx: &Context<'_>, device: &str) -> Result<String> {
         super::project_root(ctx.cwd),
     ];
     let Some(test) = test_apk(explicit, roots.into_iter().flatten(), ctx.install_dir()) else {
+        ctx.operation_outcome(false);
         return Ok(concat!(
             "Automation server APK not found. Re-run install.sh to download APKs, or ",
             "set VISION_TEST_APK_PATH environment variable. To build from source: ",
@@ -81,6 +86,7 @@ fn install(ctx: &Context<'_>, device: &str) -> Result<String> {
         .into());
     };
     let Some(main) = main_apk(&test) else {
+        ctx.operation_outcome(false);
         return Ok(format!(
             concat!(
                 "Main APK not found at the expected path derived from test APK: {}. ",
@@ -359,6 +365,7 @@ mod tests {
             target: Some("emulator"),
             deadline: Instant::now() + Duration::from_secs(5),
             cancelled: &AtomicBool::new(false),
+            trace: None,
             fenced: false,
             warn: &|_| {},
             can_send: &|| true,

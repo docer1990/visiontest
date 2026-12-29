@@ -95,15 +95,17 @@ pub(super) fn execute(ctx: &Context<'_>, op: &Operation) -> Result<String> {
     }
     let running = ctx.healthy();
     ctx.check()?;
-    match (op, running) {
-        (Operation::Status, true) => {
-            Ok("iOS automation server is running and accessible at localhost:9009".into())
+    match op {
+        Operation::Status => {
+            ctx.operation_outcome(running);
+            Ok(if running {
+                "iOS automation server is running and accessible at localhost:9009"
+            } else {
+                "iOS automation server is not running. Use 'ios_start_automation_server' to start it."
+            }
+            .into())
         }
-        (Operation::Status, false) => Ok(
-            "iOS automation server is not running. Use 'ios_start_automation_server' to start it."
-                .into(),
-        ),
-        (Operation::Start, _) => start(ctx, running),
+        Operation::Start => start(ctx, running),
         _ => unreachable!("only iOS lifecycle operations reach this module"),
     }
 }
@@ -142,6 +144,7 @@ fn start(ctx: &Context<'_>, running: bool) -> Result<String> {
         .flatten(),
     );
     if bundle.is_none() && source.is_none() {
+        ctx.operation_outcome(false);
         return Ok("Neither pre-built iOS test bundle nor Xcode source project found. To fix: re-run install.sh on macOS to download the pre-built bundle, or clone the VisionTest repository and set VISION_TEST_IOS_PROJECT_PATH to build from source.".into());
     }
     let udid = super::devices::simulator_udid(ctx)?;
@@ -215,9 +218,11 @@ fn launch(
         let mut command = ctx.command("xcodebuild")?;
         configure(&mut command, path, prebuilt, udid);
         ctx.check()?;
-        let child = command
-            .spawn()
-            .map_err(|error| failure(format!("Unable to launch xcodebuild: {error}")))?;
+        let child = ctx.timed(crate::trace::Stage::ProcessLaunch, |_| {
+            command
+                .spawn()
+                .map_err(|error| failure(format!("Unable to launch xcodebuild: {error}")))
+        })?;
         let child = owned.insert(Startup {
             process: child,
             confirmed: false,
@@ -341,6 +346,7 @@ mod tests {
             target: Some("A"),
             deadline: Instant::now() + Duration::from_secs(10),
             cancelled: &CANCELLED,
+            trace: None,
             fenced: false,
             warn: &|_| {},
             can_send: &|| true,

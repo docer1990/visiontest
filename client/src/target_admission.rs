@@ -7,13 +7,21 @@ use std::path::{Component, Path, PathBuf};
 pub enum AdmissionError {
     NoTarget(String),
     Rejected(String),
+    Inventory(anyhow::Error),
 }
 
 impl AdmissionError {
+    pub fn stop(&self) -> Option<crate::host_operations::OperationStop> {
+        match self {
+            Self::Inventory(error) => crate::host_operations::OperationStop::from_inventory(error),
+            _ => None,
+        }
+    }
+
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::NoTarget(_) => 4,
-            Self::Rejected(_) => 1,
+            Self::Rejected(_) | Self::Inventory(_) => 1,
         }
     }
 }
@@ -22,6 +30,7 @@ impl std::fmt::Display for AdmissionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoTarget(message) | Self::Rejected(message) => formatter.write_str(message),
+            Self::Inventory(error) => std::fmt::Display::fmt(error, formatter),
         }
     }
 }
@@ -33,6 +42,24 @@ pub fn admit_target(
     cwd: &Path,
     environment: &BTreeMap<String, String>,
     routing_properties: &BTreeMap<String, String>,
+    run_inventory: impl FnMut(&Path, &[&str]) -> Result<String, AdmissionError>,
+) -> Result<String, AdmissionError> {
+    admit_target_for(
+        platform,
+        cwd,
+        environment,
+        routing_properties,
+        false,
+        run_inventory,
+    )
+}
+
+pub fn admit_target_for(
+    platform: Platform,
+    cwd: &Path,
+    environment: &BTreeMap<String, String>,
+    routing_properties: &BTreeMap<String, String>,
+    recording: bool,
     mut run_inventory: impl FnMut(&Path, &[&str]) -> Result<String, AdmissionError>,
 ) -> Result<String, AdmissionError> {
     let (label, inventory) = match platform {
@@ -47,7 +74,7 @@ pub fn admit_target(
                 Path::new("xcrun"),
                 &["simctl", "list", "devices", "available", "--json"],
             )?;
-            ("booted iOS simulator", ios_inventory(&output)?)
+            ("booted iOS simulator", ios_inventory(&output, recording)?)
         }
     };
     let target = match inventory.as_slice() {
@@ -176,7 +203,7 @@ pub(crate) fn android_inventory(output: &str) -> Result<Vec<String>, AdmissionEr
     Ok(devices)
 }
 
-fn ios_inventory(output: &str) -> Result<Vec<String>, AdmissionError> {
+fn ios_inventory(output: &str, recording: bool) -> Result<Vec<String>, AdmissionError> {
     let invalid = || AdmissionError::Rejected("Malformed simctl device inventory".into());
     let root: Value = serde_json::from_str(output).map_err(|_| invalid())?;
     let Some(devices) = root.as_object().ok_or_else(invalid)?.get("devices") else {
@@ -199,7 +226,10 @@ fn ios_inventory(output: &str) -> Result<Vec<String>, AdmissionError> {
                 continue;
             }
             let serial = match entry.get("udid") {
-                Some(Value::String(serial)) => serial.clone(),
+                Some(Value::String(serial)) if !recording || !serial.trim().is_empty() => {
+                    serial.clone()
+                }
+                _ if recording => return Err(invalid()),
                 Some(value) => value.to_string(),
                 None => String::new(),
             };

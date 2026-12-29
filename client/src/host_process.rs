@@ -90,14 +90,28 @@ pub(crate) fn collect_output(
     result
 }
 
+#[derive(Debug)]
+pub(crate) enum InventoryStop {
+    Cancelled,
+    Timeout,
+}
+
+impl std::fmt::Display for InventoryStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Cancelled => "Inventory command cancelled",
+            Self::Timeout => "Inventory command deadline exceeded",
+        })
+    }
+}
+
+impl std::error::Error for InventoryStop {}
+
 fn check_budget(deadline: Instant, cancelled: &AtomicBool) -> Result<Duration> {
-    ensure!(
-        !cancelled.load(Ordering::Relaxed),
-        "Inventory command cancelled"
-    );
+    ensure!(!cancelled.load(Ordering::Relaxed), InventoryStop::Cancelled);
     deadline
         .checked_duration_since(Instant::now())
-        .context("Inventory command deadline exceeded")
+        .context(InventoryStop::Timeout)
 }
 
 pub(crate) fn resolve_executable(

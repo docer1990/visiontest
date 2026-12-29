@@ -47,6 +47,16 @@ time. Parse failure before eager trace configuration is available can produce no
 The CLI explicitly carries its dispatch coroutine context into synchronous lazy
 component construction, which emits a separate `component.init` child span.
 
+For commands forwarded to the Rust daemon, the client sends elapsed preparation
+time through the connection handshake. The daemon places request entry at that offset from
+the session origin and starts the invocation there. The single `cli.prepare`
+span includes both the client interval and daemon preparation. The interval
+between forwarding and request handling is unmeasured. Neither process uses
+the other process's clock readings.
+Rust daemon lifecycle commands end preparation after argument validation,
+before starting or contacting the daemon. The invocation includes the wait for
+the control response.
+
 File failures add only the fixed diagnostic
 `VisionTest performance trace is unavailable or incomplete.` to stderr. They never
 change normal results or exit codes. No trace data enters stdout.
@@ -81,6 +91,11 @@ unchanged. Nested failures complete their spans even when the caller catches the
 the enclosing span can still return normally. Sink failures cannot change an
 operation return value or replace its throwable. Coroutine cancellation remains
 effective if a sink cancels the active job.
+
+When a wait or HTTP request stops a Rust CLI command, both `operation` and
+`invocation` retain the timeout or cancellation in standalone and daemon mode.
+For flows, the primary failure determines the stop reason. Exit codes, diagnostic
+text and action certainty remain independent of trace classification.
 
 `operationOutcome` is independently `success`, `failure`, or `unknown`, defaulting
 to `unknown`. Only an authoritative result boundary sets it, on the active span.
@@ -130,7 +145,9 @@ It adds no health probes or retries.
 `http.exchange` covers connection setup, body writes, status handling, and body
 reads. Its `requestBytes` counts the successfully written UTF-8 body; `responseBytes`
 counts received body bytes, including an HTTP error body when present. Neither is
-wire traffic. `response.process` covers UTF-8 response decoding and best-effort
+wire traffic. The Rust host retains partial counts on failure, measuring writes
+accepted by the socket and body chunks received from the HTTP client.
+`response.process` covers UTF-8 response decoding and best-effort
 structured classification. A strict boolean `result.success` sets success/failure;
 an RPC error object without a result sets failure; other or malformed bodies stay
 unknown and return unchanged. An iterative scan bounds object/array nesting at 64

@@ -6,14 +6,24 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use visiontest::host_cli::{HostCommand, parse_command};
-use visiontest::host_operations::{OperationFailure, execute_operation_if};
+use visiontest::host_operations::{OperationFailure, OperationStop, execute_operation_if};
 use visiontest::host_process::run_inventory;
 use visiontest::management::{self, Mode, Operation};
 use visiontest::read_operations::Platform;
-use visiontest::target_admission::{AdmissionError, admit_target};
+use visiontest::target_admission::{AdmissionError, admit_target_for};
+use visiontest::trace::{Span, Stage};
+
+pub fn finish_span(span: &Span, code: u8, stop: Option<OperationStop>) {
+    match stop {
+        Some(OperationStop::Timeout) => span.timeout(),
+        Some(OperationStop::Cancelled) => span.cancelled(),
+        None => span.finish(code),
+    }
+}
 
 pub struct ExecutionOutput {
     pub streams: (u8, String, String),
+    pub stop: Option<OperationStop>,
     pub received_reply: bool,
 }
 
@@ -41,16 +51,19 @@ impl Job {
         let message = "Daemon queue wait expired before execution";
         match self.prepared {
             Prepared::Command(_) => ExecutionOutput {
+                stop: Some(OperationStop::Timeout),
                 streams: (1, String::new(), message.into()),
                 received_reply: false,
             },
             Prepared::Flow(flow, deadline) => flow.run(
                 cancelled,
                 deadline,
-                || {
+                |_| {
                     Err(OperationFailure {
                         code: 1,
+                        stop: Some(OperationStop::Timeout),
                         http_status: None,
+                        mcp_failure: None,
                         received_reply: false,
                         uncertain: false,
                         message: message.into(),
@@ -58,6 +71,7 @@ impl Job {
                 },
                 &|| false,
                 || {},
+                host_flow::RunContext::default(),
             ),
         }
     }
@@ -70,7 +84,9 @@ pub fn prepare(
 ) -> Result<Job, OperationFailure> {
     let invalid = || OperationFailure {
         code: 1,
+        stop: None,
         http_status: None,
+        mcp_failure: None,
         received_reply: false,
         uncertain: false,
         message: "Invalid daemon execution request".into(),
@@ -103,11 +119,14 @@ pub fn prepare(
         let usage = |error: anyhow::Error| OperationFailure {
             code: host_flow::preflight_code(&error),
             message: format!("{error:#}"),
+            stop: None,
             http_status: None,
+            mcp_failure: None,
             received_reply: false,
             uncertain: false,
         };
         let mut flow = host_flow::parse(&args).map_err(usage)?;
+        flow.invalidate_session = Some(management::cleanup);
         flow.prepare(cwd, cancelled, read_input).map_err(usage)?;
         let deadline = flow.deadline();
         Prepared::Flow(flow, deadline)
@@ -115,7 +134,9 @@ pub fn prepare(
         Prepared::Command(parse_command(&args).map_err(|error| OperationFailure {
             code: error.code,
             message: error.message,
+            stop: None,
             http_status: None,
+            mcp_failure: None,
             received_reply: false,
             uncertain: false,
         })?)
@@ -129,7 +150,13 @@ pub fn prepare(
 }
 
 pub fn execute(job: Job, request: &Request, fences: &Fences) -> ExecutionOutput {
-    with_warnings(|warn| dispatch(job, request, fences, warn))
+    let command = matches!(job.prepared, Prepared::Command(_));
+    let mut output = with_warnings(|warn| dispatch(job, request, fences, warn));
+    // A disconnect during evidence or recording cleanup cannot replace a flow's primary failure.
+    if command && output.stop.is_none() && request.cancelled.load(Ordering::Acquire) {
+        output.stop = Some(OperationStop::Cancelled);
+    }
+    output
 }
 
 fn with_warnings(
@@ -151,16 +178,33 @@ fn finish_admission(
     request: &Request,
     accepted: impl FnOnce(&Option<String>),
     cleanup: impl FnOnce(),
-) -> Result<Option<String>, AdmissionError> {
+) -> Result<Option<String>, OperationFailure> {
+    let failure = |error: AdmissionError, stop| OperationFailure {
+        code: error.exit_code(),
+        stop,
+        http_status: None,
+        mcp_failure: None,
+        received_reply: false,
+        uncertain: false,
+        message: error.to_string(),
+    };
     if !request.can_send() {
-        return Err(AdmissionError::Rejected("Request cancelled".into()));
+        return Err(failure(
+            AdmissionError::Rejected("Request cancelled".into()),
+            Some(OperationStop::Cancelled),
+        ));
     }
-    admission.inspect(accepted).inspect_err(|_| cleanup())
+    admission.inspect(accepted).map_err(|error| {
+        cleanup();
+        let stop = error.stop();
+        failure(error, stop)
+    })
 }
 
 impl From<OperationFailure> for ExecutionOutput {
     fn from(error: OperationFailure) -> Self {
         Self {
+            stop: error.stop,
             streams: (error.code, String::new(), error.message),
             received_reply: error.received_reply,
         }
@@ -183,15 +227,16 @@ fn dispatch(
     let cwd = cwd.as_path();
     let (platform, mutation) = match &prepared {
         Prepared::Command(command) => (command.platform(), command.is_action()),
-        Prepared::Flow(flow, _) => (flow.platform, true),
+        Prepared::Flow(flow, _) => (flow.platform, flow.mutates_device()),
     };
     let fence = fences.platform(platform);
+    let recording = matches!(&prepared, Prepared::Flow(flow, _) if flow.recording_requested());
     let diagnostics = matches!(&prepared,Prepared::Command(HostCommand::Management{op,..}) if !op.requires_target(platform));
     let admit = |deadline: Option<Instant>| {
         if mutation && fence.load(Ordering::Acquire) {
             return Err(OperationFailure {
                 message: "Platform fenced after an uncertain action. Restart the native backend and daemon before further actions.".into(),
-                code: 1, http_status: None, received_reply: false, uncertain: false,
+                code: 1, stop: None, http_status: None, mcp_failure: None, received_reply: false, uncertain: false,
             });
         }
         let admission = if diagnostics {
@@ -203,28 +248,54 @@ fn dispatch(
                 Platform::Ios => Ok(None),
             }
         } else {
-            admit_target(platform, cwd, &environment, &routing, |program, args| {
-                let output = run_inventory(
-                    program,
-                    args,
-                    cwd,
-                    &environment,
-                    deadline.map_or_else(
-                        || Instant::now() + Duration::from_secs(5),
-                        |end| end.min(Instant::now() + Duration::from_secs(5)),
-                    ),
-                    cancelled,
-                )
-                .map_err(|error| AdmissionError::Rejected(error.to_string()))?;
-                if !output.status.success() {
-                    return Err(AdmissionError::Rejected(format!(
-                        "Daemon target inventory failed: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    )));
-                }
-                Ok(String::from_utf8_lossy(&output.stdout).into())
-            })
-            .map(Some)
+            let discovery = request
+                .trace
+                .as_ref()
+                .map(|t| t.child(Stage::DeviceDiscovery));
+            let result = admit_target_for(
+                platform,
+                cwd,
+                &environment,
+                &routing,
+                recording,
+                |program, args| {
+                    let stage = match platform {
+                        Platform::Android => Stage::Adb,
+                        Platform::Ios => Stage::Simctl,
+                    };
+                    let output = management::trace_output(discovery.as_ref(), stage, || {
+                        run_inventory(
+                            program,
+                            args,
+                            cwd,
+                            &environment,
+                            deadline.map_or_else(
+                                || Instant::now() + Duration::from_secs(5),
+                                |end| end.min(Instant::now() + Duration::from_secs(5)),
+                            ),
+                            cancelled,
+                        )
+                    })
+                    .map_err(AdmissionError::Inventory)?;
+                    if !output.status.success() {
+                        return Err(AdmissionError::Rejected(format!(
+                            "Daemon target inventory failed: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        )));
+                    }
+                    Ok(String::from_utf8_lossy(&output.stdout).into())
+                },
+            )
+            .map(Some);
+            if let Some(span) = discovery {
+                let error = result.as_ref().err();
+                finish_span(
+                    &span,
+                    u8::from(error.is_some()),
+                    error.and_then(AdmissionError::stop),
+                );
+            }
+            result
         };
         finish_admission(
             admission,
@@ -237,23 +308,20 @@ fn dispatch(
             },
             management::cleanup,
         )
-        .map_err(|error| OperationFailure {
-            code: error.exit_code(),
-            http_status: None,
-            received_reply: false,
-            uncertain: false,
-            message: error.to_string(),
-        })
     };
     Ok(match prepared {
         Prepared::Flow(flow, deadline) => flow.run(
             cancelled,
             deadline,
-            || admit(Some(deadline)).map(|_| ()),
+            |startup| admit(Some(startup)),
             &|| request.can_send(),
             || {
                 management::cleanup();
                 fence.store(true, Ordering::Release);
+            },
+            host_flow::RunContext {
+                environment: Some(&environment),
+                trace: request.trace.as_ref(),
             },
         ),
         Prepared::Command(command) => {
@@ -265,6 +333,7 @@ fn dispatch(
                 || request.can_send(),
                 &environment,
                 CliMode::Daemon(target.as_deref(), warn),
+                request.trace.as_ref(),
             )
             .inspect_err(|error| {
                 if error.uncertain {
@@ -273,6 +342,7 @@ fn dispatch(
                 }
             })?;
             ExecutionOutput {
+                stop: None,
                 streams: command_output(stdout, mutation, crate::protocol::OUTPUT),
                 received_reply: mutation,
             }
@@ -292,6 +362,7 @@ pub fn run_operation(
     can_send: impl Fn() -> bool,
     environment: &BTreeMap<String, String>,
     mode: CliMode<'_>,
+    trace: Option<&visiontest::trace::Span>,
 ) -> Result<String, OperationFailure> {
     let budget = if matches!(
         command,
@@ -324,7 +395,9 @@ pub fn run_operation(
         CliMode::Standalone => (Mode::Standalone, None, &print_warning as &dyn Fn(&str)),
         CliMode::Daemon(target, warn) => (Mode::Daemon, target, warn),
     };
+    let operation = trace.map(|t| t.child(visiontest::trace::Stage::Operation));
     let ctx = management::Context {
+        trace: operation.as_ref(),
         warn,
         platform: command.platform(),
         cwd,
@@ -336,13 +409,20 @@ pub fn run_operation(
         fenced: false,
         can_send: &can_send,
     };
-    execute_operation_if(command, &ctx).map_err(|mut error| {
+    let result = execute_operation_if(command, &ctx).map_err(|mut error| {
         if error.code == 3 {
             error.message =
                 "Automation server is not running. Run 'start_automation_server' first.".into();
         }
         error
-    })
+    });
+    if let Some(span) = operation {
+        match &result {
+            Ok(_) => span.finish(0),
+            Err(error) => finish_span(&span, error.code, error.stop),
+        }
+    }
+    result
 }
 
 // The daemon adds a final newline when needed. A confirmed action must not
@@ -360,6 +440,37 @@ fn command_output(stdout: String, action: bool, limit: usize) -> (u8, String, St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn flow_admission_preserves_cancellation_for_pending_eof_and_cancelled_requests() {
+        for pending_eof in [true, false] {
+            let (request, client) = Request::test_pair();
+            let job = prepare(
+                &serde_json::json!({
+                    "arguments": ["flow", "-p", "android", "--step", "press_home", "--json"],
+                    "cwd": "/",
+                    "environment": {"ANDROID_ADB_SERVER_PORT": "invalid"}
+                }),
+                &|| false,
+                &mut || unreachable!(),
+            )
+            .unwrap();
+            if pending_eof {
+                drop(client);
+                assert!(!request.cancelled.load(Ordering::Acquire));
+            } else {
+                request.cancelled.store(true, Ordering::Release);
+            }
+            let output = execute(job, &request, &Fences::default());
+            let (code, stdout, stderr) = output.streams;
+            let report: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(code, 1);
+            assert_eq!(stderr, "Request cancelled");
+            assert_eq!(report["error"]["type"], "AdmissionError");
+            assert_eq!(report["steps"][0]["status"], "skipped");
+            assert_eq!(output.stop, Some(OperationStop::Cancelled));
+        }
+    }
+
     #[test]
     fn disconnected_admission_skips_session_updates_and_cleanup() {
         let (request, client) = Request::test_pair();
@@ -416,6 +527,7 @@ mod tests {
                 warn("missing override");
                 if code == 0 {
                     Ok(ExecutionOutput {
+                        stop: None,
                         streams: (0, "ok".into(), String::new()),
                         received_reply: true,
                     })
@@ -424,7 +536,9 @@ mod tests {
                         code,
                         message: "failed".into(),
                         uncertain: false,
+                        stop: None,
                         http_status: None,
+                        mcp_failure: None,
                         received_reply: false,
                     })
                 }

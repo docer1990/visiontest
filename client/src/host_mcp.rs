@@ -15,10 +15,11 @@ use visiontest::actions::{
     has_reserved_number_key, key_params,
 };
 use visiontest::host_cli::HostCommand;
-use visiontest::host_operations::{OperationFailure, execute_operation_if};
+use visiontest::host_operations::{OperationFailure, OperationStop, execute_operation_if};
 use visiontest::inspection::{InspectionKind, InspectionOutput};
 use visiontest::management::Kind;
 use visiontest::read_operations::Platform;
+use visiontest::trace::{DIAGNOSTIC, Session, Span, Stage};
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_QUEUED_CALLS: usize = 8;
@@ -26,7 +27,7 @@ const MAX_QUEUED_CALLS: usize = 8;
 const MAX_READER_BATCH: usize = 128;
 const MAX_QUEUED_REPLIES: usize = MAX_QUEUED_CALLS + 2;
 
-pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
+pub fn serve(version: &str, interrupted: &AtomicBool, entry: Instant) -> Result<()> {
     // SAFETY: the process owns stdin and duplicates it before borrowing its stream.
     let stdin = unsafe { BorrowedFd::borrow_raw(libc::STDIN_FILENO) }.try_clone_to_owned()?;
     let input = InterruptibleInput {
@@ -36,14 +37,25 @@ pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let stdout = io::stdout();
     let environment = crate::caller_environment();
+    let path = std::env::var("VISIONTEST_TRACE_PERFORMANCE")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let session = path
+        .as_ref()
+        .and_then(|path| Session::open(&cwd.join(path), "mcp", version, entry).ok());
+    if path.is_some() && session.is_none() {
+        let _ = writeln!(io::stderr().lock(), "{DIAGNOSTIC}");
+    }
     let result = serve_stream(
         input,
         InterruptibleOutput::new(stdout.as_fd(), interrupted)?,
         Some(stdout.as_fd()),
         version,
         interrupted,
-        |command, deadline, cancelled, fenced| {
+        session.clone(),
+        |command, deadline, cancelled, fenced, trace| {
             let ctx = visiontest::management::Context {
+                trace,
                 platform: command.platform(),
                 cwd: &cwd,
                 environment: &environment,
@@ -63,6 +75,9 @@ pub fn serve(version: &str, interrupted: &AtomicBool) -> Result<()> {
         },
     );
     visiontest::management::cleanup();
+    if session.is_some_and(|s| !s.close()) {
+        let _ = writeln!(io::stderr().lock(), "{DIAGNOSTIC}");
+    }
     result
 }
 
@@ -173,6 +188,7 @@ struct QueueState {
 
 #[derive(Default)]
 struct CallQueue {
+    trace: Option<Arc<Session>>,
     state: Mutex<QueueState>,
     changed: Condvar,
 }
@@ -186,14 +202,21 @@ impl CallQueue {
     fn enqueue(&self, id: Value, call: PreparedCall) -> Result<(), &'static str> {
         let key = id.to_string();
         let mut state = self.state.lock().unwrap();
-        if state.closed {
-            return Err("MCP tool worker stopped");
-        }
-        if state.pending.contains_key(&key) {
-            return Err("An MCP request with this id is already pending");
-        }
-        if state.jobs.len() >= MAX_QUEUED_CALLS {
-            return Err("MCP tool queue is full");
+        let rejection = if state.closed {
+            Some("MCP tool worker stopped")
+        } else if state.pending.contains_key(&key) {
+            Some("An MCP request with this id is already pending")
+        } else if state.jobs.len() >= MAX_QUEUED_CALLS {
+            Some("MCP tool queue is full")
+        } else {
+            None
+        };
+        if let Some(message) = rejection {
+            drop(state);
+            if let Some(span) = call.trace {
+                span.finish(1);
+            }
+            return Err(message);
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         state.pending.insert(key, Arc::clone(&cancelled));
@@ -355,10 +378,20 @@ fn serve_stream(
     reply_fd: Option<BorrowedFd<'_>>,
     version: &str,
     interrupted: &AtomicBool,
-    mut execute: impl FnMut(HostCommand, Instant, &AtomicBool, bool) -> Result<String, OperationFailure>
+    trace: Option<Arc<Session>>,
+    mut execute: impl FnMut(
+        HostCommand,
+        Instant,
+        &AtomicBool,
+        bool,
+        Option<&Span>,
+    ) -> Result<String, OperationFailure>
     + Send,
 ) -> Result<()> {
-    let queue = &CallQueue::default();
+    let queue = &CallQueue {
+        trace,
+        ..CallQueue::default()
+    };
     let (replies, receiver) = mpsc::sync_channel(MAX_QUEUED_REPLIES);
     thread::scope(|scope| {
         let writer = scope.spawn(move || {
@@ -371,6 +404,9 @@ fn serve_stream(
         let expiry_output = replies.clone();
         let expiry = scope.spawn(move || -> Result<()> {
             while let Some(job) = queue.next_expired(interrupted) {
+                if let Some(span) = &job.call.trace {
+                    span.timeout();
+                }
                 if queue.finish(&job.id) && !interrupted.load(Ordering::Acquire) {
                     let reply = success(
                         &job.id,
@@ -479,7 +515,29 @@ fn read_messages(
             )))
         } else {
             match serde_json::from_slice::<Value>(&line) {
-                Ok(request) => handle_message(request, version),
+                Ok(request) => {
+                    let trace = queue
+                        .trace
+                        .as_ref()
+                        .filter(|_| {
+                            request["method"] == "tools/call"
+                                && request.get("id").is_some_and(valid_id)
+                        })
+                        .and_then(|session| {
+                            let tool = TOOLS.iter().find(|t| request["params"]["name"] == t.name);
+                            session.invocation(
+                                tool.map_or("other", |t| t.name),
+                                tool.map(|t| t.platform),
+                            )
+                        });
+                    let mut dispatch = handle_message(request, version);
+                    if let Some(Dispatch::ToolCall(_, call)) = &mut dispatch {
+                        call.trace = trace;
+                    } else if let Some(span) = trace {
+                        span.finish(2);
+                    }
+                    dispatch
+                }
                 Err(_) => Some(Dispatch::Reply(failure(Value::Null, -32700, "Parse error"))),
             }
         };
@@ -640,6 +698,7 @@ fn failure(id: Value, code: i32, message: &str) -> Value {
 }
 
 struct PreparedCall {
+    trace: Option<Span>,
     command: HostCommand,
     name: &'static str,
     timeout_ms: u64,
@@ -668,6 +727,7 @@ impl PreparedCall {
             Instant,
             &AtomicBool,
             bool,
+            Option<&Span>,
         ) -> Result<String, OperationFailure>,
         cancelled: &AtomicBool,
         fences: &Fences,
@@ -678,8 +738,14 @@ impl PreparedCall {
         let started = Instant::now();
         let fenced = fence.load(Ordering::Acquire);
         let text = if action && fenced {
+            if let Some(span) = &self.trace {
+                span.finish(1);
+            }
             visiontest::management::MCP_FENCED.into()
         } else if started >= self.queue_deadline {
+            if let Some(span) = &self.trace {
+                span.timeout();
+            }
             Self::timeout_message(
                 self.name,
                 Self::queue_budget_ms(&self.command, self.timeout_ms),
@@ -691,12 +757,41 @@ impl PreparedCall {
             } else {
                 self.queue_deadline
             };
-            let result = execute(self.command, deadline, cancelled, fenced);
+            let operation = self.trace.as_ref().map(|t| t.child(Stage::Operation));
+            let result = execute(
+                self.command,
+                deadline,
+                cancelled,
+                fenced,
+                operation.as_ref(),
+            );
+            let error = result.as_ref().err();
+            let code = error.map_or(0, |e| e.code);
+            let stop = if cancelled.load(Ordering::Acquire) {
+                Some(OperationStop::Cancelled)
+            } else {
+                // A failed readiness probe is translated into an unreachable server.
+                error
+                    .filter(|e| e.code != 3)
+                    .and_then(|e| e.stop)
+                    .or_else(|| {
+                        (error.is_some() && Instant::now() >= deadline)
+                            .then_some(OperationStop::Timeout)
+                    })
+            };
+            for span in operation.iter().chain(self.trace.iter()) {
+                crate::host_dispatch::finish_span(span, code, stop);
+            }
             if result.as_ref().is_err_and(|error| error.uncertain) {
                 fence.store(true, Ordering::Release);
             }
             match result {
                 Ok(text) => text,
+                Err(OperationFailure {
+                    mcp_failure: Some(kind),
+                    message,
+                    ..
+                }) => kind.render(&message),
                 Err(error) if fenced && error.message == visiontest::management::MCP_FENCED => {
                     error.message
                 }
@@ -891,6 +986,7 @@ fn prepare_call(id: Value, params: &Value) -> Dispatch {
     Dispatch::ToolCall(
         id,
         PreparedCall {
+            trace: None,
             command,
             name: tool.name,
             timeout_ms,
@@ -1895,7 +1991,8 @@ mod tests {
             None,
             "1.0.1",
             &AtomicBool::new(false),
-            |command, deadline, _, _| execute(command, deadline),
+            None,
+            |command, deadline, _, _, _| execute(command, deadline),
         )
         .unwrap();
         String::from_utf8(output)
@@ -2183,6 +2280,69 @@ mod tests {
     }
 
     #[test]
+    fn trace_distinguishes_rpc_stops_from_failed_readiness_before_tool_deadline() {
+        for (code, stop, outcome, uncertain) in [
+            (1, OperationStop::Timeout, "timeout", true),
+            (1, OperationStop::Cancelled, "cancelled", false),
+            (3, OperationStop::Timeout, "thrown", false),
+        ] {
+            let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let session = Session::open(&path, "mcp", "test", Instant::now()).unwrap();
+            let args = json!({"name":"tap_on_element","arguments":{"text":"Save","timeoutMs":100}});
+            let Dispatch::ToolCall(_, mut call) = prepare_call(json!(1), &args) else {
+                panic!("expected tap");
+            };
+            call.trace = session.invocation(call.name, Some(Platform::Android));
+            let fences = Fences::default();
+            let message = if uncertain {
+                "RPC deadline exceeded; action outcome is uncertain, do not replay"
+            } else if code == 3 {
+                "server unavailable"
+            } else {
+                "ADB initialization failed: Unable to start ADB [Code: ERR_ADB_INIT]"
+            };
+            let result = call.run(
+                &mut |_, deadline, _, _, _| {
+                    assert!(Instant::now() < deadline);
+                    Err(OperationFailure {
+                        code,
+                        stop: Some(stop),
+                        message: message.into(),
+                        uncertain,
+                        received_reply: false,
+                        http_status: None,
+                        mcp_failure: None,
+                    })
+                },
+                &AtomicBool::new(false),
+                &fences,
+            );
+            assert_eq!(
+                result,
+                text_result(&format!("Error: {message} [Code: ERR_UNKNOWN]"))
+            );
+            assert_eq!(
+                fences.platform(Platform::Android).load(Ordering::Acquire),
+                uncertain
+            );
+            assert!(session.close());
+            let contents = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let events: Vec<Value> = contents
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            for name in ["operation", "invocation"] {
+                let event = events.iter().find(|e| e["stage"] == name).unwrap();
+                assert_eq!(event["outcome"], outcome, "{event}");
+                if code == 3 {
+                    assert_eq!(event["errorCategory"], "unreachable");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wait_tools_preserve_raw_appearance_and_describe_disappearance() {
         let found = r#"{"jsonrpc":"2.0", "id":1, "result":{"found":true, "extra":42}}"#;
         let absent = r#"{"jsonrpc":"2.0", "id":1, "result":{"found":false}}"#;
@@ -2212,7 +2372,7 @@ mod tests {
                 };
                 assert_eq!(call.timeout_ms, 35_000);
                 let result = call.run(
-                    &mut |command, _, _, _| {
+                    &mut |command, _, _, _, _| {
                         assert_eq!(command.request()["method"], "ui.findElement");
                         assert_eq!(command.request()["params"], selectors);
                         Ok(command
@@ -2274,7 +2434,7 @@ mod tests {
             ),
             |_, _| {
                 calls += 1;
-                Err(OperationFailure { code: 3, http_status: None, received_reply: false, uncertain: false, message: "iOS automation server is not running. Use 'ios_start_automation_server' first.".into() })
+                Err(OperationFailure { code: 3, stop: None, http_status: None, mcp_failure: None, received_reply: false, uncertain: false, message: "iOS automation server is not running. Use 'ios_start_automation_server' first.".into() })
             },
         );
         assert_eq!(calls, 1);
@@ -2379,7 +2539,8 @@ mod tests {
             None,
             "test",
             &AtomicBool::new(false),
-            |_, _, _, _| panic!("ping dispatched a tool"),
+            None,
+            |_, _, _, _, _| panic!("ping dispatched a tool"),
         )
         .unwrap();
         let replies: Vec<Value> = output
@@ -2495,7 +2656,7 @@ mod tests {
         let start = Instant::now();
         let mut observed = None;
         call.run(
-            &mut |_, deadline, _, _| {
+            &mut |_, deadline, _, _, _| {
                 observed = Some(deadline);
                 Ok("ok".into())
             },
@@ -2507,7 +2668,7 @@ mod tests {
         let mut expired = prepare();
         expired.queue_deadline = Instant::now();
         let result = expired.run(
-            &mut |_, _, _, _| panic!("expired action dispatched"),
+            &mut |_, _, _, _, _| panic!("expired action dispatched"),
             &cancelled,
             &fences,
         );
@@ -2581,7 +2742,8 @@ mod tests {
             Some(writer.as_fd()),
             "test",
             &AtomicBool::new(false),
-            |_, _, _, _| {
+            None,
+            |_, _, _, _, _| {
                 dispatched = true;
                 Ok("ok".into())
             },
@@ -2623,7 +2785,8 @@ mod tests {
             Some(writer.as_fd()),
             "test",
             &AtomicBool::new(false),
-            |_, _, cancelled, _| {
+            None,
+            |_, _, cancelled, _, _| {
                 calls += 1;
                 started_tx.send(()).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(2);
@@ -2669,7 +2832,8 @@ mod tests {
             None,
             "test",
             &AtomicBool::new(false),
-            |command, deadline, cancelled, _| {
+            None,
+            |command, deadline, cancelled, _, _| {
                 calls.push(command.request()["method"].clone());
                 if calls.len() == 1 {
                     started_tx.send(()).unwrap();
@@ -2679,7 +2843,9 @@ mod tests {
                     }
                     return Err(OperationFailure {
                         code: 1,
+                        stop: None,
                         http_status: None,
+                        mcp_failure: None,
                         received_reply: false,
                         uncertain: true,
                         message: "interrupted".into(),
@@ -2790,7 +2956,8 @@ mod tests {
             None,
             "1.0.1",
             &AtomicBool::new(false),
-            |_, _, cancelled, _| {
+            None,
+            |_, _, cancelled, _, _| {
                 started_tx.send(()).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while !cancelled.load(Ordering::Acquire) {
@@ -2816,7 +2983,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_queue_rejects_excess_calls_and_skips_a_cancelled_waiting_call() {
+    fn bounded_queue_distinguishes_rejections_from_cancelled_calls() {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let calls = (1..=MAX_QUEUED_CALLS + 2)
             .map(|id| {
@@ -2833,7 +3000,8 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let mut queued = calls[1..].concat();
+        // Repeat the running id, then fill the queue and overflow it by one.
+        let mut queued = calls.concat();
         for id in [2, 1] {
             queued.push_str(&format!(
                 "{}\n",
@@ -2845,6 +3013,8 @@ mod tests {
         let input = BufReader::new(
             Cursor::new(&calls[0]).chain(WaitForStart(Some(started_rx), Cursor::new(queued))),
         );
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let session = Session::open(&path, "mcp", "test", Instant::now()).unwrap();
         let mut attempts = 0;
         let mut output = Vec::new();
         serve_stream(
@@ -2853,7 +3023,8 @@ mod tests {
             None,
             "1.0.1",
             &AtomicBool::new(false),
-            |command, _, cancelled, _| {
+            Some(session.clone()),
+            |command, _, cancelled, _, _| {
                 attempts += 1;
                 if matches!(command.platform(), Platform::Android) {
                     started_tx.send(()).unwrap();
@@ -2876,14 +3047,42 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(attempts, MAX_QUEUED_CALLS);
-        assert_eq!(responses.len(), MAX_QUEUED_CALLS);
-        assert_eq!(responses[0]["id"], MAX_QUEUED_CALLS + 2);
-        assert_eq!(responses[0]["error"]["message"], "MCP tool queue is full");
+        assert_eq!(responses.len(), MAX_QUEUED_CALLS + 1);
+        assert_eq!(responses[0]["id"], 1);
+        assert_eq!(responses[0]["error"]["code"], -32603);
+        assert_eq!(
+            responses[0]["error"]["message"],
+            "An MCP request with this id is already pending"
+        );
+        assert_eq!(responses[1]["id"], MAX_QUEUED_CALLS + 2);
+        assert_eq!(responses[1]["error"]["code"], -32603);
+        assert_eq!(responses[1]["error"]["message"], "MCP tool queue is full");
         assert!(
-            responses
+            responses[2..]
                 .iter()
                 .all(|response| response["id"] != 1 && response["id"] != 2)
         );
+        assert!(session.close());
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let invocations: HashMap<_, _> = contents
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["stage"] == "invocation")
+            .map(|event| {
+                (
+                    event["invocationSequence"].as_u64().unwrap() as usize,
+                    event,
+                )
+            })
+            .collect();
+        assert_eq!(invocations.len(), MAX_QUEUED_CALLS + 3);
+        for sequence in [2, MAX_QUEUED_CALLS + 3] {
+            assert_eq!(invocations[&sequence]["outcome"], "thrown");
+        }
+        for sequence in [1, 3] {
+            assert_eq!(invocations[&sequence]["outcome"], "cancelled");
+        }
     }
 
     struct WaitForStart<R>(Option<std::sync::mpsc::Receiver<()>>, R);

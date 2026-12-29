@@ -13,7 +13,27 @@ pub use flow_read::{FlowReadFailure, flow_read};
 use crate::trace::trace_result;
 
 #[derive(Debug)]
+pub enum McpFailure {
+    WaitTimeout,
+    WaitProtocol,
+    AdbInit,
+}
+
+impl McpFailure {
+    pub fn render(self, message: &str) -> String {
+        match self {
+            Self::WaitTimeout => format!("Operation timed out: {message} [Code: ERR_TIMEOUT]"),
+            Self::WaitProtocol => {
+                format!("Command execution failed (code: -1): {message} [Code: ERR_CMD_FAILED]")
+            }
+            Self::AdbInit => format!("ADB initialization failed: {message} [Code: ERR_ADB_INIT]"),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct OperationFailure {
+    pub mcp_failure: Option<McpFailure>,
     pub code: u8,
     pub stop: Option<OperationStop>,
     pub http_status: Option<u16>,
@@ -29,6 +49,14 @@ pub enum OperationStop {
 }
 
 impl OperationStop {
+    pub fn from_inventory(error: &anyhow::Error) -> Option<Self> {
+        use crate::host_process::InventoryStop;
+        match error.downcast_ref::<InventoryStop>()? {
+            InventoryStop::Cancelled => Some(Self::Cancelled),
+            InventoryStop::Timeout => Some(Self::Timeout),
+        }
+    }
+
     fn from_http(error: &HttpError) -> Option<Self> {
         match error {
             HttpError::Deadline { .. } => Some(Self::Timeout),
@@ -76,9 +104,14 @@ pub fn execute_operation_if(
             .then_some(&crate::management::cleanup),
     };
     let request = command.request();
-    execute_healthy(command, cwd, deadline, cancelled, ctx.trace, |deadline| {
-        send_rpc_if(&session, &request, deadline, cancelled, can_send)
-    })
+    execute_healthy(
+        command,
+        cwd,
+        deadline,
+        cancelled,
+        ctx.trace,
+        |deadline, parent| send_rpc_if(&session, &request, deadline, cancelled, can_send, parent),
+    )
 }
 
 pub fn check_health(
@@ -99,6 +132,7 @@ pub fn check_health(
             code: 3,
             stop: healthy.as_ref().err().and_then(OperationStop::from_http),
             http_status: None,
+            mcp_failure: None,
             received_reply: false,
             uncertain: false,
             message: match platform {
@@ -121,6 +155,7 @@ fn failure(message: String) -> OperationFailure {
         message,
         stop: None,
         http_status: None,
+        mcp_failure: None,
         received_reply: false,
         uncertain: false,
     }
@@ -131,6 +166,7 @@ fn http_failure(error: HttpError, action: bool) -> OperationFailure {
     OperationFailure {
         code: 1,
         stop: OperationStop::from_http(&error),
+        mcp_failure: None,
         http_status: match &error {
             HttpError::Status { code, .. } => Some(*code),
             _ => None,
@@ -165,12 +201,11 @@ fn execute_healthy(
     deadline: Instant,
     cancelled: &AtomicBool,
     trace: Option<&Span>,
-    mut send: impl FnMut(Instant) -> Result<Vec<u8>, HttpError>,
+    mut send: impl FnMut(Instant, Option<&Span>) -> Result<Vec<u8>, HttpError>,
 ) -> Result<String, OperationFailure> {
     if let HostCommand::Inspection(inspection) = &command
         && inspection.is_wait()
     {
-        let mcp = inspection.output == InspectionOutput::Mcp;
         return match poll(inspection, deadline, cancelled, trace, send, |raw, gone| {
             Ok(inspection
                 .match_wait(raw, gone)?
@@ -182,11 +217,14 @@ fn execute_healthy(
                 }
                 Ok(output)
             }
-            Err(PollError::Timeout(message)) if mcp => Ok(format!(
-                "Operation timed out: {message} [Code: ERR_TIMEOUT]"
-            )),
-            Err(PollError::Timeout(message)) => Err(OperationStop::Timeout.failure(message)),
-            Err(PollError::Protocol(error)) => protocol_failure(mcp, error),
+            Err(PollError::Timeout(message)) => Err(OperationFailure {
+                mcp_failure: Some(McpFailure::WaitTimeout),
+                ..OperationStop::Timeout.failure(message)
+            }),
+            Err(PollError::Protocol(error)) => Err(OperationFailure {
+                mcp_failure: Some(McpFailure::WaitProtocol),
+                ..failure(error.to_string())
+            }),
             Err(PollError::Http(error)) => Err(http_failure(error, false)),
             Err(PollError::Cancelled) => {
                 Err(OperationStop::Cancelled.failure("Request cancelled".into()))
@@ -194,8 +232,8 @@ fn execute_healthy(
         };
     }
     let action = command.is_action();
-    let raw =
-        send(rpc_deadline(&command, deadline)).map_err(|error| http_failure(error, action))?;
+    let raw = send(rpc_deadline(&command, deadline), trace)
+        .map_err(|error| http_failure(error, action))?;
     let mcp_action = matches!(
         &command,
         HostCommand::Action {
@@ -244,7 +282,7 @@ fn poll<T>(
     outer_deadline: Instant,
     cancelled: &AtomicBool,
     trace: Option<&Span>,
-    send: impl FnMut(Instant) -> Result<Vec<u8>, HttpError>,
+    send: impl FnMut(Instant, Option<&Span>) -> Result<Vec<u8>, HttpError>,
     inspect: impl Fn(&[u8], bool) -> anyhow::Result<Option<WaitCompletion<T>>>,
 ) -> Result<T, PollError> {
     let span = trace.map(|parent| parent.child(Stage::Poll));
@@ -279,7 +317,7 @@ fn poll_until_matched<T>(
     outer_deadline: Instant,
     cancelled: &AtomicBool,
     trace: Option<&Span>,
-    mut send: impl FnMut(Instant) -> Result<Vec<u8>, HttpError>,
+    mut send: impl FnMut(Instant, Option<&Span>) -> Result<Vec<u8>, HttpError>,
     inspect: impl Fn(&[u8], bool) -> anyhow::Result<Option<WaitCompletion<T>>>,
 ) -> Result<WaitCompletion<T>, PollError> {
     let Operation::Wait { gone, timeout } = inspection.operation else {
@@ -312,7 +350,7 @@ fn poll_until_matched<T>(
         if let Some(span) = trace {
             span.metric(Metric::PollCount, 1);
         }
-        let raw = match send(deadline) {
+        let raw = match send(deadline, trace) {
             Ok(raw) => raw,
             Err(HttpError::Deadline { .. }) => return timed_out(),
             Err(error) => return Err(PollError::Http(error)),
@@ -354,15 +392,16 @@ pub fn send_rpc_if(
     deadline: Instant,
     cancelled: &AtomicBool,
     can_send: impl FnOnce() -> bool,
+    trace: Option<&Span>,
 ) -> Result<Vec<u8>, HttpError> {
     let http = session.http;
-    let prepare = http.trace().map(|trace| trace.child(Stage::RequestPrepare));
+    let prepare = trace.map(|trace| trace.child(Stage::RequestPrepare));
     let body = request.to_string();
     if let Some(prepare) = prepare {
         prepare.finish(0);
     }
     let raw = http
-        .post_json_if(body.as_bytes(), deadline, cancelled, can_send)
+        .post_json_traced(body.as_bytes(), deadline, cancelled, can_send, trace)
         .inspect_err(|error| {
             if let Some(invalidate) = session.invalidate
                 && invalidates_session(error)
@@ -370,7 +409,7 @@ pub fn send_rpc_if(
                 invalidate();
             }
         })?;
-    if let Some(parent) = http.trace() {
+    if let Some(parent) = trace {
         let response = parent.child(Stage::ResponseProcess);
         if let Some(success) = response_outcome(&raw) {
             response.operation_outcome(success);
@@ -549,7 +588,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(3),
                 &AtomicBool::new(false),
                 Some(&trace),
-                |_| {
+                |_, _| {
                     let result = if name == "screenshot" {
                         json!({"success":true,"pngBase64":"AQID"})
                     } else {
@@ -625,7 +664,7 @@ mod tests {
     fn run(
         command: HostCommand,
         cancelled: &AtomicBool,
-        send: impl FnMut(Instant) -> Result<Vec<u8>, HttpError>,
+        send: impl FnMut(Instant, Option<&Span>) -> Result<Vec<u8>, HttpError>,
     ) -> Result<String, String> {
         execute_healthy(
             command,
@@ -646,7 +685,7 @@ mod tests {
             let output = run(
                 wait(gone, None, InspectionOutput::Text),
                 &AtomicBool::new(false),
-                |deadline| {
+                |deadline, _| {
                     polls.push(deadline);
                     let found = if polls.len() == 1 { gone } else { !gone };
                     Ok(json!({"result":{"found":found}}).to_string().into_bytes())
@@ -680,7 +719,7 @@ mod tests {
             deadline,
             &AtomicBool::new(false),
             None,
-            |limit| {
+            |limit, _| {
                 assert_eq!(limit, deadline);
                 std::thread::sleep(Duration::from_millis(15));
                 Ok(br#"{"result":{"found":false}}"#.to_vec())
@@ -696,7 +735,7 @@ mod tests {
             let error = run(
                 wait(gone, Some(100), InspectionOutput::Json),
                 &AtomicBool::new(false),
-                |_| {
+                |_, _| {
                     polls += 1;
                     Ok(json!({"result":{"found":gone}}).to_string().into_bytes())
                 },
@@ -731,7 +770,7 @@ mod tests {
                 start + Duration::from_secs(3),
                 &cancelled,
                 Some(&trace),
-                |_| {
+                |_, _| {
                     polls += 1;
                     scope.spawn(|| {
                         std::thread::sleep(Duration::from_millis(30));
@@ -764,17 +803,26 @@ mod tests {
 
     #[test]
     fn mcp_wait_distinguishes_deadline_errors_and_protocol_errors() {
-        for (response, code) in [
-            (r#"{"result":{"found":true}}"#, "ERR_TIMEOUT"),
-            (r#"{"result":{}}"#, "ERR_CMD_FAILED"),
+        for (response, stop, message) in [
+            (
+                r#"{"result":{"found":true}}"#,
+                Some(OperationStop::Timeout),
+                "still present",
+            ),
+            (r#"{"result":{}}"#, None, "boolean 'found'"),
         ] {
-            let output = run(
+            let error = execute_healthy(
                 wait(true, Some(100), InspectionOutput::Mcp),
+                Path::new("."),
+                Instant::now() + Duration::from_secs(35),
                 &AtomicBool::new(false),
-                |_| Ok(response.as_bytes().to_vec()),
+                None,
+                |_, _| Ok(response.as_bytes().to_vec()),
             )
-            .unwrap();
-            assert!(output.contains(code), "{output}");
+            .unwrap_err();
+            assert_eq!(error.stop, stop);
+            assert!(error.message.contains(message), "{error:?}");
+            assert!(!error.message.contains("[Code:"));
         }
     }
 
@@ -816,7 +864,7 @@ mod tests {
                     Instant::now() + Duration::from_secs(45),
                     &AtomicBool::new(false),
                     None,
-                    |_| {
+                    |_, _| {
                         sent += 1;
                         Ok(raw.as_bytes().to_vec())
                     },
@@ -879,7 +927,7 @@ mod tests {
                     limit,
                     &AtomicBool::new(false),
                     None,
-                    |deadline| {
+                    |deadline, _| {
                         let budget = Duration::from_millis(expected_ms);
                         assert!(deadline >= (started + budget).min(limit));
                         assert!(

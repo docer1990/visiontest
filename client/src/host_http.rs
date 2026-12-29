@@ -140,7 +140,7 @@ impl HostHttp {
     }
 
     pub fn health(&self, deadline: Instant, cancelled: &AtomicBool) -> Result<bool, HttpError> {
-        self.exchange(None, deadline, cancelled, || true)
+        self.exchange(None, deadline, cancelled, || true, self.trace())
             .map(|(status, _)| status == StatusCode::OK)
     }
 
@@ -160,7 +160,18 @@ impl HostHttp {
         cancelled: &AtomicBool,
         can_send: impl FnOnce() -> bool,
     ) -> Result<Vec<u8>, HttpError> {
-        let (status, body) = self.exchange(Some(body), deadline, cancelled, can_send)?;
+        self.post_json_traced(body, deadline, cancelled, can_send, self.trace())
+    }
+
+    pub(crate) fn post_json_traced(
+        &self,
+        body: &[u8],
+        deadline: Instant,
+        cancelled: &AtomicBool,
+        can_send: impl FnOnce() -> bool,
+        trace: Option<&Span>,
+    ) -> Result<Vec<u8>, HttpError> {
+        let (status, body) = self.exchange(Some(body), deadline, cancelled, can_send, trace)?;
         if status != StatusCode::OK {
             return Err(HttpError::Status {
                 code: status.as_u16(),
@@ -176,8 +187,9 @@ impl HostHttp {
         deadline: Instant,
         cancelled: &AtomicBool,
         can_send: impl FnOnce() -> bool,
+        trace: Option<&Span>,
     ) -> Result<(StatusCode, Vec<u8>), HttpError> {
-        let span = self.trace().map(|trace| {
+        let span = trace.map(|trace| {
             trace.child(if body.is_some() {
                 Stage::HttpExchange
             } else {

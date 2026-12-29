@@ -1,3 +1,4 @@
+use super::{OperationStop, RecordingStop};
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::File;
 use std::io::{Cursor, Read};
@@ -62,10 +63,7 @@ pub(super) fn validate(path: &Path, deadline: Instant) -> Result<()> {
     let size = file.metadata()?.len();
     let mut inspector = Inspector {
         read: |offset: u64, len: usize| {
-            ensure!(
-                Instant::now() < deadline,
-                "Recording inspection deadline exceeded"
-            );
+            check_deadline(deadline)?;
             let mut data = vec![0; len];
             file.read_exact_at(&mut data, offset)?;
             Ok(data)
@@ -85,9 +83,16 @@ pub(super) fn validate(path: &Path, deadline: Instant) -> Result<()> {
         video |= inspector.video(track, &media, deadline)?;
     }
     ensure!(video, "Recording contains no nonempty video samples");
+    check_deadline(deadline)
+}
+
+fn check_deadline(deadline: Instant) -> Result<()> {
     ensure!(
         Instant::now() < deadline,
-        "Recording inspection deadline exceeded"
+        RecordingStop(
+            OperationStop::Timeout,
+            "Recording inspection deadline exceeded"
+        )
     );
     Ok(())
 }
@@ -220,10 +225,7 @@ impl<F: FnMut(u64, usize) -> Result<Vec<u8>>> Inspector<F> {
         let mut previous = 0;
         let mut map = mappings.data.as_chunks::<12>().0.iter().peekable();
         for (i, chunk) in offsets.data.chunks_exact(width).enumerate() {
-            ensure!(
-                Instant::now() < deadline,
-                "Recording inspection deadline exceeded"
-            );
+            check_deadline(deadline)?;
             if let Some(entry) = map.peek() {
                 let first = word(*entry) as usize;
                 ensure!(

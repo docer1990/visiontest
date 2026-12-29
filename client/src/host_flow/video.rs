@@ -1,16 +1,22 @@
 use super::*;
 use std::sync::{Mutex, OnceLock, mpsc};
-use visiontest::recording::Session;
+use visiontest::recording::{RecordingFailure, Session};
 
 pub(super) fn interruption(error: Failure, monitor: Option<&Monitor>) -> Failure {
     if error.kind == "InterruptedException"
         && let Some(message) = monitor.and_then(|m| m.error.get())
     {
-        let mut recording = Failure::new(1, "RecordingException", message);
-        recording.uncertain = error.uncertain;
-        return recording;
+        return recording_interruption(error, message);
     }
     error
+}
+
+fn recording_interruption(error: Failure, message: &str) -> Failure {
+    Failure {
+        uncertain: error.uncertain,
+        result: error.result,
+        ..Failure::new(1, "RecordingException", message)
+    }
 }
 
 pub(super) struct Monitor {
@@ -59,6 +65,15 @@ impl Monitor {
     }
 }
 
+impl From<RecordingFailure> for Failure {
+    fn from(error: RecordingFailure) -> Self {
+        Self {
+            stop: error.stop,
+            ..Self::new(error.code, "RecordingException", error.message)
+        }
+    }
+}
+
 fn failed(phase: &str, error: &Failure, path: Option<PathBuf>) -> Value {
     json!({"status":"failed","phase":phase,"error":error.error(),"path":path})
 }
@@ -90,10 +105,7 @@ impl Flow {
                 http.trace(),
             )
             .map(|session| (http, session))
-            .map_err(|error| Failure {
-                stop: error.stop,
-                ..Failure::new(error.code, "RecordingException", error.message)
-            })
+            .map_err(Failure::from)
         });
         let (http, session) = match session {
             Ok(pair) => pair,
@@ -122,32 +134,104 @@ impl Flow {
         });
         let premature = monitor.check();
         let finalized = monitor.session.into_inner().unwrap().finish();
-        let (phase, error, path) = match (premature, finalized) {
-            (None, Ok(path)) => {
-                report["recording"] =
-                    json!({"status":"succeeded","phase":null,"error":null,"path":path});
-                return (report, failure, received);
-            }
-            (None, Err(message)) => (
-                "finalize",
-                Failure::new(1, "RecordingException", message),
-                None,
-            ),
-            (Some(error), Ok(path)) => ("record", error, Some(path)),
-            (Some(mut error), Err(message)) => {
-                error
-                    .message
-                    .push_str(&format!("\nRecording finalization failed. {message}"));
-                ("record", error, None)
-            }
-        };
-        report["recording"] = failed(phase, &error, path);
-        if failure.is_none() {
-            report["success"] = json!(false);
-            report["error"] = error.error();
-            report["exitCode"] = json!(1);
-            failure = Some(error);
-        }
+        apply_recording(&mut report, &mut failure, premature, finalized);
         (report, failure, received)
+    }
+}
+
+fn apply_recording(
+    report: &mut Value,
+    failure: &mut Option<Failure>,
+    premature: Option<Failure>,
+    finalized: Result<PathBuf, RecordingFailure>,
+) {
+    let (phase, error, path) = match (premature, finalized) {
+        (None, Ok(path)) => {
+            report["recording"] =
+                json!({"status":"succeeded","phase":null,"error":null,"path":path});
+            return;
+        }
+        (None, Err(error)) => ("finalize", Failure::from(error), None),
+        (Some(error), Ok(path)) => ("record", error, Some(path)),
+        (Some(mut error), Err(finalization)) => {
+            error.message.push_str(&format!(
+                "\nRecording finalization failed. {}",
+                finalization.message
+            ));
+            ("record", error, None)
+        }
+    };
+    report["recording"] = failed(phase, &error, path);
+    if failure.is_none() {
+        report["success"] = json!(false);
+        report["error"] = error.error();
+        report["exitCode"] = json!(1);
+        *failure = Some(error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorder_exit_preserves_saved_screenshot_and_dispatch_certainty() {
+        let saved = json!({"success": true, "path": "/tmp/saved.png"});
+        for (result, uncertain) in [(saved, false), (Value::Null, true)] {
+            let mut interrupted =
+                Failure::new(1, "InterruptedException", "Flow execution cancelled");
+            interrupted.result = result.clone();
+            interrupted.uncertain = uncertain;
+            let failure = recording_interruption(interrupted, "Recorder exited early");
+            assert_eq!(failure.kind, "RecordingException");
+            assert_eq!(failure.message, "Recorder exited early");
+            assert_eq!(failure.uncertain, uncertain);
+            assert_eq!(failure.result, result);
+        }
+    }
+
+    #[test]
+    fn finalization_deadline_is_primary_only_after_successful_steps() {
+        let message = "Recording deadline exceeded";
+        for step_failed in [false, true] {
+            let mut failure = step_failed.then(|| Failure::new(4, "StepException", "step failed"));
+            let mut report = json!({
+                "success": !step_failed,
+                "exitCode": if step_failed {4} else {0},
+                "error": failure.as_ref().map(Failure::error),
+            });
+            let before = report.clone();
+            apply_recording(
+                &mut report,
+                &mut failure,
+                None,
+                Err(RecordingFailure {
+                    code: 1,
+                    message: message.into(),
+                    stop: Some(OperationStop::Timeout),
+                }),
+            );
+            let error = json!({"type": "RecordingException", "message": message});
+            assert_eq!(
+                report["recording"],
+                json!({
+                    "status": "failed", "phase": "finalize", "error": error, "path": null
+                })
+            );
+            let primary = failure.unwrap();
+            assert_eq!(report["success"], false);
+            if step_failed {
+                assert_eq!(primary.stop, None);
+                assert_eq!(primary.error(), before["error"]);
+                assert_eq!(report["error"], before["error"]);
+                assert_eq!(report["exitCode"], 4);
+                assert_eq!(primary.code, 4);
+            } else {
+                assert_eq!(primary.stop, Some(OperationStop::Timeout));
+                assert_eq!(report["error"], error);
+                assert_eq!(report["exitCode"], 1);
+                assert_eq!(primary.code, 1);
+            }
+        }
     }
 }

@@ -112,7 +112,12 @@ fn validates_only_local_nonempty_video_samples_within_media() {
     let deadline = Instant::now() + Duration::from_secs(2);
     fs::write(&path, movie(b"vide", 5, 28)).unwrap();
     container::validate(&path, deadline).unwrap();
-    assert!(container::validate(&path, Instant::now()).is_err());
+    let expiry = container::validate(&path, Instant::now()).unwrap_err();
+    assert_eq!(expiry.to_string(), "Recording inspection deadline exceeded");
+    assert_eq!(
+        expiry.downcast_ref::<super::RecordingStop>().map(|s| s.0),
+        Some(super::OperationStop::Timeout)
+    );
     let mut external = movie(b"vide", 5, 28);
     let at = external.windows(4).position(|w| w == b"url ").unwrap();
     external[at + 7] = 0;
@@ -195,7 +200,7 @@ impl Fixture {
         &self,
         platform: Platform,
         target: Option<&str>,
-    ) -> Result<Session, super::StartFailure> {
+    ) -> Result<Session, super::RecordingFailure> {
         let env = BTreeMap::from([
             ("PATH".into(), self.0.display().to_string()),
             ("TARGET".into(), target.unwrap_or("picked").into()),
@@ -468,7 +473,7 @@ fn android_nonzero_stop_removes_the_owned_remote_recording() {
     fixture.tool("adb", ANDROID);
     fs::write(fixture.0.join("head"), header()).unwrap();
     let session = fixture.start(Platform::Android, Some("nonzero")).unwrap();
-    let error = session.finish().unwrap_err();
+    let error = session.finish().unwrap_err().message;
     assert!(error.contains("failed to finalize (9,"), "{error}");
     assert!(!fixture.0.join("remote").exists());
     assert_eq!(
@@ -484,7 +489,7 @@ fn android_transfer_failure_retains_the_remote_video_for_recovery() {
     fs::write(fixture.0.join("head"), header()).unwrap();
     let session = fixture.start(Platform::Android, Some("failed")).unwrap();
     assert!(!fixture.0.join("discovered").exists());
-    let error = session.finish().unwrap_err();
+    let error = session.finish().unwrap_err().message;
     assert!(
         error.contains("retained /data/local/tmp/visiontest-") && error.contains("failed"),
         "{error}"
@@ -501,7 +506,7 @@ fn cancel_during_startup(
     platform: Platform,
     target: &str,
     marker: &str,
-) -> super::StartFailure {
+) -> super::RecordingFailure {
     let env = BTreeMap::from([
         ("PATH".into(), fixture.0.display().to_string()),
         ("TARGET".into(), target.into()),
@@ -565,24 +570,86 @@ fn cancellation_during_recorder_capability_probe_survives_error_context() {
 }
 
 #[test]
-fn timeout_during_recorder_discovery_retains_the_inventory_deadline() {
-    let fixture = Fixture::new();
-    fixture.tool("xcrun", "import time\ntime.sleep(10)");
-    let env = BTreeMap::from([("PATH".into(), fixture.0.display().to_string())]);
-    let result = Session::start(
-        Platform::Ios,
-        &fixture.0,
-        &fixture.0.join("artifacts"),
-        &env,
-        None,
-        Duration::from_secs(50),
-        Instant::now() + Duration::from_millis(250),
-        &AtomicBool::new(false),
-        None,
-    );
-    let error = result.err().unwrap();
-    assert_eq!(error.message, "Inventory command deadline exceeded");
-    assert_eq!(error.stop, Some(super::OperationStop::Timeout));
+fn recording_discovery_nests_inventory_and_preserves_its_stop_reason() {
+    use super::OperationStop;
+    for (platform, program, stage, stop, outcome, message) in [
+        (
+            Platform::Ios,
+            "xcrun",
+            "simctl",
+            OperationStop::Timeout,
+            "timeout",
+            "Inventory command deadline exceeded",
+        ),
+        (
+            Platform::Android,
+            "adb",
+            "adb",
+            OperationStop::Cancelled,
+            "cancelled",
+            "Inventory command cancelled",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.tool(
+            program,
+            "import pathlib,signal\npathlib.Path('started').touch()\nsignal.pause()",
+        );
+        let env = BTreeMap::from([("PATH".into(), fixture.0.display().to_string())]);
+        let path = fixture.0.join("trace.jsonl");
+        let trace = crate::trace::Session::open(&path, "cli", "test", Instant::now()).unwrap();
+        let invocation = trace.invocation("flow", Some(platform)).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let error = std::thread::scope(|scope| {
+            let budget = if stop == OperationStop::Cancelled {
+                scope.spawn(|| {
+                    let end = Instant::now() + Duration::from_secs(2);
+                    while !fixture.0.join("started").exists() {
+                        assert!(Instant::now() < end);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    cancelled.store(true, std::sync::atomic::Ordering::Release);
+                });
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(250)
+            };
+            Session::start(
+                platform,
+                &fixture.0,
+                &fixture.0.join("artifacts"),
+                &env,
+                None,
+                Duration::from_secs(50),
+                Instant::now() + budget,
+                &cancelled,
+                Some(&invocation),
+            )
+            .err()
+            .unwrap()
+        });
+        assert_eq!(error.message, message);
+        assert_eq!(error.stop, Some(stop));
+        invocation.finish(1);
+        assert!(trace.close());
+        let spans = fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| record["stage"].is_string())
+            .collect::<Vec<_>>();
+        let [process, discovery, root] = &spans[..] else {
+            panic!("{spans:?}")
+        };
+        assert_eq!(process["stage"], stage);
+        assert_eq!(discovery["stage"], "device.discovery");
+        assert_eq!(discovery["parentSpanId"], root["spanId"]);
+        assert_eq!(process["parentSpanId"], discovery["spanId"]);
+        for event in [process, discovery] {
+            assert_eq!(event["outcome"], outcome);
+            assert!(event.get("errorCategory").is_none());
+        }
+    }
 }
 
 #[test]
@@ -619,10 +686,40 @@ fn android_changed_pid_cannot_authorize_a_signal_or_transfer() {
     fs::write(fixture.0.join("head"), header()).unwrap();
     let session = fixture.start(Platform::Android, Some("pinned")).unwrap();
     fs::write(fixture.0.join("tamper"), []).unwrap();
-    assert!(session.finish().unwrap_err().contains("PID changed"));
+    assert!(
+        session
+            .finish()
+            .unwrap_err()
+            .message
+            .contains("PID changed")
+    );
     assert!(!fixture.0.join("done").exists());
     assert_eq!(
         fs::read_dir(fixture.0.join("artifacts")).unwrap().count(),
         0
     );
+}
+
+#[test]
+fn finalization_retains_recorder_and_transfer_deadlines() {
+    let expired = super::Limit {
+        deadline: Instant::now(),
+        cancelled: &AtomicBool::new(false),
+    }
+    .check()
+    .unwrap_err();
+    let transfer = anyhow::Error::new(crate::host_process::InventoryStop::Timeout)
+        .context("Unable to pull Android recording");
+    for (error, message) in [
+        (expired, "Recording deadline exceeded"),
+        (
+            transfer,
+            "Unable to pull Android recording: Inventory command deadline exceeded",
+        ),
+    ] {
+        let failure = super::RecordingFailure::new(1, error);
+        assert_eq!(failure.code, 1);
+        assert_eq!(failure.message, message);
+        assert_eq!(failure.stop, Some(super::OperationStop::Timeout));
+    }
 }

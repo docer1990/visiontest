@@ -103,10 +103,7 @@ pub(super) fn start(
     let serial = match target {
         Some(s) => s.to_string(),
         None => {
-            let out =
-                crate::trace::trace_result(trace, crate::trace::Stage::DeviceDiscovery, |_| {
-                    adb.run(&["devices"], limit)
-                })?;
+            let out = adb.discover(&["devices"], limit)?;
             android_inventory(std::str::from_utf8(&out.stdout)?.trim())?
                 .into_iter()
                 .next()

@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 #[derive(Debug)]
 pub struct FlowReadFailure {
+    pub result: Value,
     pub kind: &'static str,
     pub code: u8,
     pub probe_stop: Option<OperationStop>,
@@ -19,6 +20,7 @@ pub struct FlowReadFailure {
 impl FlowReadFailure {
     fn new(kind: &'static str, message: impl Into<String>) -> Self {
         Self {
+            result: Value::Null,
             kind,
             code: 1,
             probe_stop: None,
@@ -82,6 +84,7 @@ pub fn flow_read(
     let readiness = check_health(command.platform(), backend, deadline, cancelled);
     check_budget(deadline, cancelled)?;
     readiness.map_err(|error| FlowReadFailure {
+        result: Value::Null,
         kind: "CliExit",
         code: error.code,
         probe_stop: error.stop,
@@ -95,7 +98,7 @@ pub fn flow_read(
         deadline,
         cancelled,
         backend.trace(),
-        |limit| send_rpc_if(&session, &request, limit, cancelled, can_send),
+        |limit, parent| send_rpc_if(&session, &request, limit, cancelled, can_send, parent),
     )
 }
 
@@ -106,7 +109,7 @@ fn read_healthy(
     deadline: Instant,
     cancelled: &AtomicBool,
     trace: Option<&Span>,
-    mut send: impl FnMut(Instant) -> Result<Vec<u8>, HttpError>,
+    mut send: impl FnMut(Instant, Option<&Span>) -> Result<Vec<u8>, HttpError>,
 ) -> Result<Value, FlowReadFailure> {
     if let HostCommand::Inspection(inspection) = command
         && inspection.is_wait()
@@ -123,13 +126,25 @@ fn read_healthy(
             }
         });
     }
-    let raw = send(rpc_deadline(command, deadline))?;
+    let raw = send(rpc_deadline(command, deadline), trace)?;
     check_budget(deadline, cancelled)?;
+    process_reply(command, &raw, cwd, artifacts, deadline, cancelled, trace)
+}
+
+fn process_reply(
+    command: &HostCommand,
+    raw: &[u8],
+    cwd: &Path,
+    artifacts: &Path,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    trace: Option<&Span>,
+) -> Result<Value, FlowReadFailure> {
     let result = match command {
         HostCommand::Inspection(inspection) => inspection
-            .structured_result(&raw)
+            .structured_result(raw)
             .map_err(FlowReadFailure::protocol)?,
-        HostCommand::Hierarchy { .. } => save_hierarchy(&raw, artifacts)?,
+        HostCommand::Hierarchy { .. } => save_hierarchy(raw, artifacts)?,
         HostCommand::Screenshot { platform, output } => {
             let name = output
                 .as_ref()
@@ -143,7 +158,7 @@ fn read_healthy(
                     format!("screenshots/{label}_flow_{}.png", Uuid::new_v4())
                 });
             let path = screenshot_target(cwd, &name);
-            match save_screenshot_traced(*platform, &raw, &path, trace) {
+            match save_screenshot_traced(*platform, raw, &path, trace) {
                 Ok(()) => json!({"success":true,"path":path.to_string_lossy()}),
                 Err(error) => json!({"success":false,"error":error.to_string()}),
             }
@@ -155,8 +170,10 @@ fn read_healthy(
             ));
         }
     };
-    check_budget(deadline, cancelled)?;
-    Ok(result)
+    match check_budget(deadline, cancelled) {
+        Ok(()) => Ok(result),
+        Err(error) => Err(FlowReadFailure { result, ..error }),
+    }
 }
 
 fn save_hierarchy(raw: &[u8], artifacts: &Path) -> Result<Value, FlowReadFailure> {
@@ -213,7 +230,7 @@ mod tests {
             Instant::now() + Duration::from_secs(2),
             &AtomicBool::new(false),
             None,
-            |_| Ok(body.to_string().into_bytes()),
+            |_, _| Ok(body.to_string().into_bytes()),
         )
     }
 
@@ -312,6 +329,29 @@ mod tests {
             assert_eq!(result, json!({"success":true,"path":path}));
         }
         fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[test]
+    fn late_screenshot_save_keeps_the_confirmed_path_on_timeout() {
+        let cwd = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let target = cwd.join("image.png");
+        let failure = process_reply(
+            &HostCommand::Screenshot {
+                platform: Platform::Android,
+                output: Some("image.png".into()),
+            },
+            br#"{"result":{"success":true,"pngBase64":"AQID"}}"#,
+            &cwd,
+            &cwd,
+            Instant::now(),
+            &AtomicBool::new(false),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(fs::read(&target).unwrap(), [1, 2, 3]);
+        fs::remove_dir_all(cwd).unwrap();
+        assert_eq!(failure.kind, "TimeoutException");
+        assert_eq!(failure.result, json!({"success":true,"path":target}));
     }
 
     #[test]
@@ -452,7 +492,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(2),
                 &AtomicBool::new(false),
                 Some(&trace),
-                |_| Ok(body.to_string().into_bytes()),
+                |_, _| Ok(body.to_string().into_bytes()),
             );
             assert_eq!(result.is_err(), *outcome == "thrown");
             trace.finish(0);
@@ -495,7 +535,7 @@ mod tests {
             outer,
             &AtomicBool::new(false),
             None,
-            |deadline| {
+            |deadline, _| {
                 assert_eq!(deadline, outer);
                 polls += 1;
                 Ok(json!({"result":{"found":polls == 1}})
@@ -521,7 +561,7 @@ mod tests {
             Instant::now() + Duration::from_millis(150),
             &AtomicBool::new(false),
             None,
-            |_| {
+            |_, _| {
                 polls += 1;
                 Ok(br#"{"result":{"found":true}}"#.to_vec())
             },

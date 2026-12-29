@@ -7,13 +7,21 @@ use std::path::{Component, Path, PathBuf};
 pub enum AdmissionError {
     NoTarget(String),
     Rejected(String),
+    Inventory(anyhow::Error),
 }
 
 impl AdmissionError {
+    pub fn stop(&self) -> Option<crate::host_operations::OperationStop> {
+        match self {
+            Self::Inventory(error) => crate::host_operations::OperationStop::from_inventory(error),
+            _ => None,
+        }
+    }
+
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::NoTarget(_) => 4,
-            Self::Rejected(_) => 1,
+            Self::Rejected(_) | Self::Inventory(_) => 1,
         }
     }
 }
@@ -22,6 +30,7 @@ impl std::fmt::Display for AdmissionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoTarget(message) | Self::Rejected(message) => formatter.write_str(message),
+            Self::Inventory(error) => std::fmt::Display::fmt(error, formatter),
         }
     }
 }

@@ -1,4 +1,4 @@
-use super::{Limit, POLL};
+use super::{Limit, OperationStop, POLL, stop_reason};
 use crate::host_process::{resolve_executable, run_inventory};
 use crate::trace::{Span, Stage, trace_result};
 use anyhow::{Context, Result, bail, ensure};
@@ -41,7 +41,27 @@ impl Tool {
         })
     }
 
+    pub fn discover(&self, args: &[&str], limit: Limit<'_>) -> Result<Output> {
+        let discovery = self
+            .trace
+            .as_ref()
+            .map(|span| span.child(Stage::DeviceDiscovery));
+        let result = self.run_traced(args, limit, discovery.as_ref());
+        if let Some(span) = discovery {
+            match result.as_ref().err().and_then(stop_reason) {
+                Some(OperationStop::Cancelled) => span.cancelled(),
+                Some(OperationStop::Timeout) => span.timeout(),
+                None => span.finish(u8::from(result.is_err())),
+            }
+        }
+        result
+    }
+
     pub fn run(&self, args: &[&str], limit: Limit<'_>) -> Result<Output> {
+        self.run_traced(args, limit, self.trace.as_ref())
+    }
+
+    fn run_traced(&self, args: &[&str], limit: Limit<'_>, parent: Option<&Span>) -> Result<Output> {
         limit.check()?;
         let args: Vec<_> = self
             .args
@@ -49,7 +69,7 @@ impl Tool {
             .map(String::as_str)
             .chain(args.iter().copied())
             .collect();
-        let out = crate::management::trace_output(self.trace.as_ref(), self.stage, || {
+        let out = crate::management::trace_output(parent, self.stage, || {
             run_inventory(
                 &self.executable,
                 &args,

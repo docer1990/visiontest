@@ -11,7 +11,7 @@ use visiontest::host_process::run_inventory;
 use visiontest::management::{self, Mode, Operation};
 use visiontest::read_operations::Platform;
 use visiontest::target_admission::{AdmissionError, admit_target_for};
-use visiontest::trace::{Span, Stage, trace_result};
+use visiontest::trace::{Span, Stage};
 
 pub fn finish_span(span: &Span, code: u8, stop: Option<OperationStop>) {
     match stop {
@@ -63,6 +63,7 @@ impl Job {
                         code: 1,
                         stop: Some(OperationStop::Timeout),
                         http_status: None,
+                        mcp_failure: None,
                         received_reply: false,
                         uncertain: false,
                         message: message.into(),
@@ -85,6 +86,7 @@ pub fn prepare(
         code: 1,
         stop: None,
         http_status: None,
+        mcp_failure: None,
         received_reply: false,
         uncertain: false,
         message: "Invalid daemon execution request".into(),
@@ -119,6 +121,7 @@ pub fn prepare(
             message: format!("{error:#}"),
             stop: None,
             http_status: None,
+            mcp_failure: None,
             received_reply: false,
             uncertain: false,
         };
@@ -133,6 +136,7 @@ pub fn prepare(
             message: error.message,
             stop: None,
             http_status: None,
+            mcp_failure: None,
             received_reply: false,
             uncertain: false,
         })?)
@@ -179,6 +183,7 @@ fn finish_admission(
         code: error.exit_code(),
         stop,
         http_status: None,
+        mcp_failure: None,
         received_reply: false,
         uncertain: false,
         message: error.to_string(),
@@ -191,7 +196,8 @@ fn finish_admission(
     }
     admission.inspect(accepted).map_err(|error| {
         cleanup();
-        failure(error, None)
+        let stop = error.stop();
+        failure(error, stop)
     })
 }
 
@@ -230,7 +236,7 @@ fn dispatch(
         if mutation && fence.load(Ordering::Acquire) {
             return Err(OperationFailure {
                 message: "Platform fenced after an uncertain action. Restart the native backend and daemon before further actions.".into(),
-                code: 1, stop: None, http_status: None, received_reply: false, uncertain: false,
+                code: 1, stop: None, http_status: None, mcp_failure: None, received_reply: false, uncertain: false,
             });
         }
         let admission = if diagnostics {
@@ -242,43 +248,54 @@ fn dispatch(
                 Platform::Ios => Ok(None),
             }
         } else {
-            trace_result(request.trace.as_ref(), Stage::DeviceDiscovery, |parent| {
-                admit_target_for(
-                    platform,
-                    cwd,
-                    &environment,
-                    &routing,
-                    recording,
-                    |program, args| {
-                        let stage = match platform {
-                            Platform::Android => Stage::Adb,
-                            Platform::Ios => Stage::Simctl,
-                        };
-                        let output = management::trace_output(parent, stage, || {
-                            run_inventory(
-                                program,
-                                args,
-                                cwd,
-                                &environment,
-                                deadline.map_or_else(
-                                    || Instant::now() + Duration::from_secs(5),
-                                    |end| end.min(Instant::now() + Duration::from_secs(5)),
-                                ),
-                                cancelled,
-                            )
-                        })
-                        .map_err(|error| AdmissionError::Rejected(error.to_string()))?;
-                        if !output.status.success() {
-                            return Err(AdmissionError::Rejected(format!(
-                                "Daemon target inventory failed: {}",
-                                String::from_utf8_lossy(&output.stderr)
-                            )));
-                        }
-                        Ok(String::from_utf8_lossy(&output.stdout).into())
-                    },
-                )
-                .map(Some)
-            })
+            let discovery = request
+                .trace
+                .as_ref()
+                .map(|t| t.child(Stage::DeviceDiscovery));
+            let result = admit_target_for(
+                platform,
+                cwd,
+                &environment,
+                &routing,
+                recording,
+                |program, args| {
+                    let stage = match platform {
+                        Platform::Android => Stage::Adb,
+                        Platform::Ios => Stage::Simctl,
+                    };
+                    let output = management::trace_output(discovery.as_ref(), stage, || {
+                        run_inventory(
+                            program,
+                            args,
+                            cwd,
+                            &environment,
+                            deadline.map_or_else(
+                                || Instant::now() + Duration::from_secs(5),
+                                |end| end.min(Instant::now() + Duration::from_secs(5)),
+                            ),
+                            cancelled,
+                        )
+                    })
+                    .map_err(AdmissionError::Inventory)?;
+                    if !output.status.success() {
+                        return Err(AdmissionError::Rejected(format!(
+                            "Daemon target inventory failed: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        )));
+                    }
+                    Ok(String::from_utf8_lossy(&output.stdout).into())
+                },
+            )
+            .map(Some);
+            if let Some(span) = discovery {
+                let error = result.as_ref().err();
+                finish_span(
+                    &span,
+                    u8::from(error.is_some()),
+                    error.and_then(AdmissionError::stop),
+                );
+            }
+            result
         };
         finish_admission(
             admission,
@@ -521,6 +538,7 @@ mod tests {
                         uncertain: false,
                         stop: None,
                         http_status: None,
+                        mcp_failure: None,
                         received_reply: false,
                     })
                 }

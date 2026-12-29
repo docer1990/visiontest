@@ -659,6 +659,7 @@ mod tests {
             code: 1,
             stop: None,
             http_status: None,
+            mcp_failure: None,
             message: "Element tap failed: blocked".into(),
             uncertain: false,
             received_reply: true,

@@ -845,6 +845,7 @@ fn perform_step(
         rpc_deadline(command, deadline),
         cancelled,
         can_send,
+        http.trace(),
     )
     .map_err(Failure::from_http)?;
     classify_response(&raw, deadline)
@@ -1200,6 +1201,7 @@ mod tests {
                     message: "No available simulator".into(),
                     stop: None,
                     http_status: None,
+                    mcp_failure: None,
                     uncertain: false,
                 })
             },
@@ -1474,6 +1476,7 @@ mod tests {
                     message: "No available simulator".into(),
                     stop: None,
                     http_status: None,
+                    mcp_failure: None,
                     uncertain: false,
                 })
             },

@@ -22,6 +22,7 @@ pub(super) fn read(
         can_send,
     )
     .map_err(|error| Failure {
+        result: error.result,
         stop: error.probe_stop,
         ..Failure::new(error.code, error.kind, error.message)
     })?;

@@ -54,10 +54,14 @@ pub(super) fn android_serial(ctx: &Context<'_>) -> Result<String> {
     ctx.timed(Stage::DeviceDiscovery, |ctx| {
         for delay in [0, 500, 1000] {
             ctx.sleep(Duration::from_millis(delay))?;
-            let inventory = ctx.adb(&["devices"]).map_err(|_| {
+            let inventory = ctx.adb(&["devices"]).map_err(|error| {
                 ctx.check()
                     .err()
-                    .unwrap_or_else(|| failure("Unable to start ADB"))
+                    .unwrap_or_else(|| super::OperationFailure {
+                        stop: error.stop,
+                        mcp_failure: Some(super::McpFailure::AdbInit),
+                        ..failure("Unable to start ADB")
+                    })
             })?;
             let devices = crate::target_admission::android_inventory(&inventory)
                 .map_err(|error| failure(error.to_string()))?;

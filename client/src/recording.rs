@@ -5,10 +5,9 @@ mod process;
 mod tests;
 
 use crate::host_operations::OperationStop;
-use crate::host_process::InventoryStop;
 use crate::management::devices::select_simulator;
 use crate::read_operations::Platform;
-use crate::trace::{Span, Stage, trace_result};
+use crate::trace::Span;
 use anyhow::{Context, Result, ensure};
 use process::{Recorder, Tool};
 use std::collections::BTreeMap;
@@ -24,14 +23,11 @@ const POLL: Duration = Duration::from_millis(5);
 static FINALIZING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug)]
-struct RecordingStop(OperationStop);
+struct RecordingStop(OperationStop, &'static str);
 
 impl std::fmt::Display for RecordingStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self.0 {
-            OperationStop::Cancelled => "Recording cancelled",
-            OperationStop::Timeout => "Recording deadline exceeded",
-        })
+        f.write_str(self.1)
     }
 }
 
@@ -47,11 +43,11 @@ impl Limit<'_> {
     fn check(self) -> Result<()> {
         ensure!(
             !self.cancelled.load(Ordering::Acquire),
-            RecordingStop(OperationStop::Cancelled)
+            RecordingStop(OperationStop::Cancelled, "Recording cancelled")
         );
         ensure!(
             Instant::now() < self.deadline,
-            RecordingStop(OperationStop::Timeout)
+            RecordingStop(OperationStop::Timeout, "Recording deadline exceeded")
         );
         Ok(())
     }
@@ -110,10 +106,25 @@ impl Drop for Temporary {
 }
 
 #[derive(Debug)]
-pub struct StartFailure {
+pub struct RecordingFailure {
     pub code: u8,
     pub message: String,
     pub stop: Option<OperationStop>,
+}
+
+fn stop_reason(error: &anyhow::Error) -> Option<OperationStop> {
+    OperationStop::from_inventory(error)
+        .or_else(|| error.downcast_ref::<RecordingStop>().map(|stop| stop.0))
+}
+
+impl RecordingFailure {
+    fn new(code: u8, error: anyhow::Error) -> Self {
+        Self {
+            code,
+            message: format!("{error:#}"),
+            stop: stop_reason(&error),
+        }
+    }
 }
 
 pub struct Session {
@@ -136,7 +147,7 @@ impl Session {
         deadline: Instant,
         cancelled: &AtomicBool,
         trace: Option<&Span>,
-    ) -> Result<Self, StartFailure> {
+    ) -> Result<Self, RecordingFailure> {
         let limit = Limit {
             deadline: deadline.min(Instant::now() + Duration::from_secs(10)),
             cancelled,
@@ -158,9 +169,8 @@ impl Session {
             let id = match target {
                 Some(id) => id.to_string(),
                 None => {
-                    let output = trace_result(trace, Stage::DeviceDiscovery, |_| {
-                        tool.run(&["simctl", "list", "devices", "available", "--json"], limit)
-                    })?;
+                    let output = tool
+                        .discover(&["simctl", "list", "devices", "available", "--json"], limit)?;
                     let simulator = select_simulator(std::str::from_utf8(&output.stdout)?, None)
                         .map_err(|error| {
                             code = error.code;
@@ -203,15 +213,7 @@ impl Session {
             limit.check()?;
             Ok(session)
         })();
-        result.map_err(|err| StartFailure {
-            code,
-            message: format!("{err:#}"),
-            stop: match err.downcast_ref::<InventoryStop>() {
-                Some(InventoryStop::Cancelled) => Some(OperationStop::Cancelled),
-                Some(InventoryStop::Timeout) => Some(OperationStop::Timeout),
-                None => err.downcast_ref::<RecordingStop>().map(|stop| stop.0),
-            },
-        })
+        result.map_err(|err| RecordingFailure::new(code, err))
     }
 
     pub fn check(&mut self) -> Result<(), String> {
@@ -221,10 +223,10 @@ impl Session {
         })
     }
 
-    pub fn finish(mut self) -> Result<PathBuf, String> {
+    pub fn finish(mut self) -> Result<PathBuf, RecordingFailure> {
         let result = self.finalize();
         self.finished = true;
-        result.map_err(|err| format!("{err:#}"))
+        result.map_err(|err| RecordingFailure::new(1, err))
     }
 
     fn finalize(&mut self) -> Result<PathBuf> {

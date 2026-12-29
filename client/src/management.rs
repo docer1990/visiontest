@@ -3,7 +3,7 @@ pub(crate) mod devices;
 mod ios;
 
 use crate::host_http::HostHttp;
-use crate::host_operations::OperationFailure;
+use crate::host_operations::{McpFailure, OperationFailure, OperationStop};
 use crate::host_process::{InventoryStop, collect_output, resolve_executable};
 use crate::read_operations::Platform;
 use crate::target_admission::caller_adb;
@@ -66,6 +66,7 @@ fn failure(message: impl Into<String>) -> OperationFailure {
         received_reply: false,
         stop: None,
         http_status: None,
+        mcp_failure: None,
     }
 }
 
@@ -160,13 +161,12 @@ impl Context<'_> {
             },
         };
         match (self.platform, result) {
-            (Platform::Android, Err(error)) if error.message == "Unable to start ADB" => {
-                reported_error(
-                    self,
-                    error.message,
-                    "ADB initialization failed",
-                    "ERR_ADB_INIT",
-                )
+            (Platform::Android, Err(error))
+                if self.mode == Mode::Mcp
+                    && error.stop.is_none()
+                    && matches!(error.mcp_failure, Some(McpFailure::AdbInit)) =>
+            {
+                Ok(McpFailure::AdbInit.render(&error.message))
             }
             (Platform::Ios, Err(error)) if error.http_status.is_some() => reported_error(
                 self,
@@ -199,9 +199,15 @@ impl Context<'_> {
 
     fn check(&self) -> Result<()> {
         if self.cancelled.load(Ordering::Acquire) || !(self.can_send)() {
-            Err(failure("Request cancelled"))
+            Err(OperationFailure {
+                stop: Some(OperationStop::Cancelled),
+                ..failure("Request cancelled")
+            })
         } else if Instant::now() >= self.deadline {
-            Err(failure("Operation deadline exceeded"))
+            Err(OperationFailure {
+                stop: Some(OperationStop::Timeout),
+                ..failure("Operation deadline exceeded")
+            })
         } else {
             Ok(())
         }
@@ -264,12 +270,13 @@ impl Context<'_> {
             ..*self
         });
         if let Some(span) = span {
-            if self.cancelled.load(Ordering::Acquire) {
-                span.cancelled();
-            } else if result.is_err() && Instant::now() >= self.deadline {
-                span.timeout();
-            } else {
-                span.finish(result.as_ref().err().map_or(0, |error| error.code));
+            let error = result.as_ref().err();
+            match error.and_then(|e| e.stop) {
+                Some(OperationStop::Cancelled) => span.cancelled(),
+                Some(OperationStop::Timeout) => span.timeout(),
+                None if self.cancelled.load(Ordering::Acquire) => span.cancelled(),
+                None if error.is_some() && Instant::now() >= self.deadline => span.timeout(),
+                None => span.finish(error.map_or(0, |e| e.code)),
             }
         }
         result
@@ -331,10 +338,14 @@ impl Context<'_> {
             collect_output(&mut child, deadline, self.cancelled)
         })
         .map_err(|e| {
+            let error = OperationFailure {
+                stop: OperationStop::from_inventory(&e),
+                ..failure(e.to_string())
+            };
             if mutation && dispatched {
-                uncertain(failure(e.to_string()))
+                uncertain(error)
             } else {
-                failure(e.to_string())
+                error
             }
         })?;
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();

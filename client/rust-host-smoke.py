@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 
 
@@ -362,6 +363,7 @@ def check_flow_reads(cli, platform, server, root):
             assert "example.app" not in trace and "relative path" not in trace and "Gone" not in trace
             spans = [json.loads(line) for line in trace.splitlines()]
             assert spans[-1]["complete"] and spans[-1]["invocationsCompleted"] == 1
+            check_poll_parents(spans)
             assert {"operation", "component.init", "http.exchange", "poll", "screenshot.write"} <= {
                 span.get("stage") for span in spans if span.get("operation") == "flow"
             }, spans
@@ -417,6 +419,18 @@ def check_flow_reads(cli, platform, server, root):
         server.action_reply = normal
         server.inspections.clear()
         server.inspection_replies = [absent]
+
+
+def check_poll_parents(records):
+    poll, = (r for r in records if r.get("stage") == "poll")
+    count = poll["metrics"]["pollCount"]
+    assert count > 0
+    children = [r["stage"] for r in records if r.get("parentSpanId") == poll["spanId"]]
+    for stage, expected in [("request.prepare", count), ("http.exchange", count),
+                            ("response.process", 2 * count)]:
+        assert children.count(stage) == expected, (stage, children)
+    health = [r for r in records if r.get("stage") == "health"]
+    assert health and all(r["parentSpanId"] == poll["parentSpanId"] for r in health), health
 
 
 def check_cli_trace(path, outcome, *stages):
@@ -484,7 +498,7 @@ def check_cli_http_cancellation(binary, env, root, server):
                 client.kill()
 
 
-def check_inspection(cli, platform, server, root):
+def check_inspection(cli, platform, server, root, env):
     ios = platform == "ios"
     scope = {"bundleId": "example.app"} if ios else {}
     options = ("-p", platform) + (("--bundle-id", "example.app") if ios else ())
@@ -510,10 +524,14 @@ def check_inspection(cli, platform, server, root):
         }],
     }
 
-    def mcp(name, args):
+    def mcp(name, args, outcome=None):
         payload = tool_call(1, ("ios_" if ios else "") + name, args)
-        result = cli("serve", input_data=payload)
+        trace = root / "mcp-wait.jsonl"
+        environment = dict(env, VISIONTEST_TRACE_PERFORMANCE=str(trace)) if outcome else env
+        result = cli("serve", input_data=payload, environment=environment)
         assert result.returncode == 0, result
+        if outcome:
+            check_poll_parents(check_cli_trace(trace, outcome, "poll"))
         return json.loads(result.stdout)["result"]["content"][0]["text"]
 
     before = server.health_checks
@@ -570,12 +588,12 @@ def check_inspection(cli, platform, server, root):
         with expect_inspection(server, find, selector, error):
             result = cli("--trace-performance", trace, *wait, "--gone")
             assert result.returncode == 1 and not result.stdout and b"Lookup failed" in result.stderr, result
-            check_cli_trace(trace, "thrown", "poll")
+            check_poll_parents(check_cli_trace(trace, "thrown", "poll"))
         with expect_inspection(server, find, selector, absent):
             result = cli("--trace-performance", trace, *wait, "--timeout", "300")
             assert result.returncode == 1 and not result.stdout, result
             assert b"not found" in result.stderr and b"waited up to 300ms" in result.stderr, result
-            check_cli_trace(trace, "timeout", "poll")
+            check_poll_parents(check_cli_trace(trace, "timeout", "poll"))
 
     with expect_inspection(server, find, selector, present):
         assert json.loads(mcp("find_element", selector)) == raw
@@ -590,10 +608,10 @@ def check_inspection(cli, platform, server, root):
         description = "resourceId='save'" + (", bundleId='example.app'" if ios else "")
         assert mcp("wait_until_gone", selector) == f"Element is no longer present ({description})."
     with expect_inspection(server, find, selector, present, {"result": {"found": "false"}}):
-        message = mcp("wait_until_gone", selector)
+        message = mcp("wait_until_gone", selector, "thrown")
         assert "ERR_CMD_FAILED" in message and "boolean 'found'" in message, message
     with expect_inspection(server, find, selector, present):
-        message = mcp("wait_until_gone", {**selector, "timeoutMs": 300})
+        message = mcp("wait_until_gone", {**selector, "timeoutMs": 300}, "timeout")
         assert "ERR_TIMEOUT" in message and "still present" in message, message
 
 
@@ -712,6 +730,48 @@ def check_blocked_mcp_output(binary, env, root, android):
             else:
                 assert json.loads(text)["result"]["success"]
         assert len(android.actions) == before
+
+
+def check_inventory_timeout(cli, root, env):
+    slow = root / "slow-bin"
+    slow.mkdir()
+    for name in ("xcrun", "adb"):
+        fixture_executable(slow / name, 'exec /bin/sleep 15')
+    environment = dict(env, PATH=str(slow))
+
+    def check(case):
+        platform, mode, command = case
+        trace = root / f"{platform}-{mode}-{command}.jsonl"
+        if mode == "mcp":
+            result = cli("serve", input_data=tool_call(1, "available_device_android", {}),
+                         environment=dict(environment, VISIONTEST_TRACE_PERFORMANCE=str(trace)))
+            assert result.returncode == 0, result
+            text = json.loads(result.stdout)["result"]["content"][0]["text"]
+            assert text == "ADB initialization failed: Unable to start ADB [Code: ERR_ADB_INIT]", text
+        else:
+            flags = ["--standalone"] if mode == "standalone" else []
+            result = cli(*flags, "--trace-performance", trace, command, "-p", platform, environment=environment)
+            assert result.returncode == 1 and not result.stdout, result
+            message = b"Unable to start ADB" if platform == "android" else b"Inventory command deadline exceeded"
+            assert message in result.stderr, result
+        records = [json.loads(line) for line in trace.read_text().splitlines()]
+        assert records[-1]["complete"]
+        stages = ["adb" if platform == "android" else "simctl", "device.discovery", "invocation"]
+        if command == "available_device":
+            stages.append("operation")
+        for stage in stages:
+            event, = (r for r in records if r.get("stage") == stage)
+            assert event["outcome"] == "timeout" and "errorCategory" not in event, event
+
+    cases = [
+        ("ios", "standalone", "available_device"),
+        ("ios", "daemon", "get_device_info"),
+        ("android", "standalone", "available_device"),
+        ("android", "daemon", "available_device"),
+        ("android", "mcp", "available_device"),
+    ]
+    with ThreadPoolExecutor(max_workers=len(cases)) as workers:
+        list(workers.map(check, cases))
 
 
 def check_management_trace(binary, env, root, servers):
@@ -979,6 +1039,7 @@ esac
         stack.callback(cli, "daemon", "stop")
         check_management(cli, binary, env, root, servers)
         check_management_trace(binary, env, root, servers)
+        check_inventory_timeout(cli, root, env)
         for platform in ("android", "ios"):
             info = cli("get_device_info", "-p", platform, "--json")
             assert info.returncode == 0, info
@@ -1049,7 +1110,7 @@ esac
             check_element_actions(cli, platform, backend)
             check_element_cancellation(binary, env, root, platform, backend)
             check_flow_reads(cli, platform, backend, root)
-            check_inspection(cli, platform, backend, root)
+            check_inspection(cli, platform, backend, root, env)
             check_wait_cancellation(binary, env, root, platform, backend)
         check_cli_http_cancellation(binary, env, root, android)
         check_cancelled_evidence(cli, binary, env, root, ios)

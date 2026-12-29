@@ -227,6 +227,12 @@ stage_client() {
         error "Unexpected VisionTest binary version: $version"
         exit 1
     fi
+    # Older clients can print their version even when the companion JAR is absent.
+    if ! VISIONTEST_JAR="$STAGE/absent.jar" JAVA_HOME="$STAGE/absent-jdk" \
+        "$STAGE/visiontest" init --help >/dev/null 2>&1; then
+        error "Expected a Java-free VisionTest executable that supports init --help"
+        exit 1
+    fi
     printf '%s\n' "$LATEST_TAG" > "$STAGE/version.txt"
 }
 

@@ -90,6 +90,18 @@ def check_release(staging, tag, home):
     (prefix / "visiontest.jar.sha256").write_text("old checksum")
     previous_apk = prefix / "automation-server.apk"
     previous_apk.write_bytes(b"old APK")
+    legacy_client = home / "legacy-client"
+    legacy_client.write_text(
+        '#!/bin/bash\nif [[ "$1" == --version ]]; then echo "visiontest version 1.0.1"; exit 0; fi\n'
+        'test -f "$VISIONTEST_JAR"\n'
+    )
+    legacy_client.chmod(0o700)
+    rejected = subprocess.run(
+        ["bash", installer, "--local-client", legacy_client],
+        env=env | {"VISIONTEST_JAR": str(legacy_jar)}, cwd=home, capture_output=True, timeout=30,
+    )
+    assert rejected.returncode and b"Java-free" in rejected.stderr, rejected
+    assert not installed.is_symlink() and legacy_jar.read_bytes() == b"old"
     stale = install(TAG=tag + "-stale")
     assert stale.returncode and "Unexpected VisionTest binary version" in stale.stderr, stale
     downloads = [asset, "automation-server-test.apk"]

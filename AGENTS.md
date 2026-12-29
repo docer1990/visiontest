@@ -49,6 +49,11 @@ the repository, you must use `beautiful-rust:rust-review` to review the Rust
 diff before committing or reporting completion. This includes tests and build
 scripts. Repeat the review if the Rust diff changes afterward.
 
+Before opening or updating a pull request that includes Rust changes, use
+`beautiful-rust:rust-review` on the full Rust diff against the target branch.
+Summarize findings by priority, cite the affected files and lines, and report
+the checks you ran. If there are no findings, say so explicitly.
+
 For Rust host changes, build the executable and run these checks from the
 repository root. Run the wire fixtures separately from Cargo tests with ports
 9008 and 9009 free.

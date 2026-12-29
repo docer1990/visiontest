@@ -108,6 +108,7 @@ fn trace_paths_are_normalized_before_opening_the_file() {
     let f = Fixture::new();
     for (name, args) in [
         ("local", &["--version"][..]),
+        ("help", &["--standalone", "--help", "get_device_info"][..]),
         (
             "daemon",
             &["available_device", "-p", "android", "--json"][..],

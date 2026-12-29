@@ -390,12 +390,12 @@ fn run_host_command(
     }
     let interrupted = install_signal_handlers(!internal_daemon)?;
 
-    match arguments.as_slice() {
-        [arg] if arg == "--version" => {
+    match arguments.first().map(String::as_str) {
+        Some("--version") => {
             writeln!(io::stdout().lock(), "visiontest version {version}")?;
             return Ok(0);
         }
-        [arg] if matches!(arg.as_str(), "--help" | "-h") => {
+        Some("--help" | "-h") => {
             io::stdout()
                 .lock()
                 .write_all(include_bytes!("root_help.txt"))?;

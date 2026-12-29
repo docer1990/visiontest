@@ -192,9 +192,10 @@ The CLI MUST use exit code 0 for a normally returned result, 1 for an unexpected
 
 #### Scenario: Help and version
 
-- **Given** a caller invokes `--help` or `--version`
-- **When** the CLI emits informational output
-- **Then** the entry point SHALL print it to stdout and exit 0
+- **Given** a caller supplies `-h`, `--help` or `--version` before the command, optionally after `--standalone`
+- **When** preceding trace options have passed validation
+- **Then** the entry point SHALL print root help or version to stdout and exit 0 without dispatching a trailing command
+- **And** a help flag after the command SHALL continue to show that command's help
 
 ### Requirement: CLI and MCP facades share device-operation handlers
 

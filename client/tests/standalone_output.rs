@@ -152,6 +152,33 @@ fn rust_client_handles_closed_pipes_before_daemon_dispatch() {
 }
 
 #[test]
+fn root_information_takes_precedence_over_trailing_commands() {
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_visiontest"))
+            .env("VISIONTEST_DAEMON_DIR", "invalid-relative-path")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for flag in ["--help", "-h", "--version"] {
+        let expected = invoke(&[flag]);
+        assert!(expected.status.success());
+        for args in [
+            &[flag, "get_device_info"][..],
+            &["--standalone", flag, "get_device_info"],
+        ] {
+            let actual = invoke(args);
+            assert!(actual.status.success(), "{args:?}: {actual:?}");
+            assert_eq!(actual.stdout, expected.stdout);
+            assert!(actual.stderr.is_empty(), "{args:?}: {actual:?}");
+        }
+    }
+    let invalid = invoke(&["--trace-performance=", "--help", "get_device_info"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("--trace-performance"));
+}
+
+#[test]
 fn root_help_lists_each_command_with_a_description() {
     for flag in ["--help", "-h"] {
         let output = Command::new(env!("CARGO_BIN_EXE_visiontest"))

@@ -33,6 +33,9 @@ pub fn expand(mut arguments: Vec<String>) -> Result<Vec<String>, Failure> {
     while let Some(mut arg) = arguments.pop() {
         if value {
             value = false;
+        } else if root && matches!(arg.as_str(), "-h" | "--help" | "--version") {
+            output.push(arg);
+            break;
         } else if arg == "--"
             && root
             && arguments

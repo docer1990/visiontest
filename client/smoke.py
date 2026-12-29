@@ -192,11 +192,52 @@ def wait_stopped(workdir):
         raise AssertionError("Owned daemon did not release its registration")
 
 
+def check_source_launcher(binary, cwd):
+    root = Path(cwd) / "source checkout"
+    client = root / "app/build/libs/visiontest"
+    client.parent.mkdir(parents=True)
+    client.symlink_to(binary)
+    launcher = root / "run-visiontest.sh"
+    shutil.copyfile(Path(__file__).resolve().parents[1] / launcher.name, launcher)
+    tools = root / "tools"
+    tools.mkdir()
+    for tool in ("dirname", "readlink"):
+        (tools / tool).symlink_to(shutil.which(tool))
+
+    def fake_sdk(path, serial):
+        adb = path / "platform-tools/adb"
+        adb.parent.mkdir(parents=True)
+        adb.write_text(
+            '#!/bin/sh\nif [ "$1" = devices ]; then\n'
+            f"  printf 'List of devices attached\\n{serial}\\tdevice\\n'\n"
+            "else\n  echo '[ro.product.model]: [fixture]'\nfi\n"
+        )
+        adb.chmod(0o700)
+
+    def selected(env):
+        result = run(["/bin/bash", launcher], env, cwd,
+                     ["--standalone", "available_device", "-p", "android", "--json"])
+        assert result[0] == 0, result
+        return json.loads(result[1])["id"]
+
+    explicit = root / "explicit"
+    fake_sdk(explicit, "configured")
+    for name in ("Library/Android/sdk", "Android/Sdk"):
+        home = root / name.split("/")[0]
+        fake_sdk(home / name, "discovered")
+        env = {"HOME": str(home), "PATH": str(tools)}
+        assert selected(env) == "discovered"
+        for key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+            assert selected(env | {key: str(explicit)}) == "configured"
+        assert selected(env | {"PATH": f"{tools}:{explicit}/platform-tools"}) == "configured"
+
+
 def main():
     binary = str(Path(sys.argv[1]).resolve())
     jar = str(Path(sys.argv[2]).resolve()) if len(sys.argv) > 2 else None
     with tempfile.TemporaryDirectory(prefix="vt-", dir="/tmp") as workdir:
         workdir = str(Path(workdir).resolve())
+        check_source_launcher(binary, workdir)
         env = os.environ | {"VISIONTEST_DAEMON_DIR": workdir, "PATH": workdir,
                             "JAVA_HOME": workdir, "VISIONTEST_JAR": str(Path(workdir) / "absent")}
         native = lambda args, **kw: run([binary], env, workdir, args, **kw)

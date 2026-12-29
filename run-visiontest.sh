@@ -2,7 +2,18 @@
 set -eu
 
 root="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")" && pwd)"
-for client in "$root/app/build/libs/visiontest" "$root/visiontest" "${VISIONTEST_DIR:-$HOME/.local/share/visiontest}/visiontest"; do
+source_client="$root/app/build/libs/visiontest"
+if [ -x "$source_client" ] && [ -f "$source_client" ] &&
+    [ -z "${ANDROID_HOME:-}" ] && [ -z "${ANDROID_SDK_ROOT:-}" ] && ! command -v adb >/dev/null 2>&1; then
+    for sdk in "$HOME/Library/Android/sdk" "$HOME/Android/Sdk"; do
+        if [ -x "$sdk/platform-tools/adb" ]; then
+            export ANDROID_HOME="$sdk"
+            break
+        fi
+    done
+fi
+
+for client in "$source_client" "$root/visiontest" "${VISIONTEST_DIR:-$HOME/.local/share/visiontest}/visiontest"; do
     if [ -x "$client" ] && [ -f "$client" ]; then
         exec "$client" "$@"
     fi

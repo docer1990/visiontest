@@ -94,3 +94,6 @@ skill. The command replaces the selected skill files.
 
 The source launcher `run-visiontest.sh` looks for `app/build/libs/visiontest`,
 then a `visiontest` executable beside the script, then the installed executable.
+For the source build, if neither `ANDROID_HOME` nor `ANDROID_SDK_ROOT` is set
+and `adb` is missing from `PATH`, the launcher checks `~/Library/Android/sdk`
+and then `~/Android/Sdk` for an executable `platform-tools/adb`.

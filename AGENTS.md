@@ -44,6 +44,11 @@ validation and user-facing operation results in the shared operation layer.
 
 ## Verification
 
+Whenever you add, modify, rename or delete a Rust file (`*.rs`) anywhere in
+the repository, you must use `beautiful-rust:rust-review` to review the Rust
+diff before committing or reporting completion. This includes tests and build
+scripts. Repeat the review if the Rust diff changes afterward.
+
 For Rust host changes, build the executable and run these checks from the
 repository root. Run the wire fixtures separately from Cargo tests with ports
 9008 and 9009 free.

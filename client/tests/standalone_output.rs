@@ -3,9 +3,7 @@ use std::process::Command;
 
 fn standalone() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_visiontest"));
-    command
-        .env("VISIONTEST_EXPERIMENTAL_RUST_HOST", "1")
-        .arg("--standalone");
+    command.arg("--standalone");
     command
 }
 
@@ -112,7 +110,6 @@ fn rust_client_handles_help_and_argument_errors_before_runtime_setup() {
         ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_visiontest"))
-            .env("VISIONTEST_EXPERIMENTAL_RUST_HOST", "1")
             .env("VISIONTEST_DAEMON_DIR", "relative")
             .args(args)
             .output()
@@ -141,7 +138,6 @@ fn rust_client_handles_closed_pipes_before_daemon_dispatch() {
         (&["daemon", "status", "--json"], 1),
     ] {
         let status = Command::new(env!("CARGO_BIN_EXE_visiontest"))
-            .env("VISIONTEST_EXPERIMENTAL_RUST_HOST", "1")
             .env("VISIONTEST_DAEMON_DIR", &runtime)
             .args(args)
             .stdout(broken_pipe())
@@ -159,7 +155,6 @@ fn rust_client_handles_closed_pipes_before_daemon_dispatch() {
 fn root_help_lists_each_command_with_a_description() {
     for flag in ["--help", "-h"] {
         let output = Command::new(env!("CARGO_BIN_EXE_visiontest"))
-            .env("VISIONTEST_EXPERIMENTAL_RUST_HOST", "1")
             .env("VISIONTEST_DAEMON_DIR", "invalid-relative-path")
             .arg(flag)
             .output()

@@ -151,7 +151,7 @@ exit codes.
 
 Callers MUST upgrade both Android automation APKs or the iOS XCUITest bundle
 before using the new native methods or targeted `ui.inputText` fields. Updating
-only the CLI/MCP JAR is insufficient. Older native servers may lack methods or
+only the CLI/MCP executable is insufficient. Older native servers may lack methods or
 ignore new target fields, so callers MUST NOT assume that a successful legacy
 input response proves the requested field received text. Existing untargeted
 input request shapes MUST remain valid with the updated servers.

@@ -1,10 +1,10 @@
 ---
 id: TD-020
 title: "Reuse a local Kotlin daemon for CLI commands"
-status: accepted
+status: superseded
 date: 2026-10-26
 supersedes: null
-superseded_by: null
+superseded_by: TD-022
 tags: [cli, daemon, performance, lifecycle]
 ---
 

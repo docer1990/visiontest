@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Compare the paired executable and JAR against one privately owned daemon."""
+"""Exercise the Java-free host and optionally upgrade a live Kotlin daemon."""
 import json
 import os
 from pathlib import Path
 import re
 import selectors
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
-import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -21,7 +21,7 @@ def run(argv, env, cwd, args, stdin=b""):
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def check_mcp(binary, env, cwd):
+def mcp_tools(argv, env, cwd):
     initialize = {
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {
@@ -29,67 +29,114 @@ def check_mcp(binary, env, cwd):
             "clientInfo": {"name": "native-cli-smoke", "version": "1"},
         },
     }
-    for args in ([], ["serve", "ignored"]):
-        with subprocess.Popen(
-            [binary, *args], env=env, cwd=cwd,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        ) as process:
-            try:
-                process.stdin.write((json.dumps(initialize) + "\n").encode())
-                process.stdin.flush()
-                with selectors.DefaultSelector() as selector:
-                    selector.register(process.stdout, selectors.EVENT_READ)
-                    assert selector.select(15), "MCP initialize timed out"
-                response = json.loads(process.stdout.readline())
-                assert response["id"] == 1 and response["result"]["serverInfo"]["name"]
-            finally:
-                process.terminate()
-                process.wait(timeout=10)
+    with subprocess.Popen(
+        argv, env=env, cwd=cwd,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as process:
+        def exchange(request):
+            process.stdin.write((json.dumps(request) + "\n").encode())
+            process.stdin.flush()
+            if "id" not in request:
+                return
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                assert selector.select(15), f"MCP {request['method']} timed out"
+            response = json.loads(process.stdout.readline())
+            assert response["id"] == request["id"], response
+            return response["result"]
+
+        try:
+            assert exchange(initialize)["serverInfo"]["name"] == "vision-test"
+            exchange({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            tools = exchange({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["tools"]
+            inventory = {tool["name"]: tool for tool in tools}
+            assert len(inventory) == len(tools) == 52
+            return inventory
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
 
 
-def check_install(binary, jar, env, cwd):
+def check_mcp(binary, env, cwd):
+    tools = mcp_tools([binary], env, cwd)
+    assert tools == mcp_tools([binary, "serve", "ignored"], env, cwd)
+    return tools
+
+
+def compare_reference(jvm, native_tools, cwd, commands):
+    reference = mcp_tools(jvm, os.environ, cwd)
+    assert reference.keys() == native_tools.keys()
+    for name, tool in reference.items():
+        native = native_tools[name]
+        assert native["description"] == tool["description"], name
+        schema = tool["inputSchema"]
+        actual = native["inputSchema"]
+        assert actual.get("required") == schema.get("required"), name
+        assert actual["type"] == schema["type"], name
+        # Rust supplies typed options for gestures and iOS hierarchy where Kotlin declared none.
+        for key, prop in schema["properties"].items():
+            assert actual["properties"][key] == prop, (name, key)
+    code, help_text, _ = run(jvm, os.environ, cwd, ["--help"])
+    assert code == 0
+    legacy = re.findall(rb"^  ([a-z_]+) +\S", help_text.split(b"Commands:\n", 1)[1], re.MULTILINE)
+    assert set(legacy) == set(commands) - {b"daemon", b"serve"}, legacy
+
+
+def check_install(binary, jar, env, cwd, commands):
     home = Path(cwd) / "home"
-    home.mkdir()
     prefix = home / "custom install"
     bin_dir = home / ".local/bin"
-    install_env = env | {
-        "HOME": str(home),
-        "VISIONTEST_DIR": str(prefix),
-        "PATH": f"{bin_dir}:{env['PATH']}",
+    install_env = os.environ | {
+        "HOME": str(home), "VISIONTEST_DIR": str(prefix),
+        "VISIONTEST_DAEMON_DIR": cwd, "JAVA_HOME": str(home / "missing"),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
     }
-    install_env.pop("VISIONTEST_JAR")
     installer = Path(__file__).resolve().parents[1] / "install.sh"
-    args = [str(installer), "--local-jar", jar, "--local-client", binary]
+    args = [str(installer), "--local-client", binary]
     first = run(["bash"], install_env, cwd, args)
     assert first[0] == 0, first
     installed = bin_dir / "visiontest"
     assert installed.is_symlink() and installed.resolve() == prefix / "visiontest"
-    version = run([str(installed)], install_env, cwd, ["--version"])
-    assert version[0] == 0, version
-    # Simulate the wrapper left by earlier installers and replace it in place.
+    assert not (prefix / "visiontest.jar").exists()
+    tools = check_mcp(str(installed), env, cwd)
     installed.unlink()
     installed.write_text("#!/bin/sh\nexit 99\n")
     installed.chmod(0o755)
-    adjacent = Path(jar).with_name("visiontest")
-    upgrade_args = args[:-2] if adjacent == Path(binary) else args
-    upgrade = run(["bash"], install_env, cwd, upgrade_args)
+    legacy = prefix / "visiontest.jar"
+    if jar:
+        shutil.copyfile(jar, legacy)
+        java = Path(os.environ["JAVA_HOME"]) / "bin/java" if os.getenv("JAVA_HOME") else "java"
+        jvm = [str(java), "-jar", jar]
+        compare_reference(jvm, tools, cwd, commands)
+        legacy_env = os.environ | {"VISIONTEST_DAEMON_DIR": cwd}
+        old = run([str(java), "-jar", str(legacy)], legacy_env,
+                  cwd, ["daemon", "start", "--json"])
+        assert old[0] == 0, old
+        pid = json.loads(old[1])["pid"]
+    upgrade = run(["bash"], install_env, cwd, args)
     assert upgrade[0] == 0 and installed.is_symlink(), upgrade
-    assert run([str(installed)], install_env, cwd, ["daemon", "status", "--json"])[0] == 0
-    incompatible = Path(cwd) / "incompatible.jar"
-    with zipfile.ZipFile(incompatible, "w") as archive:
-        archive.writestr("daemon-build.sha256", "0" * 64)
-    rejected = run(
-        [str(installed)], install_env | {"VISIONTEST_JAR": str(incompatible)}, cwd,
-        ["flow", "--platform", "ios", "--stdin"],
-    )
-    assert rejected[0] == 1 and not rejected[1] and b"reinstall" in rejected[2], rejected
+    assert not legacy.exists()
+    if jar:
+        def invoke(*args):
+            return run([str(installed)], env, cwd, args)
 
-    direct_env = install_env | {"VISIONTEST_DIR": str(bin_dir)}
-    direct = run(["bash"], direct_env, cwd, args)
+        rejected = invoke("press_home", "-p", "ios")
+        assert rejected[0] == 1 and b"Incompatible daemon application build" in rejected[2], rejected
+        status = json.loads(invoke("daemon", "status", "--json")[1])
+        assert status["pid"] == pid and not status["compatible"], status
+        assert json.loads(invoke("daemon", "stop", "--json")[1])["accepted"]
+        wait_stopped(cwd)
+        started = json.loads(invoke("daemon", "start", "--json")[1])
+        reverse = run(jvm, legacy_env, cwd, ["daemon", "status", "--json"])
+        status = json.loads(reverse[1])
+        assert status["pid"] == started["pid"] and not status["compatible"], reverse
+        stop = run(jvm, legacy_env, cwd, ["daemon", "stop", "--json"])
+        assert json.loads(stop[1])["accepted"], stop
+        wait_stopped(cwd)
+    direct = run(["bash"], install_env | {"VISIONTEST_DIR": str(bin_dir)}, cwd, args)
     assert direct[0] == 0, direct
     assert installed.is_file() and not installed.is_symlink()
-    assert (bin_dir / "visiontest.jar").is_file()
-    assert run([str(installed)], direct_env, cwd, ["--version"])[0] == 0
+    assert run([str(installed)], env, cwd, ["--version"])[0] == 0
 
 
 def check_interrupted_output(binary, env, cwd):
@@ -132,23 +179,27 @@ def check_lifecycle_json(invoke, workdir):
     assert started == {"running": True, "pid": result("status")["pid"]}, started
     assert result("start") == started
     assert result("stop") == {"accepted": True}
+    wait_stopped(workdir)
+    assert result("status") == {"running": False}
+
+
+def wait_stopped(workdir):
     for _ in range(100):
         if not (Path(workdir) / "ready.json").exists():
             break
         time.sleep(0.05)
     else:
         raise AssertionError("Owned daemon did not release its registration")
-    assert result("status") == {"running": False}
 
 
 def main():
-    binary, jar = map(lambda value: str(Path(value).resolve()), sys.argv[1:])
-    java = str(Path(os.environ["JAVA_HOME"]) / "bin/java") if os.getenv("JAVA_HOME") else "java"
+    binary = str(Path(sys.argv[1]).resolve())
+    jar = str(Path(sys.argv[2]).resolve()) if len(sys.argv) > 2 else None
     with tempfile.TemporaryDirectory(prefix="vt-", dir="/tmp") as workdir:
         workdir = str(Path(workdir).resolve())
-        env = os.environ | {"VISIONTEST_JAR": jar, "VISIONTEST_DAEMON_DIR": workdir}
+        env = os.environ | {"VISIONTEST_DAEMON_DIR": workdir, "PATH": workdir,
+                            "JAVA_HOME": workdir, "VISIONTEST_JAR": str(Path(workdir) / "absent")}
         native = lambda args, **kw: run([binary], env, workdir, args, **kw)
-        jvm = lambda args, **kw: run([java, "-jar", jar], env, workdir, args, **kw)
         try:
             status = native(["daemon", "status", "--json"])
             assert status[0] == 0 and json.loads(status[1]) == {"running": False}, status
@@ -157,20 +208,18 @@ def main():
                 lambda args: native(["--trace-performance", str(Path(workdir) / "lifecycle.jsonl"), *args]),
                 workdir,
             )
-            check_install(binary, jar, env, workdir)
-            check_mcp(binary, env, workdir)
-            native_help, jvm_help = native(["--help"]), jvm(["--help"])
-            assert native_help[0] == jvm_help[0] == 0 and not native_help[2] and not jvm_help[2]
-            assert native_help[1].split() == jvm_help[1].split(), (native_help, jvm_help)
-            assert native(["--version"]) == jvm(["--version"])
+            root_help = native(["--help"])[1]
+            commands = re.findall(rb"^  ([a-z_]+) +\S", root_help, re.MULTILINE)
+            assert len(commands) == len(set(commands)) == 32, commands
+            check_install(binary, jar, env, workdir, commands)
+            assert native(["--version"])[1].startswith(b"visiontest version ")
             linked_runtime = Path(workdir) / "runtime-link"
             linked_runtime.symlink_to(workdir, target_is_directory=True)
             unsafe = run([binary], env | {"VISIONTEST_DAEMON_DIR": str(linked_runtime)},
                          workdir, ["daemon", "status"])
             assert unsafe[0] == 1 and b"Unsafe daemon path" in unsafe[2], unsafe
 
-            with zipfile.ZipFile(jar) as archive:
-                build = archive.read("daemon-build.sha256").decode().strip()
+            build = "0" * 64
             version = native(["--version"])[1].decode().strip().split()[-1]
             stale_metadata = Path(workdir) / "ready.json"
             stale_metadata.write_text(json.dumps({
@@ -192,7 +241,7 @@ def main():
             check_interrupted_output(binary, env, workdir)
             adb = Path(workdir) / "platform-tools" / "adb"
             adb.parent.mkdir()
-            adb.write_text("#!/bin/sh\ntouch adb-invoked\nexit 1\n")
+            adb.write_text("#!/bin/sh\n/usr/bin/touch adb-invoked\nexit 1\n")
             adb.chmod(0o700)
             options = Path(workdir) / "java-options"
             options.write_text("-DANDROID_ADB_SERVER_PORT=5010\n")
@@ -212,35 +261,27 @@ def main():
                 )
                 assert rejected[0] == 1 and name.encode() in rejected[2], rejected
                 assert not (Path(workdir) / "adb-invoked").exists()
-            without_java = env | {"JAVA_HOME": str(Path(workdir) / "missing-jdk")}
-            warm_args = ["get_device_info", "--help"]
-            assert run([binary], without_java, workdir, warm_args) == jvm(warm_args)
-            root_help = native(["--help"])[1].split(b"Commands:\n", 1)[1]
-            commands = re.findall(rb"^  ([a-z_]+) +\S", root_help, re.MULTILINE)
-            assert b"flow" in commands and b"init" in commands
             for name in commands:
                 command = name.decode()
+                if command in ("serve", "daemon"):
+                    continue
+                help_result = native([command, "--help"])
+                assert help_result[0] == 0 and command.encode() in help_result[1], help_result
                 if command == "init":
-                    assert native([command, "--help"]) == jvm([command, "--help"])
                     continue
                 for platform in ("android", "ios"):
-                    for args in (
-                        [command, "--help"],
-                        [command, "--platform", platform, "--unrecognized-option"],
-                    ):
-                        expected = jvm(args)
-                        actual = native(args)
-                        assert actual == expected and actual[0] in (0, 2), (args, actual, expected)
+                    args = [command, "--platform", platform, "--unrecognized-option"]
+                    result = native(args)
+                    assert result[0] == 2 and not result[1], (args, result)
+                    assert native(["--standalone", *args]) == result, args
             for args in (
                 ["install_automation_server", "--platform", "ios"],
                 ["press_back", "--platform", "ios"],
                 ["dismiss_keyboard", "--platform", "android"],
             ):
-                expected = jvm(args)
-                assert expected[0] == 5 and native(args) == expected, (args, expected)
+                assert native(args)[0] == 5, args
             args = ["flow", "--platform", "ios", "--stdin", "--json"]
-            expected = jvm(args, stdin=b"unknown_command\n")
-            assert expected[0] == 2 and native(args, stdin=b"unknown_command\n") == expected
+            assert native(args, stdin=b"unknown_command\n")[0] == 2
             status = json.loads(native(["daemon", "status", "--json"])[1])
             assert status["pid"] == started["pid"] and status["initializationCount"] == 0, status
             assert native(["--standalone", "flow", "--platform", "invalid"])[0] == 2
@@ -250,12 +291,7 @@ def main():
             if (Path(workdir) / "ready.json").is_file():
                 stopped = native(["daemon", "stop"])
                 assert stopped[0] == 0, stopped
-            for _ in range(100):
-                if not (Path(workdir) / "ready.json").exists():
-                    break
-                time.sleep(0.05)
-            else:
-                raise AssertionError("Owned daemon did not release its registration")
+            wait_stopped(workdir)
         assert json.loads(native(["daemon", "status", "--json"])[1]) == {"running": False}
 
 

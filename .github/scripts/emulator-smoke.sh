@@ -8,7 +8,7 @@
 # rejects `set -o pipefail`. The pipefail is load-bearing here: without it the
 # `visiontest ... | tee` pipelines would report tee's exit code and hide a CLI failure.
 #
-# Expects the workspace root as CWD with the paired CLI, JAR and APKs built.
+# Expects the workspace root as CWD with the CLI and APKs built.
 
 set -euo pipefail
 

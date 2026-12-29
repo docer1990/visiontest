@@ -72,14 +72,14 @@ The installer MUST download the Android APK pair on supported macOS and Linux ho
 #### Scenario: Supported host
 
 - **Given** a normal network install on supported macOS or Linux
-- **When** host detection and Java validation pass
+- **When** host detection succeeds without Java installed
 - **Then** both APKs SHALL be downloaded regardless of whether the host also supports the prebuilt iOS bundle
 
-#### Scenario: Local-JAR testing mode
+#### Scenario: Local executable testing mode
 
-- **Given** `install.sh --local-jar <path>` is used
+- **Given** `install.sh --local-client <path>` is used
 - **When** installation runs
-- **Then** it SHALL install only the local JAR and SHALL skip APK and iOS bundle downloads
+- **Then** it SHALL install only the local Rust executable and SHALL skip APK and iOS bundle downloads
 
 ### Requirement: Runtime installation preserves the main/test relationship
 
@@ -109,7 +109,8 @@ Network, tag-discovery, checksum, unsupported-host, and filesystem failures in `
 
 ## Verification
 
-- Release production workflow: `.github/workflows/release.yaml`
-- Installer production behavior: `install.sh`
-- Runtime production discovery and installation: `app/src/main/kotlin/dev/visiontest/discovery/ToolDiscovery.kt`, `app/src/main/kotlin/dev/visiontest/tools/AndroidAutomationToolRegistrar.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/InstallAutomationServerCommand.kt`
-- Executable discovery and CLI tests: `app/src/test/kotlin/dev/visiontest/ToolFactoryPathTest.kt`, `app/src/test/kotlin/dev/visiontest/cli/VisionTestCliTest.kt`, `app/src/test/kotlin/dev/visiontest/cli/CliErrorHandlerTest.kt`
+- Check the staged release assets and `install.sh` with
+  `client/installer-smoke.py` on all four hosts in `.github/workflows/release.yaml`.
+- Check the Rust implementation in `client/src/management/android.rs`
+  with the wire fixtures in `client/rust-host-smoke.py`.
+- `ToolFactoryPathTest` covers the Kotlin reference implementation.

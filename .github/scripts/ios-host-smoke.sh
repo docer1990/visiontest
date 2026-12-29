@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Run against the simulator serving the XCUITest session on port 9009.
+set -euo pipefail
+
+cli=app/build/libs/visiontest
+app=dev.visiontest.benchmark
+target=$("$cli" --standalone available_device -p ios --json |
+    python3 -c 'import json,sys; device=json.load(sys.stdin); assert device["state"]=="Booted"; print(device["id"])')
+output=$(mktemp -d /tmp/vt-ios.XXXXXX)
+echo "Testing $target with artifacts in $output"
+xcodebuild build -project benchmarks/fixtures/ios/BenchmarkFixture.xcodeproj \
+    -scheme BenchmarkFixture -destination "platform=iOS Simulator,id=$target" \
+    -derivedDataPath "$output/fixture" -quiet
+xcrun simctl install "$target" "$output/fixture/Build/Products/Debug-iphonesimulator/BenchmarkFixture.app"
+xcrun simctl launch --terminate-running-process "$target" "$app" navigation en
+
+"$cli" --standalone get_device_info -p ios --json > "$output/info.json"
+"$cli" --standalone wait_for_element -p ios --resource-id continue --bundle-id "$app" --json
+"$cli" --standalone screenshot -p ios --output "$output/screen.png"
+"$cli" --standalone flow -p ios --json --record \
+    --step "tap_on_element --resource-id continue --bundle-id $app" \
+    --step "wait_for_element --resource-id done --bundle-id $app" > "$output/flow.json"
+
+python3 - "$output" <<'CHECK'
+import json
+import sys
+from pathlib import Path
+
+output = Path(sys.argv[1])
+assert json.loads((output / "info.json").read_text())["success"]
+assert (output / "screen.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+report = json.loads((output / "flow.json").read_text())
+assert report["success"] and report["recording"]["status"] == "succeeded", report
+assert Path(report["recording"]["path"]).stat().st_size > 0, report
+CHECK

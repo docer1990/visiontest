@@ -1,3 +1,11 @@
+---
+id: TD-021
+title: "Ship a Rust CLI for the Kotlin daemon"
+status: superseded
+superseded_by: TD-022
+tags: [rust, cli, daemon, distribution]
+---
+
 # TD-021 Ship a Rust CLI for the Kotlin daemon
 
 Use a native Rust executable as the installed CLI on macOS and Linux. A fresh

@@ -1,31 +1,45 @@
 # Installed Rust CLI
 
-The native executable forwards device invocations to the Kotlin daemon via the
-existing Unix socket protocol. The daemon owns argument parsing, validation,
-platform admission, operation results and execution. Command stdout and stderr
-are streamed as bytes, so JSON keeps its original field types and precision.
+A single Rust executable runs the CLI, daemon and MCP server on macOS and Linux,
+arm64 and x86_64. All entry points work without Java, a JAR or a runtime selector.
+The client validates device commands locally and forwards them over the per-user
+Unix socket. The daemon checks the request, admits the target and executes shared
+operations. Command stdout and stderr stream as bytes to preserve JSON types
+and precision.
 
 ## Entry point parity
 
 | Invocation | Handler | Output |
 | --- | --- | --- |
-| No arguments or first argument `serve` | Bundled JVM MCP server | MCP stdio |
+| No arguments or first argument `serve` | Rust MCP server | MCP stdio |
 | Root `-h` / `--help`, `--version` | Native executable for direct informational calls | Text |
-| Root `--standalone` | Bundled JVM CLI | Command output and existing exit mapping |
-| Root `@file` | Bundled JVM parser | Command output and existing exit mapping |
-| Root `--trace-performance PATH` or `--trace-performance=PATH` | Requests carry the original arguments to the daemon. Traced local and lifecycle invocations use the JVM trace gateway. | JSONL trace file and original command output |
+| Root `--standalone` | Local Rust CLI | Command output and existing exit mapping |
+| Root `@file` | Local Rust argument expansion followed by CLI validation | Command output and existing exit mapping |
+| Root `--trace-performance PATH` or `--trace-performance=PATH` | Rust tracing covers local, standalone and daemon invocations. | JSONL trace file and original command output |
 | `daemon start [--json]`, `daemon stop [--json]` | Native lifecycle control | Text / JSON |
 | `daemon -h` / `--help`, `daemon` | Native lifecycle usage | Text |
 | `daemon status [--json]` | Native lifecycle control | Text / JSON |
-| `init [--agent LIST]` | Bundled JVM CLI | Text and project-local skill file |
+| `init [--agent LIST]` | Local Rust CLI | Text and project-local skill file |
+
+## Argument files
+
+Expand `@path` at the root and among command arguments before device access.
+Apply the [argument file syntax](../../cli-usage.md#argument-files) once in
+the caller. Resolve all paths, including nested files, against the caller's
+working directory. Accept regular UTF-8 files only. Limit one invocation to
+64 file reads, 8 MiB of file contents and 65,536 tokens from files.
+Preserve literal option values, arguments after `--` within the current
+command and flow step contents.
+Expansion must never enter MCP, daemon control or an internal host mode.
+A missing root file exits 1. A missing command file and malformed input exit 2.
 
 ## Command and option parity
 
 All device commands accept `-p` / `--platform android|ios` and `-h` / `--help`.
 Android- or iOS-only invocations on the other platform retain exit code 5.
 The parser still enforces platform-specific option rules, including iOS-only
-`--bundle-id`, and validates before native backend access. Flow's preflight,
-stdin demand, recording and artifact paths use the existing Kotlin flow engine.
+`--bundle-id`, and validates before native backend access. The Rust flow engine handles
+preflight, demand-driven stdin, recording and artifact paths.
 See the [CLI contract](cli.md) for exit codes, validation and output semantics.
 
 For interactive native CLI invocations of `start_automation_server`, stderr
@@ -66,28 +80,68 @@ stderr and terminals with `TERM=dumb` receive the usual command output.
 | `info_app` | Both | `id`, `--json` | Text / JSON |
 | `init` | Local | `--agent` | Text |
 
+## CLI and MCP operation inventory
+
+Both CLI modes and MCP use the same Rust operations. These mappings cover all
+52 MCP tools. A dash denotes an unsupported platform. Flow batching, observation
+and recording, daemon control, argument files and skill installation are CLI
+features. MCP uses `tools/list` for schemas and `tools/call` for invocation.
+
+| CLI command | Android MCP tool | iOS MCP tool |
+| --- | --- | --- |
+| `install_automation_server` | `install_automation_server` | – |
+| `start_automation_server` | `start_automation_server` | `ios_start_automation_server` |
+| `stop_automation_server` | `stop_automation_server` | `ios_stop_automation_server` |
+| `automation_server_status` | `automation_server_status` | `ios_automation_server_status` |
+| `get_interactive_elements` | `get_interactive_elements` | `ios_get_interactive_elements` |
+| `get_ui_hierarchy` | `get_ui_hierarchy` | `ios_get_ui_hierarchy` |
+| `get_device_info` | `android_get_device_info` | `ios_get_device_info` |
+| `screenshot` | `android_screenshot` | `ios_screenshot` |
+| `wait_for_element` | `wait_for_element` | `ios_wait_for_element` |
+| `wait_for_element --gone` | `wait_until_gone` | `ios_wait_until_gone` |
+| `find_element` | `find_element` | `ios_find_element` |
+| `available_device` | `available_device_android` | `ios_available_device` |
+| `tap_by_coordinates` | `android_tap_by_coordinates` | `ios_tap_by_coordinates` |
+| `tap_on_element` | `tap_on_element` | `ios_tap_on_element` |
+| `input_text` | `android_input_text` | `ios_input_text` |
+| `press_key` | `android_press_key` | – |
+| `clear_text` | `android_clear_text` | – |
+| `long_press` | `android_long_press` | `ios_long_press` |
+| `double_tap` | `android_double_tap` | `ios_double_tap` |
+| `dismiss_keyboard` | – | `ios_dismiss_keyboard` |
+| `handle_alert` | – | `ios_handle_alert` |
+| `swipe_direction` | `android_swipe_direction` | `ios_swipe_direction` |
+| `swipe` | `android_swipe` | `ios_swipe` |
+| `swipe_on_element` | `android_swipe_on_element` | `ios_swipe_on_element` |
+| `press_back` | `android_press_back` | – |
+| `press_home` | `android_press_home` | `ios_press_home` |
+| `launch_app` | `launch_app_android` | `ios_launch_app` |
+| `list_apps` | `list_apps_android` | `ios_list_apps` |
+| `info_app` | `info_app_android` | `ios_info_app` |
+
 ## Compatibility and recovery
 
-The native executable is paired with the JAR's generated build fingerprint. It
-checks the installed JAR before connecting, then checks the live daemon's
-protocol and build before execution. Status and stop accept another daemon build
-when the protocol is compatible. An incomplete install reports a mismatch before
-dispatch. Reinstall the paired assets, stop the old daemon explicitly, and retry
-the operation only after establishing its outcome.
+The native executable uses its own build identity and checks the daemon's
+protocol and build before execution. Status and explicit stop accept another
+build, including a running Kotlin daemon, when the protocol is compatible.
+Reject incompatible execution with guidance to stop the daemon. Never replace
+a live host, start a second host, fall back to standalone or replay a request
+automatically. Confirm shutdown before the next explicit device invocation.
 
-The client preserves the caller cwd, environment, terminal dimensions, stdout
-interactivity, SLF4J and ADB routing properties. For device calls through the daemon, put JVM options directly in their
-environment variables. Option files, agents, and syntax whose interpretation
-differs between the native client and Java require explicit `--standalone`. It reads stdin on demand, bounds
-framing and socket I/O, and sends cancellation on interruption after dispatch.
-Disconnect or cancellation may leave a native action's outcome uncertain.
+Each request carries the caller's working directory, environment, terminal
+dimensions and stdout interactivity. Read stdin on demand, bound framing and
+socket I/O, and send cancellation on interruption after dispatch. Disconnect or
+cancellation may leave a native action's outcome uncertain.
 
 ## Verification
 
-`client/smoke.py` compares help and validation for the registered commands on
-both platforms against the JVM client, exercises demand-driven flow input and
-concurrent starts, and uses one isolated owned daemon. Device-side acceptance
-requires real Android and iOS targets and the operations listed in issue #90.
+Run the [Rust and compatibility checks](../../../AGENTS.md#verification).
+`client/smoke.py BINARY` checks the native CLI and isolated daemon. Adding a
+Kotlin reference JAR exercises upgrade with a live daemon.
+`client/rust-host-smoke.py BINARY` exercises both CLI modes and MCP against
+controlled Android and iOS wire fixtures. `client/installer-smoke.py` checks
+staged releases on each supported host. Device acceptance still requires
+Android and iOS targets.
 
 An interruption requests cancellation. If blocked terminal output prevents
 normal cancellation, the client exits and closes its socket after a two-second

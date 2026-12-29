@@ -118,3 +118,6 @@ android-server/
 
 # Rust CLI
 /client/target/
+
+# Python smoke-test helpers
+/client/__pycache__/

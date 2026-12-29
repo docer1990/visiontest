@@ -12,14 +12,15 @@ Prepare a release from the repository root on the commit intended for publicatio
 
    A clean tree produces no output.
 
-2. Choose `X.Y.Z` and update both version declarations to that value:
+2. Choose `X.Y.Z` and update the version declarations to that value:
 
-   - `version` in `app/build.gradle.kts`, which becomes the JAR `Implementation-Version` and CLI/MCP version
+   - Package `version` in `client/Cargo.toml` for local CLI and MCP builds. Refresh the package version in `client/Cargo.lock` as well.
+   - `version` in `app/build.gradle.kts` for the Kotlin reference host
    - `versionName` in `automation-server/build.gradle.kts`
 
    Increment Android `versionCode` so existing installations can upgrade.
 
-3. Confirm both files agree and commit the version change before tagging. The release tag is the same value with a `v` prefix: `vX.Y.Z`.
+3. Confirm the versions agree and commit the version change before tagging. The release tag is the same value with a `v` prefix: `vX.Y.Z`.
 4. Ensure the GitHub CLI is authenticated before using it for remote checks:
 
    ```bash
@@ -30,8 +31,11 @@ Prepare a release from the repository root on the commit intended for publicatio
 
 Run the [repository gate](../AGENTS.md#verification), then
 [build and smoke-test the native CLI](../CONTRIBUTING.md#build-and-smoke-test-the-cli)
-against the release JAR. The release workflow also runs the iOS tests and
-automation-server smoke check on macOS.
+without Java. The live Kotlin daemon upgrade check uses the reference JAR
+separately. The release workflow also runs the iOS tests and automation-server
+smoke check on macOS. With the server running, the Rust host reads device
+information, captures a screenshot, waits for a fixture control and records
+a tap followed by a wait for the resulting screen.
 
 Release-specific changes and upgrade steps are recorded in
 [the VisionTest 1.0.1 notes](releases/1.0.1.md).
@@ -52,6 +56,21 @@ Confirm the successful run tested the intended release commit. The commit that
 will receive the release tag must include the version updates and remain
 unchanged after the smoke run.
 
+## Verify the release matrix before tagging
+
+Run the Release workflow manually on the intended branch to exercise the
+four installer jobs and active Kotlin daemon upgrades without publishing.
+
+```bash
+gh workflow run release.yaml --ref "$release_branch"
+gh run list --workflow release.yaml --branch "$release_branch"
+gh run view RUN_ID
+```
+
+A branch dispatch uses `v0.0.0-ci`. Check the tested commit and each matrix
+result. The `legacy-daemon` artifact is only for CI compatibility checks.
+Only a tag push can run the publish job.
+
 ## Publish
 
 Create and push the release tag only after the clean-tree and version checks
@@ -67,22 +86,36 @@ Tags matching `v*` trigger `.github/workflows/release.yaml`.
 
 ## Pipeline outputs
 
-The release publishes these assets. Each binary, APK, JAR, and archive has a
+The release publishes these assets. Each binary, APK, and archive has a
 matching `.sha256` file.
 
 | Asset | Purpose |
 | --- | --- |
 | `visiontest-linux-x86_64`, `visiontest-linux-arm64` | Rust CLI for Linux |
 | `visiontest-darwin-x86_64`, `visiontest-darwin-arm64` | Rust CLI for macOS |
-| `visiontest.jar` | Shared Kotlin daemon and MCP server JAR |
 | `automation-server.apk`, `automation-server-test.apk` | Android app and instrumentation server |
 | `ios-automation-server.tar.gz` | Portable macOS arm64 XCUITest bundle |
 | `install.sh`, `run-visiontest.sh` | Installer and source launcher |
 
-The package job stages the JAR, both APKs, and the archive from the iOS build
-job. Each native CLI job builds against that same JAR, verifies the pair, and
-runs the isolated CLI smoke test. The publish job gathers the artifacts after
-all four native jobs pass.
+The package job stages both Android APKs and the iOS archive. Each native job
+builds the Rust executable with `VISIONTEST_VERSION` set to the tag without
+its leading `v`. Keep the reference JAR out of release staging. Require a
+fresh install and an upgrade on Linux and macOS, each on arm64 and x86_64,
+before publishing.
+
+To exercise the installer on one host, place the matching executable, server
+artifacts and checksums in `release-staging/` and run the offline smoke test
+with the actual tag.
+
+```bash
+python3 client/installer-smoke.py release-staging vX.Y.Z
+```
+
+This test supplies staged files through a local substitute for `curl`. It
+checks an install without Java, checksum failure during upgrade, replacement
+of the legacy launcher and JAR, and MCP startup. Use the separate
+[compatibility test](../CONTRIBUTING.md#build-and-smoke-test-the-cli) to
+exercise a live Kotlin daemon.
 
 ## Verification
 

@@ -24,7 +24,7 @@ Android stop MUST health-check whether the server was running, issue `am force-s
 
 ### Requirement: Android forward cleanup verifies ambiguous removal failures
 
-If forward removal throws a command-execution failure, the registrar MUST run `adb forward --list`. It MUST tolerate the original failure when no listed line has `tcp:9008` as its local endpoint. If that endpoint remains, or listing forwards also fails, the original removal failure MUST propagate.
+If forward removal throws a command-execution failure, the host MUST run `adb forward --list`. It MUST tolerate the original failure when no listed line has `tcp:9008` as its local endpoint. If that endpoint remains, or listing forwards also fails, the original removal failure MUST propagate.
 
 #### Scenario: Removal reports missing listener
 
@@ -64,29 +64,29 @@ Repeated stop calls MUST succeed when the server and forward are already absent.
 - **When** stop is called repeatedly
 - **Then** each call SHALL perform best-effort cleanup and return that the server was not running
 
-### Requirement: iOS stop controls the registrar-owned process
+### Requirement: iOS stop controls the host-owned process
 
-iOS stop MUST forcibly destroy the live `xcodebuild` process retained by the current `IOSAutomationToolRegistrar` instance and clear that reference. If no retained process exists or it is no longer alive, stop MUST clear the reference and return that the server is not running. It MUST NOT claim to discover or kill unrelated external `xcodebuild` processes, and it does not perform a post-destroy health check.
+iOS stop MUST forcibly destroy the live `xcodebuild` process retained by the current host session and clear that reference. If no retained process exists or it is no longer alive, stop MUST clear the reference and return that the server is not running. It MUST NOT claim to discover or kill unrelated external `xcodebuild` processes, and it does not perform a post-destroy health check.
 
 #### Scenario: Retained iOS process is alive
 
-- **Given** the current registrar retains a live startup process
+- **Given** the current session retains a live startup process
 - **When** iOS stop runs
-- **Then** it SHALL call `destroyForcibly`, clear the reference, and report success
+- **Then** it SHALL terminate the child and wait for it to exit, clear the reference, and report success
 
 #### Scenario: No retained live process
 
-- **Given** the registrar has no live retained process
+- **Given** the session has no live retained process
 - **When** iOS stop runs
 - **Then** it SHALL return an idempotent not-running result
 
 ### Requirement: Daemon graph disposal releases owned host resources
 
-The daemon MUST retain the same iOS registrar across compatible requests so a
+The daemon MUST retain the iOS startup process across compatible requests so a
 later stop can terminate its startup child. Graph invalidation or daemon disposal
 MUST close that owned child and host connections exactly once. It MUST NOT stop
 shared ADB, unrelated xcodebuild processes, or native instrumentation servers.
-Standalone JVM exit MUST preserve its existing background-server lifetime.
+A new standalone process cannot stop an iOS child owned by a different invocation.
 Daemon iOS stop and status MUST remain available after target disconnection;
 Android stop still needs a device to force-stop its packages.
 
@@ -98,7 +98,7 @@ The MCP contract MUST expose Android `stop_automation_server` and iOS `ios_stop_
 
 - **Given** a caller invokes the CLI stop subcommand with a valid platform
 - **When** it dispatches
-- **Then** Android SHALL use `AndroidStopToolRegistrar.stopAutomationServer` and iOS SHALL use `IOSAutomationToolRegistrar.stopAutomationServer`
+- **Then** it SHALL call the same platform stop operation as the corresponding MCP tool
 
 ### Requirement: Automatic CLI host lifetime is separate from native lifetime
 
@@ -108,7 +108,8 @@ a platform nor device inventory and MUST NOT contact a native backend. Each
 command accepts `--json`. Start reports `{"running":true,"pid":123}` after daemon
 readiness. Stop reports `{"accepted":true}` when shutdown is accepted and
 `{"accepted":false}` when no shutdown request is accepted. Use status to observe
-when shutdown is complete. An idle host MUST expire after 15 minutes with no active or queued request. Stop MUST
+when shutdown is complete. An idle host MUST expire after 15 minutes with no
+active or queued request unless a platform is fenced. Stop MUST
 reject new work and drain accepted work for at most 30 seconds before cancellation
 and bounded cleanup. The instance lease MUST remain held until active work and
 cleanup settle. Daemon disposal MUST leave independently controlled Android
@@ -123,6 +124,8 @@ A fenced platform requires explicit native-backend and daemon restart.
 
 ## Verification
 
-- Production lifecycle logic: `app/src/main/kotlin/dev/visiontest/tools/AndroidStopToolRegistrar.kt`, `app/src/main/kotlin/dev/visiontest/tools/IOSAutomationToolRegistrar.kt`, `app/src/main/kotlin/dev/visiontest/config/AutomationConfig.kt`
-- Production facades: `app/src/main/kotlin/dev/visiontest/cli/commands/StopAutomationServerCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/ComponentHolder.kt`, `app/src/main/kotlin/dev/visiontest/ToolFactory.kt`
-- Executable tests: `app/src/test/kotlin/dev/visiontest/tools/AndroidStopToolRegistrarTest.kt`, `app/src/test/kotlin/dev/visiontest/cli/CliCommandIntegrationTest.kt`, `app/src/test/kotlin/dev/visiontest/McpStdioE2ETest.kt`
+- Check the shared lifecycle operations in `client/src/management/android.rs`
+  and `client/src/management/ios.rs` with `client/rust-host-smoke.py`.
+- Use `client/smoke.py` for daemon control and live Kotlin daemon compatibility.
+- The Kotlin reference tests include `AndroidStopToolRegistrarTest`,
+  `CliCommandIntegrationTest` and `McpStdioE2ETest`.

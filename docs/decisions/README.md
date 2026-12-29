@@ -22,5 +22,6 @@ Technical Decisions (TDs) preserve the rationale for consequential architectural
 | [TD-016](TD-016-execute-flows-through-prepared-shared-operations.md) | Execute flows through prepared shared operations | Accepted |
 | [TD-018](TD-018-manage-flow-recording-with-host-owned-system-recorders.md) | Manage flow recording with host-owned system recorders | Accepted |
 | [TD-019](TD-019-use-platform-specific-recording-readiness.md) | Use platform-specific recording readiness | Accepted |
-| [TD-020](TD-020-reuse-a-local-kotlin-daemon-for-cli-commands.md) | Reuse a local Kotlin daemon for CLI commands | Accepted |
-| [TD-021](TD-021-ship-a-rust-cli-for-the-kotlin-daemon.md) | Ship a Rust CLI for the Kotlin daemon | Accepted |
+| [TD-020](TD-020-reuse-a-local-kotlin-daemon-for-cli-commands.md) | Reuse a local Kotlin daemon for CLI commands | Superseded by TD-022 |
+| [TD-021](TD-021-ship-a-rust-cli-for-the-kotlin-daemon.md) | Ship a Rust CLI for the Kotlin daemon | Superseded by TD-022 |
+| [TD-022](TD-022-ship-the-rust-host.md) | Ship the Rust host | Accepted |

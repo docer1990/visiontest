@@ -7,7 +7,7 @@ name: Android Emulator Smoke Test
 # flaky.
 #
 # This drives the REAL end-to-end chain a user (or agent) uses: the visiontest
-# Rust CLI -> Kotlin daemon -> adam/adb -> APK install -> instrumentation -> JSON-RPC
+# Rust CLI -> Rust daemon -> adb -> APK install -> instrumentation -> JSON-RPC
 # server on the device.
 
 on:
@@ -49,9 +49,9 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
-      - name: Build fat JAR and APKs
+      - name: Build APKs
         run: |
-          ./gradlew shadowJar \
+          ./gradlew \
             :automation-server:assembleDebug \
             :automation-server:assembleDebugAndroidTest \
             :android-test-fixture:assembleDebug \
@@ -60,7 +60,7 @@ jobs:
       - name: Build native CLI
         run: |
           rustup toolchain install stable --profile minimal
-          client/build-client.sh app/build/libs/visiontest.jar app/build/libs/visiontest
+          client/build-client.sh app/build/libs/visiontest
 
       - name: Run smoke test on emulator
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0

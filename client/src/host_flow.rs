@@ -645,7 +645,7 @@ fn parse_step(platform: Platform, line: &str) -> Result<Step> {
                 command,
                 HostCommand::Screenshot { .. } | HostCommand::Inspection(_)
             ),
-        "Unsupported experimental Rust flow step: {name}"
+        "Unsupported flow step: {name}"
     );
     Ok(Step {
         name: name.clone(),

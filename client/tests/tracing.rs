@@ -25,7 +25,6 @@ impl Fixture {
         cmd.current_dir(&self.0)
             .env_clear()
             .env("PATH", &self.0)
-            .env("VISIONTEST_EXPERIMENTAL_RUST_HOST", "1")
             .env("VISIONTEST_DAEMON_DIR", self.0.join("d"))
             .env("VISIONTEST_TRACE_PERFORMANCE", "mcp.jsonl");
         cmd

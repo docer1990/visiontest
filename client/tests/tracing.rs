@@ -269,6 +269,50 @@ fn rejected_opens_do_not_release_the_same_daemons_trace_lock() {
 }
 
 #[test]
+fn missing_command_finalizes_tracing_even_if_stdout_is_closed() {
+    let f = Fixture::new();
+    let help = f.command().arg("--help").output().unwrap().stdout;
+    let out = f
+        .command()
+        .args(["--trace-performance", "trace"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stdout, help);
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let records = f.records("trace");
+    assert!(
+        records
+            .iter()
+            .any(|r| r["stage"] == "invocation" && r["operation"] == "help")
+    );
+
+    let out = f
+        .command()
+        .args(["--standalone", "--trace-performance=."])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stdout, help);
+    assert_eq!(
+        out.stderr,
+        b"VisionTest performance trace is unavailable or incomplete.\n"
+    );
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = f
+        .command()
+        .arg("--trace-performance=closed")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    f.records("closed");
+    assert!(!f.0.join("d").exists());
+}
+
+#[test]
 fn trace_validation_and_unavailable_files_preserve_cli_outcomes() {
     let f = Fixture::new();
     for arg in ["--trace-performance", "--trace-performance=  "] {

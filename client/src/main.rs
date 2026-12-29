@@ -332,27 +332,21 @@ fn run_cli(
         };
         path = Some(value);
     }
-    if index == arguments.len() {
-        io::stdout()
-            .lock()
-            .write_all(include_bytes!("root_help.txt"))?;
-        return Ok(1);
-    }
     if index > 0
         && matches!(
-            arguments[index].as_str(),
-            "--version" | "--help" | "-h" | "init"
+            arguments.get(index).map(String::as_str),
+            None | Some("--version" | "--help" | "-h" | "init")
         )
     {
         arguments.drain(..index);
         index = 0;
     }
-    let command = arguments.get(index).map_or("", String::as_str);
+    let command = arguments.get(index).map(String::as_str);
     let mut trace = CliTrace {
         path,
         version,
         entry,
-        operation: trace_operation(command),
+        operation: command.map_or("help", trace_operation),
         platform: None,
         span: None,
         stop: None,
@@ -395,11 +389,11 @@ fn run_host_command(
             writeln!(io::stdout().lock(), "visiontest version {version}")?;
             return Ok(0);
         }
-        Some("--help" | "-h") => {
+        None | Some("--help" | "-h") => {
             io::stdout()
                 .lock()
                 .write_all(include_bytes!("root_help.txt"))?;
-            return Ok(0);
+            return Ok(u8::from(arguments.is_empty()));
         }
         _ => (),
     }

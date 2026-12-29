@@ -194,8 +194,14 @@ The CLI MUST use exit code 0 for a normally returned result, 1 for an unexpected
 
 - **Given** a caller supplies `-h`, `--help` or `--version` before the command, optionally after `--standalone`
 - **When** preceding trace options have passed validation
-- **Then** the entry point SHALL print root help or version to stdout and exit 0 without dispatching a trailing command
+- **Then** the entry point SHALL print root help or version to stdout and exit 0 without reading trailing argument files or dispatching a trailing command
 - **And** a help flag after the command SHALL continue to show that command's help
+
+#### Scenario: Tracing without a command
+
+- **Given** a caller supplies a valid `--trace-performance PATH` without a command
+- **Then** the CLI SHALL print root help and exit 1
+- **And** it SHALL finalize the trace even when stdout fails, with the usual diagnostic if tracing is unavailable
 
 ### Requirement: CLI and MCP facades share device-operation handlers
 

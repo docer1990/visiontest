@@ -4,7 +4,7 @@ mod host_process;
 use host_process::run_inventory;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -15,20 +15,22 @@ fn uses_caller_environment_directory_and_path() {
     let cwd = std::env::temp_dir().join(format!("visiontest-process-{}", Uuid::new_v4()));
     fs::create_dir_all(cwd.join("tools")).unwrap();
     let cwd = cwd.canonicalize().unwrap();
-    let fixture = cwd.join("tools/inventory");
-    fs::write(
-        &fixture,
-        "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$1\" \"$MARKER\" \"${HOME-unset}\"\nprintf diagnostic >&2\nexit 7\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+    // Executing a freshly written script can race with parallel process spawns on Linux.
+    symlink("/bin/sh", cwd.join("tools/inventory")).unwrap();
     let environment = BTreeMap::from([
         ("PATH".into(), "tools".into()),
         ("MARKER".into(), "caller".into()),
     ]);
     let result = run_inventory(
         Path::new("inventory"),
-        &["$HOME; literal"],
+        &[
+            "-c",
+            r#"printf '%s\n' "$PWD" "$1" "$MARKER" "${HOME-unset}"
+               printf diagnostic >&2
+               exit 7"#,
+            "inventory",
+            "$HOME; literal",
+        ],
         &cwd,
         &environment,
         Instant::now() + Duration::from_secs(2),

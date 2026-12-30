@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-const INSTRUCTIONS: &str = include_str!("../../app/src/main/resources/agent-instructions.md");
+const INSTRUCTIONS: &str = include_str!("../resources/agent-instructions.md");
 const FRONTMATTER: &str = concat!(
     "---\n",
     "name: visiontest\n",

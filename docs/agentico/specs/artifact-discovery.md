@@ -116,4 +116,3 @@ The iOS startup handler MUST discover both the installed xctestrun and source pr
 
 - Check the Rust implementation in `client/src/management.rs` and `client/src/management/`
   with the wire fixtures in `client/rust-host-smoke.py`.
-- `ToolFactoryPathTest` covers the Kotlin reference implementation.

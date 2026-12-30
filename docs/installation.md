@@ -30,7 +30,7 @@ Symlinked install directories are rejected.
 For a local install, first [build the executable](../CONTRIBUTING.md#build-and-smoke-test-the-cli), then run:
 
 ```bash
-bash install.sh --local-client app/build/libs/visiontest
+bash install.sh --local-client build/visiontest
 ```
 
 Local mode skips native server downloads. See the [release guide](release.md)
@@ -96,7 +96,7 @@ servers before starting the current ones.
 Rerun `visiontest init --agent <agents>` in each project to refresh the agent
 skill. The command replaces the selected skill files.
 
-The source launcher `run-visiontest.sh` looks for `app/build/libs/visiontest`,
+The source launcher `run-visiontest.sh` looks for `build/visiontest`,
 then a `visiontest` executable beside the script, then the installed executable.
 For the source build, if neither `ANDROID_HOME` nor `ANDROID_SDK_ROOT` is set
 and `adb` is missing from `PATH`, the launcher checks `~/Library/Android/sdk`

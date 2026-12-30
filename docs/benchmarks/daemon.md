@@ -17,32 +17,31 @@ Use one active target per platform. The benchmark owns a private daemon
 directory, but separate daemon instances still share the fixed native endpoints.
 Keep other clients away from the test target until collection finishes.
 
-## Reproduce the Kotlin reference collection
+## Measure the Rust host
 
-Use Python 3.11+, JDK 17+, the built JAR, exactly one Android device or booted iOS
+Use Python 3.11+, stable Rust, exactly one Android device or booted iOS
 simulator, and matching native automation servers. Build/install the dedicated
 `dev.visiontest.benchmark` fixtures using the [fixture guide](../../benchmarks/fixtures/README.md)
 and start the native server using the [contributor guide](../../CONTRIBUTING.md).
 Do not run process E2E tests or other automation while the collection owns the fixed
 native endpoints. Save the native artifact versions, target ID/OS/model and setup
 commands with the output. Only reset or relaunch the synthetic fixture, never user
-apps. Freeze the JAR until all modes complete: its embedded instructions contribute
-to build identity.
+apps. Keep the executable unchanged until both modes complete. Its contents
+determine the build identity.
 
 ```bash
-./gradlew :app:shadowJar
+client/build-client.sh build/visiontest
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest benchmarks.tests.test_daemon -q
 ANDROID_HOME="$HOME/Library/Android/sdk" PATH="$HOME/Library/Android/sdk/platform-tools:$PATH" \
-  python3 -m benchmarks.daemon --platform android \
+  python3 -m benchmarks.daemon --native-cli build/visiontest --platform android \
   --target SERIAL --output test-output/daemon-android --repetitions 10
-python3 -m benchmarks.daemon --platform ios \
+python3 -m benchmarks.daemon --native-cli build/visiontest --platform ios \
   --target SIMULATOR_UDID --output test-output/daemon-ios --repetitions 10
 ```
 
-The optional `--native-cli` comparison requires the historical Rust client
-paired with the measured JAR. The current Rust host refuses to execute against
-a Kotlin daemon. Omit this option when running the reference collection with
-the current checkout.
+Both modes use the same Rust executable. The runner passes `--standalone`
+for direct execution and uses ordinary device commands for daemon execution.
+Keep new results separate from the historical measurements below.
 
 The runner creates an isolated private daemon directory and stops that host in
 cleanup. It does not start/stop native servers, install apps or shut down devices.
@@ -50,8 +49,8 @@ An explicit `--target` must match the sole active inventory entry. Before every
 timed sample it verifies that `dev.visiontest.benchmark` is installed, terminates
 and relaunches only that synthetic fixture with `navigation en`, and observes its
 ready marker and expected controls through the existing readiness helper. These
-probes always use `--standalone`, so they do not initialize or warm the daemon's
-component graph before its first device request.
+probes always use `--standalone`, so they leave the benchmark daemon untouched
+before its first device request.
 
 Its two read-only workloads have identical arguments across
 modes: `get_device_info --json` and a flow containing two `wait_for_element --resource-id SELECTOR --timeout 5000`
@@ -63,7 +62,7 @@ duration and errors are included in each sample. Failed setup skips the measured
 command and increments `setup_failures`; it never contributes successful latency.
 Setup native calls are explicitly untraced and excluded from reported operation
 HTTP/health counts. Readiness warms the native backend in both modes; first-use
-means first use of the daemon graph, not first use of the native backend. This
+means first use of the daemon, not first use of the native backend. This
 pilot measures information and settled element waits;
 it does not establish latency for screenshots, recordings or mutations.
 
@@ -91,36 +90,20 @@ RSS is the daemon resident set from `ps`, in KiB, after each completion and afte
 one second of quiescence. It is not peak client RSS or a retained-heap measurement.
 The repeated series makes growth visible without asserting a hardware-dependent
 memory or latency threshold. Cold-start and first-use samples remain in JSONL
-alongside idle RSS. `environment.json` records host/JVM/Python, git/worktree and
-JAR SHA-256 provenance; `summary.json` reports median/p95, failures and RSS series.
+alongside idle RSS. `environment.json` records host and Python versions, Git state and
+the executable SHA-256. `summary.json` reports median/p95, failures and RSS series.
 
 ## Acceptance coverage
 
-The packaged-process suites use private runtime directories and fake inventories
-and native backends. `DaemonAdversarialE2ETest` covers simultaneous startup, stale
-crash registration, a live incompatible handshake, idle expiry, independent caller
-cwd/environment/stdin/trace contexts, native restart, target replacement, queue
-expiry, queued disconnect, a lost flow mutation response and host death after
-mutation dispatch. They assert exact native counts, preservation of earlier flow
-steps and zero automatic replay. Existing `DaemonE2ETest` also compares legacy
-structured output with standalone execution and proves thin-client class loading,
-PTY dimensions, stdio behavior, graph reuse and process-group independence.
-
-`DaemonRetentionE2ETest` uses a separate test-only host with the real retained graph
-and synthetic 1 MiB responses. Seventeen fresh clients must retain one holder,
-constant shutdown-hook count, and at most one completed request/input envelope
-in a forced-GC class histogram. This tests ownership and payload retention without
-claiming a production RSS bound. Lifecycle/unit tests cover bounded handlers,
-output budgets and cancellation boundaries. Production limits and routing have no
-test bypass flags.
+Run the [host checks](../../AGENTS.md#verification) and the benchmark tests.
+The [coverage map](../host-test-coverage.md) identifies process tests for
+daemon startup, caller isolation, lifecycle, cancellation and lost replies.
+Use Rust wire fixtures for native request counts and replay checks. Measure
+RSS on the actual executable when assessing memory use.
 
 ```bash
-./gradlew :app:e2eTest --tests '*Daemon*E2ETest'
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest benchmarks.tests.test_daemon -q
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s benchmarks/tests -q
 ```
-
-The final repository gate additionally runs `:app:test`, `:app:e2eTest`, `build`,
-the entire Python benchmark suite and `git diff --check`.
 
 ## Local fixture measurements, 2026-10-28
 

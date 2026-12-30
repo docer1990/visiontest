@@ -9,11 +9,11 @@ agent reasoning, provider token usage, cost, or whole-agent completion time.
 
 The eight [versioned synthetic fixtures](../../benchmarks/compact-inspection/v1/)
 cover form state, navigation, duplicate labels and acquisition failure on Android
-and iOS. `CompactInspectionEvaluationTest` feeds their result objects through the
-production `CompactInspectionOptions` projector using a JSON-RPC envelope. It
-checks every expected target field, element counts, and unchanged failure objects,
-then exports the full and compact JSON strings. These are projection assertions,
-not executed native actions. No filtering or bounds option is applied.
+and iOS. The [Rust test](../../client/tests/compact_inspection.rs) checks
+the production projector against the fixtures and can export full and
+compact JSON strings. The historical results below came from the Kotlin
+projector. JSON key order can affect token counts, so keep Rust exports
+separate. No filtering or bounds option is applied.
 
 The [payload artifact](../../benchmarks/compact-inspection/results/offline-payloads.json)
 and [metrics artifact](../../benchmarks/compact-inspection/results/offline.json)
@@ -41,12 +41,13 @@ Reproduce from the repository root; the Python environment is optional and adds
 no dependency to the project:
 
 ```bash
-./gradlew :app:test --tests '*CompactInspectionEvaluationTest' --rerun-tasks
+VISIONTEST_COMPACT_PAYLOADS=/tmp/payloads.json \
+  cargo test --locked --manifest-path client/Cargo.toml --test compact_inspection
 python3 -m venv /tmp/visiontest-compact-tokenizer
 /tmp/visiontest-compact-tokenizer/bin/pip install tiktoken==0.12.0
 PYTHONDONTWRITEBYTECODE=1 /tmp/visiontest-compact-tokenizer/bin/python \
   benchmarks/compact_report.py \
-  app/build/reports/compact-inspection/payloads.json \
+  /tmp/payloads.json \
   --encoding o200k_base --output /tmp/compact-inspection-metrics.json
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
   benchmarks.tests.test_compact_report benchmarks.tests.test_compact_collection -v
@@ -54,7 +55,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
 
 The tokenizer downloads its encoding on first use. For byte-only accounting, run
 `compact_report.py` with system Python and omit `--encoding`; token fields are
-null. Gradle's rerun flag ensures the exporter executes even after previous tests.
+null.
 
 ## Live iOS functional check
 
@@ -114,22 +115,22 @@ cover their contracts. No agent/provider usage was available.
 Follow the [fixture guide](../../benchmarks/fixtures/README.md) and
 [build/server setup](../../benchmarks/README.md#build-native-artifacts-and-fixtures)
 using an isolated booted iOS 26.5 simulator. Build the fixture into the documented
-`.derivedData` directory, install it, build the current JAR, and start the native
+`.derivedData` directory, install it, build the Rust host, and start the native
 server on localhost port 9009. Do not run other automation on that simulator.
 
 ```bash
-./gradlew :app:shadowJar
+client/build-client.sh build/visiontest
 # Set this to your isolated, booted iOS 26.5 simulator's UDID.
 compact_udid=REPLACE_WITH_SIMULATOR_UDID
 xcrun simctl install "$compact_udid" \
   benchmarks/fixtures/ios/.derivedData/Build/Products/Debug-iphonesimulator/BenchmarkFixture.app
-java -jar app/build/libs/visiontest.jar start_automation_server -p ios
-java -jar app/build/libs/visiontest.jar automation_server_status -p ios
+build/visiontest start_automation_server -p ios
+build/visiontest automation_server_status -p ios
 PYTHONDONTWRITEBYTECODE=1 /tmp/visiontest-compact-tokenizer/bin/python \
   benchmarks/compact-inspection/collect_ios.py \
   --udid "$compact_udid" --runtime 'iOS 26.5' \
   --output test-output/compact-inspection-new
-java -jar app/build/libs/visiontest.jar stop_automation_server -p ios
+build/visiontest stop_automation_server -p ios
 ```
 
 The [collector](../../benchmarks/compact-inspection/collect_ios.py) reproduces the

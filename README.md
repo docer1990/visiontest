@@ -109,18 +109,18 @@ Cargo. Use Python 3.9+ for the device-free smoke tests. The second test needs
 free local ports 9008 and 9009.
 
 ```bash
-client/build-client.sh app/build/libs/visiontest
-app/build/libs/visiontest --version
-app/build/libs/visiontest daemon status --json
-python3 client/smoke.py app/build/libs/visiontest
-python3 client/rust-host-smoke.py app/build/libs/visiontest
+client/build-client.sh build/visiontest
+build/visiontest --version
+build/visiontest daemon status --json
+python3 client/smoke.py build/visiontest
+python3 client/rust-host-smoke.py build/visiontest
 ```
 
-Contributors need JDK 17+ for Android APK builds and Kotlin reference tests.
+Contributors need JDK 17+ for Android APK builds and the isolated legacy upgrade test.
 See [Contributing](CONTRIBUTING.md) for the upgrade test with a live Kotlin daemon.
 
 For a manual device check, start the platform's automation server, then run
-`app/build/libs/visiontest get_device_info -p android --json` with one authorized
+`build/visiontest get_device_info -p android --json` with one authorized
 Android device or emulator. Use `-p ios` with one booted iOS simulator. See the
 [installation guide](docs/installation.md) for platform setup. In a terminal,
 `start_automation_server` shows an animated indicator while waiting for the server.

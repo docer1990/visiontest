@@ -11,7 +11,7 @@ scrollable areas to be manipulated through MCP and the CLI.
 
 MCP MUST expose `android_swipe_on_element` and `ios_swipe_on_element`. CLI MUST
 expose `swipe_on_element -p android|ios <direction>` and delegate to the same
-platform registrar operation. Android MUST use its existing `ui.swipeOnElement`
+platform operation. Android MUST use its existing `ui.swipeOnElement`
 implementation; iOS MUST implement native `ui.swipeOnElement` in its bundle.
 
 ### Requirement: Input identifies an element and a gesture
@@ -66,8 +66,7 @@ existing JSON-RPC method-not-found response remains an operation response.
 
 ## Verification
 
-- Kotlin iOS client and registrar tests cover wire mapping, defaults, validation,
+- Rust wire and operation tests cover wire mapping, defaults, validation,
   schema registration, and delegation.
 - Swift tests cover request validation and bounded gesture geometry.
-- Rust MCP discovery tests check the installed tool set. `McpStdioE2ETest`
-  checks the Kotlin reference registration.
+- `client/smoke.py` checks the installed MCP tool set and schemas.

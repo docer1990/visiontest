@@ -17,10 +17,10 @@ device use, fresh subsequent clients, request counts and host RSS separately.
 
 ## Prerequisites
 
-Use Python 3.11+ (standard library only), JDK 17+, and the repository's Gradle
-wrapper. Android requires its SDK and `adb`; iOS requires macOS, Xcode command
-line tools, and an installed simulator runtime. Configure `JAVA_HOME` and the
-Android SDK as described in the [contributor guide](../CONTRIBUTING.md).
+Use Python 3.11+ (standard library only) and stable Rust. Android builds
+require JDK 17+, the Gradle wrapper, the Android SDK and `adb`. See the
+[contributor guide](../CONTRIBUTING.md) for setup. iOS requires macOS, Xcode
+command line tools and an installed simulator runtime.
 `jq` is optional for the report examples.
 
 The device commands below install/reset the synthetic fixture. Use one isolated
@@ -54,24 +54,14 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
 python3 -m benchmarks.run commands --help
 ```
 
-Run JVM tests, including focused host/native timing tests and packaged-JAR tests:
+Run host tracing tests and the Android timing tests separately.
 
 ```bash
-./gradlew :app:test
-./gradlew :automation-server:test
-./gradlew :app:test --tests 'dev.visiontest.performance.*'
+cargo test --locked --manifest-path client/Cargo.toml --test tracing
 ./gradlew :automation-server:testDebugUnitTest --tests '*NativeTimingRecorderTest'
-./gradlew :app:e2eTest --tests '*PerformanceTraceE2ETest'
 ```
 
-Before a pull request, run the full repository gate:
-
-```bash
-./gradlew :app:test
-./gradlew :app:e2eTest
-./gradlew build
-git diff --check
-```
+Before a pull request, run the [repository checks](../CONTRIBUTING.md).
 
 These tests validate behavior; their elapsed suite duration is not a device
 performance baseline.
@@ -104,7 +94,7 @@ release checks. It does not automatically compare a PR against main.
 Eight separate hosted machines cover Android/iOS × CLI/MCP × warm/host-cold.
 Android uses an API 36 x86_64 emulator on `ubuntu-latest`; iOS uses an isolated
 iPhone 17 simulator on `macos-26`, with Xcode selected before simulator selection
-and boot. Every job builds its JAR, current native server and synthetic fixture,
+and boot. Every job builds its Rust host, current native server and synthetic fixture,
 starts the selected server once, performs a bounded health check and fixture
 smoke, then runs all eight cases with 20-second case budgets, five warmup pairs
 and thirty measured pairs per case. This requests 560 attempts per configuration
@@ -140,7 +130,7 @@ attempt configurations instead of mixing evidence from earlier attempts; rerun
 the entire workflow to collect a new complete matrix.
 
 Runner labels are moving images, not fixed hardware. Actual image version, host,
-JVM, target OS/model, Xcode/runtime or Android image package versions, source SHA,
+target OS/model, Xcode/runtime or Android image package versions, source SHA,
 fixture revision and built artifact hashes accompany the evidence where available.
 Keep these CI populations separate from the archived Mac baseline in
 [the baseline guide](../docs/benchmarks/http-baseline.md). Compare matching cases,
@@ -159,16 +149,17 @@ available and otherwise skips. The harness and lifecycle tests need no Python
 packages or real device. Validate workflow YAML with an available YAML parser,
 and run `actionlint .github/workflows/command-benchmarks.yaml` when installed.
 
-For a warm Rust versus JVM client comparison against the same daemon, use
-the [daemon benchmark](../docs/benchmarks/daemon.md) with `--native-cli`.
-
 ## Build native artifacts and fixtures
 
-Build the host JAR and Android server APK pair, then install the pair on the
-isolated Android target:
+Build the Rust host for either platform.
 
 ```bash
-./gradlew :app:shadowJar
+client/build-client.sh build/visiontest
+```
+
+On Android, build the server APK pair and install it on the isolated target.
+
+```bash
 ./gradlew :automation-server:assembleDebug :automation-server:assembleDebugAndroidTest
 ./gradlew :automation-server:installDebug :automation-server:installDebugAndroidTest
 ./gradlew :android-test-fixture:assembleDebug
@@ -229,7 +220,8 @@ Edit only the applicable local copy before running:
   Rebuild fixtures after a revision change.
 - Fill each `environment` entry (`build`, `nativeArtifactVersions`,
   `connectionType`, `targetOS`, `targetModel`, `JVM`, `hostOS`) with a `value`, or
-  a specific `unavailableReason`. Include the commit and host hardware. Template
+  a specific `unavailableReason`. Keep the version 1 `JVM` field marked unavailable
+  for the Rust host. Include the commit and host hardware. Template
   placeholders are not provenance.
 - Put necessary child launch variables in `processEnvironment`. This field is
   distinct from recorded environment metadata. Review local manifests before
@@ -241,15 +233,15 @@ operation. The appearance/disappearance fixtures settle after 750 ms; that delay
 and readiness probes belong to setup timing. Old fixtures without the marker fail
 setup. See the [fixture guide](fixtures/README.md) for exact setup semantics.
 
-Start and inspect the selected server using the same built JAR as the manifests.
+Start and inspect the selected server using the same executable as the manifests.
 Run the Android pair or the iOS pair as applicable:
 
 ```bash
-java -jar app/build/libs/visiontest.jar start_automation_server --platform android
-java -jar app/build/libs/visiontest.jar automation_server_status --platform android
+build/visiontest start_automation_server --platform android
+build/visiontest automation_server_status --platform android
 
-java -jar app/build/libs/visiontest.jar start_automation_server --platform ios
-java -jar app/build/libs/visiontest.jar automation_server_status --platform ios
+build/visiontest start_automation_server --platform ios
+build/visiontest automation_server_status --platform ios
 ```
 
 ## Device smoke and short preflight
@@ -320,7 +312,7 @@ subsequent collection. Do not silently omit failed attempts from a report.
 | Option | Meaning |
 | --- | --- |
 | `--mode cli` / `mcp` | Fresh CLI command process / MCP stdio tool invocation |
-| `--lifecycle warm` | Native backend stays running; MCP reuses an initialized process per case and tracing state; the checked-in JVM CLI prefix starts a new JVM |
+| `--lifecycle warm` | Native backend stays running; MCP reuses an initialized process per case and tracing state; the checked-in CLI prefix runs a fresh standalone host |
 | `--lifecycle host-cold` | Fresh host process per attempt, including MCP initialization and shutdown |
 | `--tracing paired` | Matched off/on trials for overhead comparison |
 | `--tracing off` / `on` | Single-state trials; `--samples` counts individual measured attempts per case |
@@ -342,10 +334,10 @@ trace attribution or sufficient hardware/version provenance.
 The CLI root trace option precedes the subcommand:
 
 ```bash
-java -jar app/build/libs/visiontest.jar \
+build/visiontest --standalone \
   --trace-performance test-output/traces/android.jsonl \
   get_device_info --platform android --json
-java -jar app/build/libs/visiontest.jar \
+build/visiontest --standalone \
   --trace-performance test-output/traces/ios.jsonl \
   get_device_info --platform ios --json
 ```
@@ -356,7 +348,7 @@ it and send tool calls to collect operation spans:
 
 ```bash
 VISIONTEST_TRACE_PERFORMANCE=test-output/traces/mcp.jsonl \
-  java -jar app/build/libs/visiontest.jar serve
+  build/visiontest serve
 ```
 
 CLI ignores that environment variable. MCP reads it once at startup. Give each
@@ -398,7 +390,7 @@ Keep warmups separate. Read sample counts alongside median and nearest-rank p95;
 empty populations have null estimates. Setup failures have no operation latency.
 Reports distinguish all timed attempts from successful commands.
 
-CLI process time includes JVM startup and teardown/trace drain; CLI operation-only
+CLI process time includes standalone startup and teardown/trace drain; CLI operation-only
 paired overhead is unavailable. MCP operation time is the tools/call round trip
 without verification; persistent warm MCP has no per-sample process lifetime.
 Traced registrar timing is a separate boundary. Missing native data, unsupported
@@ -418,6 +410,6 @@ schemas, assertions, attribution and overhead eligibility.
 After collection, stop the server for the selected platform:
 
 ```bash
-java -jar app/build/libs/visiontest.jar stop_automation_server --platform android
-java -jar app/build/libs/visiontest.jar stop_automation_server --platform ios
+build/visiontest stop_automation_server --platform android
+build/visiontest stop_automation_server --platform ios
 ```

@@ -29,7 +29,7 @@ operation results or retry operations when metadata is absent.
 ## Rationale
 
 Separate metadata preserves the shared operation boundary in TD-003 and public
-JSON-RPC bodies. External timing includes launcher and JVM costs unavailable to
+JSON-RPC bodies. External timing includes process startup costs unavailable to
 application timers. Agent adapters expose accounting gaps instead of presenting
 payload size as actual model usage.
 

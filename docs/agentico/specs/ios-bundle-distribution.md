@@ -145,4 +145,3 @@ Startup MUST poll a prebuilt launch for health every two seconds for up to 30 at
   `client/installer-smoke.py` on all four hosts in `.github/workflows/release.yaml`.
 - Check the Rust implementation in `client/src/management/ios.rs`
   with the wire fixtures in `client/rust-host-smoke.py`.
-- `ToolFactoryPathTest` covers the Kotlin reference implementation.

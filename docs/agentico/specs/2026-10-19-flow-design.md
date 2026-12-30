@@ -24,8 +24,7 @@ writability are checked only when the screenshot executes.
 
 ## Execution and outcomes
 
-Create one ComponentHolder and execute sequentially using shared registrar
-operations. Structured internal results expose operation success, error and saved
+Execute the steps sequentially using shared host operations. Structured internal results expose operation success, error and saved
 paths without interpreting English text. Existing standalone CLI and MCP behavior
 remains compatible. No new native endpoints or MCP tools are introduced.
 
@@ -62,7 +61,7 @@ makes the flow unsuccessful without changing completed step statuses.
 Screenshot and hierarchy artifacts have absolute host paths. No image base64 is
 included. Interactive elements use the validated inspection schema. Each observation
 reports its own status, result and error. The outer iOS `--bundle-id` scopes
-hierarchy and element observations, including evidence, through existing registrar
+hierarchy and element observations, including evidence, through shared operation
 arguments. It does not supply step scope. Without it, hierarchy targets SpringBoard and
 interactive elements use the foreground app when available. Android rejects this flag during preflight. Preflight errors write only stderr.
 Once execution starts, JSON mode writes exactly one complete report object and a
@@ -78,11 +77,11 @@ base64. Render observation artifact paths only within their records, once.
 
 ## Verification and delivery
 
-Use BDD scenarios for observable flow behavior, backed by JUnit tests and focused
-TDD for parsing, result contracts and HTTP deadlines. Cover both platforms, all
+Use executable scenarios for observable flow behavior, backed by Rust tests
+and focused TDD for parsing, result contracts and HTTP deadlines. Cover both platforms, all
 input modes, invalid later steps, returned failures, malformed responses, uncertain
 dispatch, timeout, absence, evidence errors and final observation failures.
-Run `:app:test`, `:app:e2eTest`, and `build` without changing quality baselines.
+Run the [repository checks](../../../AGENTS.md#verification) without changing quality baselines.
 Update CLI contracts, JSON schema documentation, README and distributed guidance.
 Record representative separate-process and flow timings with environment and
 methodology, using available benchmark fixtures; identify any unavailable device

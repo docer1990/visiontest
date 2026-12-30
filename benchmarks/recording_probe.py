@@ -61,17 +61,17 @@ def fixture_steps(platform_name):
 
 
 def traced_flow_command(flow, trace_path, record=False):
-    command = flow[:3] + ["--trace-performance", str(trace_path)] + flow[3:]
+    command = flow[:2] + ["--trace-performance", str(trace_path)] + flow[2:]
     return command + (["--record"] if record else [])
 
 
-def run_probe(platform_name, target, jar, output, rounds=7, warmups=2):
+def run_probe(platform_name, target, binary, output, rounds=7, warmups=2):
     if platform_name not in ("android", "ios") or rounds < 1 or warmups < 0:
         raise ValueError("Expected android or ios, positive rounds and nonnegative warmups")
-    jar, output = pathlib.Path(jar).resolve(), pathlib.Path(output).resolve()
-    if not jar.is_file():
-        raise FileNotFoundError(jar)
-    prefix = ["java", "-jar", str(jar)]
+    binary, output = pathlib.Path(binary).resolve(), pathlib.Path(output).resolve()
+    if not binary.is_file():
+        raise FileNotFoundError(binary)
+    prefix = [str(binary), "--standalone"]
 
     def command(argv, timeout=180):
         return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
@@ -99,7 +99,7 @@ def run_probe(platform_name, target, jar, output, rounds=7, warmups=2):
     output.mkdir(parents=True, exist_ok=True)
     metadata = {
         "sourceCommit": checked(["git", "rev-parse", "HEAD"]).strip(),
-        "jarSha256": hashlib.sha256(jar.read_bytes()).hexdigest(),
+        "binarySha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "host": platform.platform(), "platform": platform_name, "target": target,
         "fixture": FIXTURE, "rounds": rounds, "warmups": warmups,
         "order": "plain,record on even rounds; record,plain on odd rounds",
@@ -107,7 +107,7 @@ def run_probe(platform_name, target, jar, output, rounds=7, warmups=2):
         "phaseTiming": "Unavailable without external lifecycle instrumentation; no report timing fields are inferred",
         "commands": [], "toolVersions": {},
     }
-    for key, argv in (("java", ["java", "-version"]), ("visiontest", prefix + ["--version"]),
+    for key, argv in (("visiontest", prefix + ["--version"]),
                       ("native", ["adb", "version"] if platform_name == "android" else ["xcodebuild", "-version"])):
         result = command(argv)
         metadata["toolVersions"][key] = (result.stdout + result.stderr).strip()
@@ -184,12 +184,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=("android", "ios"), required=True)
     parser.add_argument("--target", required=True)
-    parser.add_argument("--jar", default="app/build/libs/visiontest.jar")
+    parser.add_argument("--binary", default="build/visiontest")
     parser.add_argument("--output", required=True)
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--warmups", type=int, default=2)
     args = parser.parse_args()
-    print(json.dumps(run_probe(args.platform, args.target, args.jar, args.output, args.rounds, args.warmups)))
+    print(json.dumps(run_probe(args.platform, args.target, args.binary, args.output, args.rounds, args.warmups)))
 
 
 if __name__ == "__main__":

@@ -159,6 +159,12 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertEqual(['workflow_dispatch'], list(data['on']))
         self.assertEqual({'contents': 'read'}, data['permissions'])
         jobs = data['jobs']
+        steps = jobs['benchmarks']['steps']
+        self.assertTrue(any('client/build-client.sh build/visiontest' in step.get('run', '')
+                            and 'if' not in step for step in steps))
+        for step in steps:
+            if 'gradlew' in step.get('run', '') or 'actions/setup-java' in step.get('uses', ''):
+                self.assertEqual("matrix.platform == 'android'", step['if'])
         strategy = jobs['benchmarks']['strategy']
         self.assertFalse(strategy['fail-fast'])
         self.assertEqual(['android', 'ios'], strategy['matrix']['platform'])

@@ -20,7 +20,10 @@ entry points to Rust while preserving mobile RPCs and the lifecycle protocol.
 
 Ship one executable per supported host for CLI, daemon, standalone, MCP and
 offline initialization. Keep the prebuilt Android APKs and iOS bundle.
-Retain Kotlin for reference tests and upgrades from a running daemon.
+After #111 the Rust host builds and runs its tests without Kotlin host source. Preserve the
+[Kotlin daemon fixture](../legacy-daemon.md) only for upgrades from a running
+daemon. The [coverage map](../host-test-coverage.md) identifies the Rust and
+process tests that now enforce compatibility.
 
 ## Rationale
 
@@ -30,8 +33,8 @@ A single executable gives the client and daemon one build identity.
 
 ## Consequences
 
-- Users can install and run VisionTest without Java. Android builds and Kotlin
-  reference checks still require a JDK.
+- Contributors can build and test the Rust host without Java or Gradle. Only
+  Android builds and the isolated legacy upgrade check require a JDK.
 - Verify each host architecture independently. Explicit status and stop remain
   available for compatible older daemons. Reject mismatched execution without replay.
 

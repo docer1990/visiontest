@@ -9,10 +9,10 @@ These are planned contracts, not claims about the current release.
 
 Deliver host tracing, native timings, command benchmarks, and agent evaluation
 as four independently reviewed changes. Completing host tracing alone does not
-close #57. Preserve TD-003 registrar sharing, TD-006 client polling, TD-010 native
+close #57. Preserve TD-003 operation sharing, TD-006 client polling, TD-010 native
 atomic interactions, and existing CLI exit semantics.
 
-Use plain TDD with the repository's Kotlin and Swift suites and Python unittest
+Use plain TDD with the repository's Rust, Android and Swift suites and Python unittest
 for the external harness. No Gherkin runner or production dependency is required.
 TD-015 records the measurement boundary. Do not optimize health checks, polling,
 transport, or UI synchronization in this work.
@@ -84,7 +84,7 @@ invocation completion. Trace completeness and operation success are separate.
 ## Correlation and clocks
 
 Create an invocation ID at the CLI runner and each MCP tool entry. Propagate an
-immutable parent span context through coroutines, including `Dispatchers.IO`.
+immutable parent span context across worker and I/O boundaries.
 No global mutable current-invocation variable or plain thread-local is permitted.
 Explicitly carry context into native queues and host subprocess instrumentation.
 Assign `invocationSequence` from an atomic per-session counter at invocation start.
@@ -94,7 +94,7 @@ per dispatched tool call; missing or extra records make attribution incomplete.
 Agent runs with concurrent calls report session totals unless their adapter can
 prove a finer mapping. Do not guess correspondence from wall-clock timestamps.
 
-Use `System.nanoTime()` on JVM and a monotonic Swift clock. Each process measures
+Use monotonic clocks in the host and native servers. Each process measures
 its own durations. Never subtract host and device timestamps. Native start offsets
 are relative to that native request, not to the host origin.
 
@@ -159,8 +159,8 @@ Execute argument arrays directly, never through a shell. Keep manifest contents
 and optional sanitized artifacts outside timing files.
 
 For CLI, time process spawn through process exit and complete pipe draining. Each
-sample launches a new JVM. Warm CLI samples mean warm device/server/OS caches,
-not a persistent JVM. For MCP, separately record process startup, initialization,
+sample launches a new standalone Rust process. Warm CLI samples use warm
+device, server and OS caches. For MCP, separately record process startup, initialization,
 tool discovery, first call, and calls through the same initialized process.
 Native-cold runs restart the native server outside the timed command and identify
 that policy separately. Do not claim an OS page-cache cold start without control.
@@ -171,7 +171,7 @@ operations. Support device information, lookup, controlled interaction, appearan
 and disappearance waits, inspection, and screenshots on both platforms. Supply a
 synthetic app for each platform with stable selectors and deterministic reset.
 
-Export raw samples and a summary. Include build revision, dirty-tree status, JVM,
+Export raw samples and a summary. Include build revision, dirty-tree status, host runtime,
 OS, device/simulator model and OS, connection, fixture revision, server versions,
 sample/warm-up policy, tracing state, and unavailable metadata reasons. Keep local
 environment metadata separate from privacy-restricted timing events.
@@ -225,7 +225,7 @@ timing and peak memory without adding a production inference runtime here.
    concurrent isolation, queue overflow, writer failure, and bounded drain.
 2. CLI/MCP tests preserve output, mapped exits, validation before device access,
    tool discovery, and single dispatch on errors. No new MCP tool is introduced.
-3. Android and Swift tests plus both Kotlin clients cover native correlation,
+3. Android and Swift tests plus Rust wire fixtures cover native correlation,
    old-server compatibility, malformed metadata, timeout, and request overlap.
 4. Runner tests preserve setup failures and operation failures, compute summaries,
    separate cold/warm modes, and record unavailable metrics explicitly.
@@ -234,8 +234,8 @@ timing and peak memory without adding a production inference runtime here.
    this gate open; mock results cannot close it.
 6. Update CLI/help, README, CONTRIBUTING, relevant contracts, native bundle guidance,
    and self-contained distributable instructions in each applicable delivery.
-7. Run `./gradlew :app:test`, `./gradlew :app:e2eTest`, `./gradlew build`, and, for
-   native iOS changes, the repository's `xcodebuild test` gate. Keep coverage and
+7. Run the [repository checks](../../../AGENTS.md#verification), including
+   `xcodebuild test` for native iOS changes. Keep coverage and
    lint baselines unchanged and `git diff --check` clean.
 
 ## Adoption decisions

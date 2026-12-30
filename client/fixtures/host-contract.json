@@ -1,0 +1,960 @@
+{
+  "commands": [
+    "automation_server_status",
+    "available_device",
+    "clear_text",
+    "daemon",
+    "dismiss_keyboard",
+    "double_tap",
+    "find_element",
+    "flow",
+    "get_device_info",
+    "get_interactive_elements",
+    "get_ui_hierarchy",
+    "handle_alert",
+    "info_app",
+    "init",
+    "input_text",
+    "install_automation_server",
+    "launch_app",
+    "list_apps",
+    "long_press",
+    "press_back",
+    "press_home",
+    "press_key",
+    "screenshot",
+    "serve",
+    "start_automation_server",
+    "stop_automation_server",
+    "swipe",
+    "swipe_direction",
+    "swipe_on_element",
+    "tap_by_coordinates",
+    "tap_on_element",
+    "wait_for_element"
+  ],
+  "tools": {
+    "android_clear_text": {
+      "description": "Clears the currently focused editable Android element.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "android_clear_text"
+    },
+    "android_double_tap": {
+      "description": "Double-taps exactly one Android target: coordinates or selectors. Selector targets wait until actionable.",
+      "inputSchema": {
+        "properties": {
+          "className": {
+            "type": "string"
+          },
+          "contentDescription": {
+            "type": "string"
+          },
+          "resourceId": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "textContains": {
+            "type": "string"
+          },
+          "timeoutMs": {
+            "default": 10000,
+            "maximum": 30000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "x": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "android_double_tap"
+    },
+    "android_get_device_info": {
+      "description": "Gets device information from the connected Android device via the automation server.\nThe automation server must be running first (use start_automation_server).\n\nRETURNS:\n- Display size (width x height in pixels)\n- Display rotation (0, 90, 180, or 270 degrees)\n- SDK version (Android API level)\n\nUSE CASES:\n- Determine screen dimensions for calculating tap/swipe coordinates\n- Check device orientation before performing gestures\n- Verify SDK version for feature compatibility",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "android_get_device_info"
+    },
+    "android_input_text": {
+      "description": "Types text into the focused element or an optional selector target.\nSelector targets wait until editable and focused.\n\nWORKFLOW: Prefer tap_on_element with a stable selector to focus a text field,\nthen call this tool to type text into it. Use android_tap_by_coordinates only when\ncoordinates are the intended target.",
+      "inputSchema": {
+        "properties": {
+          "targetClassName": {
+            "type": "string"
+          },
+          "targetContentDescription": {
+            "type": "string"
+          },
+          "targetResourceId": {
+            "type": "string"
+          },
+          "targetText": {
+            "type": "string"
+          },
+          "targetTextContains": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "timeoutMs": {
+            "default": 10000,
+            "maximum": 30000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "android_input_text"
+    },
+    "android_long_press": {
+      "description": "Long-presses exactly one Android target: coordinates or selectors. Selector targets wait until actionable.",
+      "inputSchema": {
+        "properties": {
+          "className": {
+            "type": "string"
+          },
+          "contentDescription": {
+            "type": "string"
+          },
+          "resourceId": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "textContains": {
+            "type": "string"
+          },
+          "timeoutMs": {
+            "default": 10000,
+            "maximum": 30000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "x": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "android_long_press"
+    },
+    "android_press_back": {
+      "description": "Press the hardware back button on the Android device.\nThe automation server must be running first (use start_automation_server).\n\nUSE CASES:\n- Navigate to the previous screen in an app\n- Dismiss dialogs, popups, or bottom sheets\n- Close the on-screen keyboard\n- Exit full-screen or immersive modes\n- Cancel ongoing operations (e.g., close a search bar)\n\nBEHAVIOR:\n- Equivalent to pressing the physical/virtual back button\n- Apps may intercept this action for custom behavior\n- Multiple presses may be needed to fully exit nested screens\n\nTIP: Use 'get_ui_hierarchy' after pressing back to verify the expected\nscreen is now displayed before proceeding with further actions.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "android_press_back"
+    },
+    "android_press_home": {
+      "description": "Press the hardware home button on the Android device.\nThe automation server must be running first (use start_automation_server).\n\nUSE CASES:\n- Return to the device home screen from any app\n- Minimize the current app without closing it\n- Exit immersive or full-screen modes\n- Reset navigation state to a known starting point\n- Switch context before launching a different app\n\nBEHAVIOR:\n- Equivalent to pressing the physical/virtual home button\n- The current app moves to the background (not terminated)\n- Always navigates to the launcher/home screen\n- Works regardless of app state or navigation depth\n\nTIP: Use 'get_ui_hierarchy' after pressing home to confirm you're on the\nhome screen, then use 'launch_app_android' to start a different app.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "android_press_home"
+    },
+    "android_press_key": {
+      "description": "Presses one Android key by keyCode or named action: enter, tab, backspace, delete, escape.",
+      "inputSchema": {
+        "properties": {
+          "action": {
+            "enum": [
+              "enter",
+              "tab",
+              "backspace",
+              "delete",
+              "escape"
+            ],
+            "type": "string"
+          },
+          "keyCode": {
+            "maximum": 2147483647,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "android_press_key"
+    },
+    "android_screenshot": {
+      "description": "Captures a screenshot of the current Android device display and saves it as a PNG file on the host.\nThe automation server must be running first (use start_automation_server).\n\nOPTIONAL PARAMETERS:\n- outputPath: Absolute or relative path where the PNG will be written.\n  Relative paths resolve against the MCP server's working directory (typically the\n  user's current project). If the file already exists it will be overwritten.\n  Missing parent directories are created automatically.\n  If omitted, saves to ./screenshots/android_screenshot_<yyyyMMdd_HHmmss>.png relative to\n  the server's working directory (i.e. the current project, not the visiontest install dir).\n\nReturns the absolute path of the saved PNG.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "android_screenshot"
+    },
+    "android_swipe": {
+      "description": "Swipe on the Android device screen from one point to another.\nThe automation server must be running first (use start_automation_server).\n\nPARAMETERS:\n- startX, startY: Starting coordinates of the swipe\n- endX, endY: Ending coordinates of the swipe\n- steps (optional, default 20): Number of steps in the swipe gesture.\n  Controls speed and smoothness: lower = faster (10 for quick), higher = slower (50-100 for scrolling).\n\nUSE CASES:\n- Scroll lists: swipe from bottom to top (e.g., startY=1500, endY=500)\n- Navigate carousels: swipe horizontally\n- Pull-to-refresh: swipe from top to bottom\n\nEXAMPLE: To scroll down on a 1080x1920 screen, swipe from (540, 1400) to (540, 600).",
+      "inputSchema": {
+        "properties": {
+          "endX": {
+            "type": "integer"
+          },
+          "endY": {
+            "type": "integer"
+          },
+          "startX": {
+            "type": "integer"
+          },
+          "startY": {
+            "type": "integer"
+          },
+          "steps": {
+            "default": 20,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "startX",
+          "startY",
+          "endX",
+          "endY"
+        ],
+        "type": "object"
+      },
+      "name": "android_swipe"
+    },
+    "android_swipe_direction": {
+      "description": "Swipe in a direction on the Android device screen.\nThe automation server must be running first (use start_automation_server).\n\nSIMPLER than 'android_swipe' - no need to calculate coordinates!\nAutomatically uses screen center and calculates start/end points.\n\nPARAMETERS:\n- direction (required): \"up\", \"down\", \"left\", \"right\"\n- distance (optional): \"short\" (20%), \"medium\" (40%, default), \"long\" (60%)\n- speed (optional): \"slow\", \"normal\" (default), \"fast\"\n\nDIRECTION BEHAVIOR:\n- \"up\"    → Finger moves up, content scrolls DOWN (see more below)\n- \"down\"  → Finger moves down, content scrolls UP (see more above)\n- \"left\"  → Finger moves left (next item in carousel)\n- \"right\" → Finger moves right (previous item / go back)\n\nEXAMPLES:\n- Scroll a list down: direction=\"up\"\n- Scroll a list up: direction=\"down\"\n- Next carousel item: direction=\"left\"\n- Pull to refresh: direction=\"down\", distance=\"long\", speed=\"slow\"\n\nUSE 'android_swipe' instead when you need:\n- Precise start/end coordinates\n- Swipe from a specific element\n- Diagonal swipes",
+      "inputSchema": {
+        "properties": {
+          "direction": {
+            "enum": [
+              "up",
+              "down",
+              "left",
+              "right"
+            ],
+            "type": "string"
+          },
+          "distance": {
+            "default": "medium",
+            "enum": [
+              "short",
+              "medium",
+              "long"
+            ],
+            "type": "string"
+          },
+          "speed": {
+            "default": "normal",
+            "enum": [
+              "slow",
+              "normal",
+              "fast"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "direction"
+        ],
+        "type": "object"
+      },
+      "name": "android_swipe_direction"
+    },
+    "android_swipe_on_element": {
+      "description": "Swipe on a specific UI element in a direction.\nThe automation server must be running first (use start_automation_server).\n\nPERFECT FOR:\n- Carousels and horizontal scrollers\n- ViewPagers and tab swiping\n- Sliders and seek bars\n- Any scrollable element that isn't full-screen\n\nPARAMETERS:\n- direction (required): \"up\", \"down\", \"left\", \"right\"\n- At least ONE selector (to find the element):\n  - resourceId: e.g., \"com.example:id/carousel\"\n  - text: Exact text match\n  - textContains: Partial text match\n  - className: e.g., \"androidx.recyclerview.widget.RecyclerView\"\n  - contentDescription: Accessibility label\n- speed (optional): \"slow\", \"normal\" (default), \"fast\"\n\nHOW IT WORKS:\n1. Finds the element using the provided selector\n2. Calculates swipe coordinates within the element's bounds\n3. Performs the swipe (70% of element dimension)\n\nEXAMPLES:\n- Carousel next: resourceId=\"carousel\", direction=\"left\"\n- Carousel previous: resourceId=\"carousel\", direction=\"right\"\n- Scroll list in container: className=\"RecyclerView\", direction=\"up\"\n\nUSE 'android_swipe_direction' for full-screen scrolling.\nUSE 'android_swipe' for precise coordinate control.",
+      "inputSchema": {
+        "properties": {},
+        "required": [
+          "direction"
+        ],
+        "type": "object"
+      },
+      "name": "android_swipe_on_element"
+    },
+    "android_tap_by_coordinates": {
+      "description": "Tap on the Android device screen at the specified (x, y) coordinates.\nThe automation server must be running first (use start_automation_server).\n\nWORKFLOW: Prefer calling 'get_interactive_elements' first to locate tappable elements.\nEach interactive element includes ready-to-use 'centerX' and 'centerY' fields that you can pass\ndirectly as the 'x' and 'y' parameters to this tool.\nIf you instead use 'get_ui_hierarchy' or 'find_element', elements expose bounds in the format\n[left,top][right,bottom] (e.g., [100,200][300,400]). In that case, manually calculate center\ncoordinates: x = (left + right) / 2, y = (top + bottom) / 2.\nExample (manual calculation): For bounds [100,200][300,400], tap at x=200, y=300.\n\nUSE CASES:\n- Tap buttons, links, or interactive elements after locating them\n- Tap at specific screen positions for gestures or navigation\n\nTIP: If you know the element's text or resourceId, use 'find_element' first\nto get precise bounds rather than guessing coordinates.",
+      "inputSchema": {
+        "properties": {
+          "x": {
+            "type": "integer"
+          },
+          "y": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "type": "object"
+      },
+      "name": "android_tap_by_coordinates"
+    },
+    "automation_server_status": {
+      "description": "Checks if the automation server is running on the connected Android device. Returns server status and connection information.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "automation_server_status"
+    },
+    "available_device_android": {
+      "description": "Returns detailed information about the first available Android device, including model, Android version, SDK version, and device state. Automatically selects the first active device connected via ADB.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "available_device_android"
+    },
+    "find_element": {
+      "description": "Finds a UI element on the current screen of the connected Android device.\nReturns element info including bounds, text, and properties if found.\nThe automation server must be running first (use start_automation_server).\n\nProvide at least ONE of these parameters:\n- text: Exact text match\n- textContains: Partial text match\n- resourceId: Resource ID (e.g., \"com.example:id/button\")\n- className: Class name (e.g., \"android.widget.Button\")\n- contentDescription: Accessibility content description\n\nFLUTTER APP TIP: Flutter apps expose text labels via 'contentDescription' instead of 'text'.\nIf you cannot find an element by 'text', retry using 'contentDescription' with the same value.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "find_element"
+    },
+    "get_interactive_elements": {
+      "description": "Inspect native UI candidates. The automation server must be running.\nSet compact for compact-v1 JSON; type, region and includeBounds require compact.\nRegion uses display pixels and matches centers in a half-open rectangle.\nSet includeDisabled to include disabled candidates.\nSelectors describe observed elements; actions resolve targets again.\nPrefer tap_on_element with a stable selector. Use coordinates only when\ncoordinates are the intended target.",
+      "inputSchema": {
+        "properties": {
+          "compact": {
+            "description": "Return compact-v1 JSON (default false)",
+            "type": "boolean"
+          },
+          "includeBounds": {
+            "description": "Retain native bounds and centers; requires compact",
+            "type": "boolean"
+          },
+          "includeDisabled": {
+            "description": "Include disabled elements (default false)",
+            "type": "boolean"
+          },
+          "region": {
+            "description": "Center region x,y,width,height in native units; requires compact",
+            "type": "string"
+          },
+          "type": {
+            "description": "Exact native className; requires compact",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "get_interactive_elements"
+    },
+    "get_ui_hierarchy": {
+      "description": "Gets the COMPLETE UI hierarchy as XML from the current screen.\nThe automation server must be running first (use start_automation_server).\n\nPREFER 'get_interactive_elements' for most tasks - it returns a cleaner,\nfiltered list of elements you can actually interact with.\n\nUSE THIS TOOL WHEN YOU NEED:\n- Full XML structure with parent-child relationships\n- Debug why an element isn't found by get_interactive_elements\n- Analyze layout containers and view hierarchy\n- Find elements with unusual/custom class names\n- Inspect raw accessibility properties\n\nRETURNS: Verbose XML with ALL elements including:\n- Layout containers (FrameLayout, LinearLayout, etc.)\n- Invisible or disabled elements\n- Every node in the accessibility tree\n\nTIP: Start with get_interactive_elements. Only use this if you need\nthe full structure or can't find what you're looking for.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "get_ui_hierarchy"
+    },
+    "info_app_android": {
+      "description": "Returns detailed information about a specific Android application. Requires 'packageName' parameter (e.g., com.example.app). Returns version info, SDK requirements, installation dates, and permissions.",
+      "inputSchema": {
+        "properties": {},
+        "required": [
+          "packageName"
+        ],
+        "type": "object"
+      },
+      "name": "info_app_android"
+    },
+    "install_automation_server": {
+      "description": "Installs the automation server APKs on the connected Android device. Run this once before using start_automation_server.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "install_automation_server"
+    },
+    "ios_automation_server_status": {
+      "description": "Checks if the iOS automation server is running on the simulator. Returns server status and connection information.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "ios_automation_server_status"
+    },
+    "ios_available_device": {
+      "description": "Returns detailed information about the first available iOS device or simulator. Includes device ID, name, type, state (Booted/Shutdown), iOS version, and model. Prioritizes booted simulators over shutdown ones.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "ios_available_device"
+    },
+    "ios_dismiss_keyboard": {
+      "description": "Dismisses a visible iOS software keyboard and verifies that it disappears.",
+      "inputSchema": {
+        "properties": {
+          "bundleId": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "ios_dismiss_keyboard"
+    },
+    "ios_double_tap": {
+      "description": "Double-taps exactly one iOS target: coordinates or selectors. Selector targets wait until actionable.",
+      "inputSchema": {
+        "properties": {
+          "bundleId": {
+            "type": "string"
+          },
+          "className": {
+            "type": "string"
+          },
+          "contentDescription": {
+            "type": "string"
+          },
+          "resourceId": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "textContains": {
+            "type": "string"
+          },
+          "timeoutMs": {
+            "default": 10000,
+            "maximum": 30000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "x": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "ios_double_tap"
+    },
+    "ios_find_element": {
+      "description": "Finds a UI element on the current iOS simulator screen.\nReturns element info including bounds, text, and properties if found.\nThe iOS automation server must be running first (use ios_start_automation_server).\n\nProvide at least ONE of these parameters:\n- text: Exact text match\n- textContains: Partial text match\n- resourceId: Accessibility identifier\n- className: Element type name (e.g., \"Button\", \"TextField\")\n- contentDescription: Accessibility label\n- bundleId: Bundle ID of the app to search in (e.g., \"com.apple.Preferences\").\n  If not provided, searches springboard. ALWAYS provide bundleId when searching in an app.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "ios_find_element"
+    },
+    "ios_get_device_info": {
+      "description": "Gets device information from the iOS simulator via the automation server.\nThe iOS automation server must be running first (use ios_start_automation_server).\n\nRETURNS:\n- Display size (width x height in pixels)\n- Display rotation\n- iOS version\n- Device model",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "ios_get_device_info"
+    },
+    "ios_get_interactive_elements": {
+      "description": "Inspect native UI candidates. The automation server must be running.\nSet compact for compact-v1 JSON; type, region and includeBounds require compact.\nRegion uses screen points and matches centers in a half-open rectangle.\nDefaults to the foreground app, then SpringBoard. Set bundleId to select an app.\nSelectors describe observed elements; actions resolve targets again.\nPrefer ios_tap_on_element with a stable selector. Use coordinates only when\ncoordinates are the intended target.",
+      "inputSchema": {
+        "properties": {
+          "bundleId": {
+            "description": "App bundle ID (default: foreground app, then SpringBoard)",
+            "type": "string"
+          },
+          "compact": {
+            "description": "Return compact-v1 JSON (default false)",
+            "type": "boolean"
+          },
+          "includeBounds": {
+            "description": "Retain native bounds and centers; requires compact",
+            "type": "boolean"
+          },
+          "includeDisabled": {
+            "description": "Include disabled elements (default false)",
+            "type": "boolean"
+          },
+          "region": {
+            "description": "Center region x,y,width,height in native units; requires compact",
+            "type": "string"
+          },
+          "type": {
+            "description": "Exact native className; requires compact",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "ios_get_interactive_elements"
+    },
+    "ios_get_ui_hierarchy": {
+      "description": "Gets the COMPLETE UI hierarchy as XML from the current iOS simulator screen.\nThe iOS automation server must be running first (use ios_start_automation_server).\n\nPREFER 'ios_get_interactive_elements' for most tasks - it returns a cleaner,\nfiltered list of elements you can actually interact with.\n\nUSE THIS TOOL WHEN YOU NEED:\n- Full XML structure with parent-child relationships\n- Debug why an element isn't found by ios_get_interactive_elements\n- Analyze layout structure\n- Inspect raw accessibility properties\n\nOPTIONAL PARAMETERS:\n- bundleId: Bundle ID of the app to query (e.g., \"com.apple.Preferences\").\n  If not provided, queries springboard (which only shows system UI, not app content).\n  ALWAYS provide bundleId when inspecting an app's UI.",
+      "inputSchema": {
+        "properties": {
+          "bundleId": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "ios_get_ui_hierarchy"
+    },
+    "ios_handle_alert": {
+      "description": "Accepts or dismisses an app or system alert, optionally by exact button label.",
+      "inputSchema": {
+        "properties": {
+          "action": {
+            "enum": [
+              "accept",
+              "dismiss"
+            ],
+            "type": "string"
+          },
+          "bundleId": {
+            "type": "string"
+          },
+          "buttonLabel": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "ios_handle_alert"
+    },
+    "ios_info_app": {
+      "description": "Returns detailed information about a specific iOS application. Requires 'bundleId' parameter (e.g., com.apple.mobilesafari). Returns bundle ID and app container path. Device must be booted.",
+      "inputSchema": {
+        "properties": {},
+        "required": [
+          "bundleId"
+        ],
+        "type": "object"
+      },
+      "name": "ios_info_app"
+    },
+    "ios_input_text": {
+      "description": "Types text into the focused element or an optional selector target.\nSelector targets wait until editable and focused.\n\nWORKFLOW: Prefer ios_tap_on_element with a stable selector to focus a text field,\nthen call this tool to type text into it. Use ios_tap_by_coordinates only when\ncoordinates are the intended target.",
+      "inputSchema": {
+        "properties": {
+          "bundleId": {
+            "type": "string"
+          },
+          "targetClassName": {
+            "type": "string"
+          },
+          "targetContentDescription": {
+            "type": "string"
+          },
+          "targetResourceId": {
+            "type": "string"
+          },
+          "targetText": {
+            "type": "string"
+          },
+          "targetTextContains": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "timeoutMs": {
+            "default": 10000,
+            "maximum": 30000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "ios_input_text"
+    },
+    "ios_launch_app": {
+      "description": "Launches an iOS application on the device or simulator. Requires 'bundleId' parameter (e.g., com.apple.mobilesafari). Device must be booted before launching apps.",
+      "inputSchema": {
+        "properties": {},
+        "required": [
+          "bundleId"
+        ],
+        "type": "object"
+      },
+      "name": "ios_launch_app"
+    },
+    "ios_list_apps": {
+      "description": "Returns a complete list of all applications installed on the iOS device or simulator. Returns bundle IDs (e.g., com.apple.mobilesafari) for all installed apps. Device must be booted.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "ios_list_apps"
+    },
+    "ios_long_press": {
+      "description": "Long-presses exactly one iOS target: coordinates or selectors. Selector targets wait until actionable.",
+      "inputSchema": {
+        "properties": {
+          "bundleId": {
+            "type": "string"
+          },
+          "className": {
+            "type": "string"
+          },
+          "contentDescription": {
+            "type": "string"
+          },
+          "resourceId": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "textContains": {
+            "type": "string"
+          },
+          "timeoutMs": {
+            "default": 10000,
+            "maximum": 30000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "x": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "ios_long_press"
+    },
+    "ios_press_home": {
+      "description": "Press the home button on the iOS simulator.\nThe iOS automation server must be running first (use ios_start_automation_server).\n\nReturns to the home screen. The current app moves to the background.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "ios_press_home"
+    },
+    "ios_screenshot": {
+      "description": "Captures a screenshot of the current iOS simulator display and saves it as a PNG file on the host.\nThe iOS automation server must be running first (use ios_start_automation_server).\n\nOPTIONAL PARAMETERS:\n- outputPath: Absolute or relative path where the PNG will be written.\n  Relative paths resolve against the MCP server's working directory (typically the\n  user's current project). If the file already exists it will be overwritten.\n  Missing parent directories are created automatically.\n  If omitted, saves to ./screenshots/ios_screenshot_<yyyyMMdd_HHmmss>.png relative to\n  the server's working directory (i.e. the current project, not the visiontest install dir).\n\nReturns the absolute path of the saved PNG.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "ios_screenshot"
+    },
+    "ios_start_automation_server": {
+      "description": "Starts the iOS automation server on the booted iOS simulator.\nUses pre-built test bundle if available, otherwise builds from source.\n\nThe server starts on port 9009 and is directly\naccessible at localhost (no port forwarding needed for iOS simulators).",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "ios_start_automation_server"
+    },
+    "ios_stop_automation_server": {
+      "description": "Stops the iOS automation server running on the simulator.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "ios_stop_automation_server"
+    },
+    "ios_swipe": {
+      "description": "Swipe on the iOS simulator screen from one point to another.\nThe iOS automation server must be running first (use ios_start_automation_server).\n\nPARAMETERS:\n- startX, startY: Starting coordinates\n- endX, endY: Ending coordinates\n- steps (optional, default 20): Controls speed (maps to duration: steps * 0.05 seconds)",
+      "inputSchema": {
+        "properties": {
+          "endX": {
+            "type": "integer"
+          },
+          "endY": {
+            "type": "integer"
+          },
+          "startX": {
+            "type": "integer"
+          },
+          "startY": {
+            "type": "integer"
+          },
+          "steps": {
+            "default": 20,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "startX",
+          "startY",
+          "endX",
+          "endY"
+        ],
+        "type": "object"
+      },
+      "name": "ios_swipe"
+    },
+    "ios_swipe_direction": {
+      "description": "Swipe in a direction on the iOS simulator screen.\nThe iOS automation server must be running first (use ios_start_automation_server).\n\nSIMPLER than 'ios_swipe' - no need to calculate coordinates!\n\nPARAMETERS:\n- direction (required): \"up\", \"down\", \"left\", \"right\"\n- distance (optional): \"short\" (20%), \"medium\" (40%, default), \"long\" (60%)\n- speed (optional): \"slow\", \"normal\" (default), \"fast\"\n\nDIRECTION BEHAVIOR:\n- \"up\"    → Finger moves up, content scrolls DOWN\n- \"down\"  → Finger moves down, content scrolls UP\n- \"left\"  → Finger moves left (next item)\n- \"right\" → Finger moves right (previous item)",
+      "inputSchema": {
+        "properties": {
+          "direction": {
+            "enum": [
+              "up",
+              "down",
+              "left",
+              "right"
+            ],
+            "type": "string"
+          },
+          "distance": {
+            "default": "medium",
+            "enum": [
+              "short",
+              "medium",
+              "long"
+            ],
+            "type": "string"
+          },
+          "speed": {
+            "default": "normal",
+            "enum": [
+              "slow",
+              "normal",
+              "fast"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "direction"
+        ],
+        "type": "object"
+      },
+      "name": "ios_swipe_direction"
+    },
+    "ios_swipe_on_element": {
+      "description": "Swipe within a matching iOS element. Requires at least one selector. bundleId scopes the app and is not a selector; defaults to Springboard. resourceId is the accessibility identifier, className the element type, and contentDescription the accessibility label. The automation server must be running.",
+      "inputSchema": {
+        "properties": {
+          "bundleId": {
+            "type": "string"
+          },
+          "className": {
+            "type": "string"
+          },
+          "contentDescription": {
+            "type": "string"
+          },
+          "direction": {
+            "enum": [
+              "up",
+              "down",
+              "left",
+              "right"
+            ],
+            "type": "string"
+          },
+          "resourceId": {
+            "type": "string"
+          },
+          "speed": {
+            "default": "normal",
+            "enum": [
+              "slow",
+              "normal",
+              "fast"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "textContains": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "direction"
+        ],
+        "type": "object"
+      },
+      "name": "ios_swipe_on_element"
+    },
+    "ios_tap_by_coordinates": {
+      "description": "Tap on the iOS simulator screen at the specified (x, y) coordinates.\nThe iOS automation server must be running first (use ios_start_automation_server).\n\nWORKFLOW: First call 'ios_get_interactive_elements' to locate the target element.\nUse the centerX, centerY values from the returned elements.",
+      "inputSchema": {
+        "properties": {
+          "x": {
+            "type": "integer"
+          },
+          "y": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "type": "object"
+      },
+      "name": "ios_tap_by_coordinates"
+    },
+    "ios_tap_on_element": {
+      "description": "Waits until a matching iOS element is actionable, then taps it. Requires a selector; bundleId scopes the app and is not a selector. timeoutMs defaults to 10000ms and has a 30000ms maximum. Does not auto-scroll.",
+      "inputSchema": {
+        "properties": {
+          "bundleId": {
+            "type": "string"
+          },
+          "className": {
+            "type": "string"
+          },
+          "contentDescription": {
+            "type": "string"
+          },
+          "resourceId": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "textContains": {
+            "type": "string"
+          },
+          "timeoutMs": {
+            "default": 10000,
+            "maximum": 30000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "ios_tap_on_element"
+    },
+    "ios_wait_for_element": {
+      "description": "Waits for a UI element to appear on the current iOS simulator screen, polling every\n500ms until it is found or the timeout elapses.\nThe iOS automation server must be running first (use ios_start_automation_server).\n\nPREFER THIS over calling 'ios_find_element' in a loop after taps or navigation —\none call absorbs the whole wait.\n\nProvide at least ONE selector (same as ios_find_element):\n- text, textContains, resourceId, className, contentDescription\n\nOPTIONAL PARAMETERS:\n- bundleId: Bundle ID of the app to search in. ALWAYS provide it when waiting in an app.\n- timeoutMs: Max wait in milliseconds (default 10000,\n  max 30000)\n\nRETURNS: The element info (same shape as ios_find_element) as soon as it appears.\nFails with a timeout error naming the selectors if it never appears.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "ios_wait_for_element"
+    },
+    "ios_wait_until_gone": {
+      "description": "Waits for a UI element to disappear from the current iOS simulator screen, polling every\n500ms until it is gone or the timeout elapses.\nThe iOS automation server must be running first (use ios_start_automation_server).\n\nUSE CASES: loading spinners, sheets being dismissed, splash screens.\n\nProvide at least ONE selector (same as ios_find_element):\n- text, textContains, resourceId, className, contentDescription\n\nOPTIONAL PARAMETERS:\n- bundleId: Bundle ID of the app to search in. ALWAYS provide it when waiting in an app.\n- timeoutMs: Max wait in milliseconds (default 10000,\n  max 30000)\n\nFails with a timeout error if the element is still present at the deadline.\nA server failure is reported as an error, never as \"gone\".",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "ios_wait_until_gone"
+    },
+    "launch_app_android": {
+      "description": "Launches an Android application on the connected device. Requires 'packageName' parameter (e.g., com.example.app). Uses monkey command to launch the app's main activity.",
+      "inputSchema": {
+        "properties": {},
+        "required": [
+          "packageName"
+        ],
+        "type": "object"
+      },
+      "name": "launch_app_android"
+    },
+    "list_apps_android": {
+      "description": "Returns a complete list of all applications installed on the Android device. Returns package names (e.g., com.example.app) for all installed apps.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_apps_android"
+    },
+    "start_automation_server": {
+      "description": "Starts the automation server on the connected Android device. The APKs must be installed first using install_automation_server. Sets up port forwarding and starts the instrumentation server.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "start_automation_server"
+    },
+    "stop_automation_server": {
+      "description": "Stops the automation server on the connected Android device.\nForce-stops the instrumentation and server app processes and removes\nthe ADB port forwarding for tcp:9008.\n\nIdempotent: succeeds with an informational message when the server\nis not running. Use 'start_automation_server' to start it again later.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "stop_automation_server"
+    },
+    "tap_on_element": {
+      "description": "Waits until a matching Android element is actionable, then taps it. Requires a selector; timeoutMs defaults to 10000ms and has a 30000ms maximum. Does not auto-scroll.",
+      "inputSchema": {
+        "properties": {
+          "className": {
+            "type": "string"
+          },
+          "contentDescription": {
+            "type": "string"
+          },
+          "resourceId": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "textContains": {
+            "type": "string"
+          },
+          "timeoutMs": {
+            "default": 10000,
+            "maximum": 30000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "tap_on_element"
+    },
+    "wait_for_element": {
+      "description": "Waits for a UI element to appear on the current screen, polling every\n500ms until it is found or the timeout elapses.\nThe automation server must be running first (use start_automation_server).\n\nPREFER THIS over calling 'find_element' in a loop after taps or navigation —\none call absorbs the whole wait.\n\nProvide at least ONE selector (same as find_element):\n- text, textContains, resourceId, className, contentDescription\n\nOPTIONAL PARAMETERS:\n- timeoutMs: Max wait in milliseconds (default 10000,\n  max 30000)\n\nRETURNS: The element info (same shape as find_element) as soon as it appears.\nFails with a timeout error naming the selectors if it never appears.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "wait_for_element"
+    },
+    "wait_until_gone": {
+      "description": "Waits for a UI element to disappear from the current screen, polling every\n500ms until it is gone or the timeout elapses.\nThe automation server must be running first (use start_automation_server).\n\nUSE CASES: loading spinners, dialogs being dismissed, splash screens.\n\nProvide at least ONE selector (same as find_element):\n- text, textContains, resourceId, className, contentDescription\n\nOPTIONAL PARAMETERS:\n- timeoutMs: Max wait in milliseconds (default 10000,\n  max 30000)\n\nFails with a timeout error if the element is still present at the deadline.\nA server failure is reported as an error, never as \"gone\".",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "wait_until_gone"
+    }
+  }
+}

@@ -24,9 +24,9 @@ failures retain mapped exit codes. Never replay an action on formatting failure.
 
 Use a focused `PreparedActionCommand` to own the JSON flag and standalone output
 formatting, with an identity-by-default output hook on `PreparedCommand`.
-Keep validation and execution in existing adapters and registrar operations.
+Keep validation and execution in existing adapters and shared operations.
 Reuse `automationResult` and field validators. Default output stays unchanged.
-Element taps request the existing raw registrar result for JSON or flow execution;
+Element taps request the existing raw operation result for JSON or flow execution;
 ordinary standalone taps keep their existing prose.
 
 Flow preparation and execution keep raw responses and existing failure semantics.
@@ -35,7 +35,7 @@ methods are unchanged, so no native bundle update is required for this feature.
 
 ## Verification
 
-Use plain TDD with existing Kotlin/JUnit CLI and mock HTTP fixtures. Parameterized
+Use plain TDD with existing Rust CLI and mock HTTP fixtures. Parameterized
 tests cover every supported action/platform pair, success, returned failure, RPC
 errors, malformed results, additive fields, help, default compatibility, platform
 rejection and validation before lazy component creation. Verify flow rejection of
@@ -47,6 +47,6 @@ must bind an owned mock server before starting a command. An occupied native por
 skips that platform's executable case without contacting the existing service.
 Apply the same isolation to the existing flow failure E2E before the full gate.
 
-Run `:app:test`, `:app:e2eTest`, `build` and `git diff --check`. Update CLI and
+Run the [repository checks](../../../AGENTS.md#verification). Update CLI and
 interaction contracts, JSON reference, README, CLAUDE and self-contained agent
 guidance. No latency or measured token-saving claim follows from this change.

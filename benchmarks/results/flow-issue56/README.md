@@ -62,9 +62,13 @@ This is one local simulator and one short sequence. It measures the observed
 benefit here, not a general speedup claim for Android, physical devices or other
 workloads. Native interaction time remains a large part of the total.
 
-## Reproduce
+## Run the workload on the current host
 
-Build the JAR and fixture using the [benchmark setup](../../README.md), choose a
+The archived measurements above describe the JVM host. The current harness
+launches the Rust executable in standalone mode for each process. Keep new
+measurements separate from the archived run.
+
+Build the Rust executable and fixture using the [benchmark setup](../../README.md), choose a
 compatible iOS simulator, and install the fixture there. Start the native server
 on that same simulator, for example from the repository root:
 

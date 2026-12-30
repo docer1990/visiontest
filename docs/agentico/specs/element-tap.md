@@ -11,7 +11,7 @@ without first converting an inspection result into screen coordinates.
 
 MCP MUST expose `tap_on_element` on Android and `ios_tap_on_element` on iOS.
 The CLI MUST expose `tap_on_element -p android|ios` and delegate to the same
-platform registrar operations.
+platform operations.
 
 ### Requirement: Element selection and app scope are explicit
 
@@ -88,8 +88,8 @@ The standalone CLI MUST accept opt-in `--json` with the shared action-result
 contract in [CLI](cli.md). Default element-tap text and MCP behavior remain
 unchanged. A flow step MUST continue to reject its own `--json` option.
 
-- Kotlin client, registrar, and CLI tests cover selector mapping, app scope,
+- Rust wire, operation and CLI tests cover selector mapping, app scope,
   timeouts, validation, and public registration.
 - Android and iOS native tests cover implicit waiting, actionability, direct
   interaction, and no-tap failure paths.
-- `McpStdioE2ETest` verifies the Android and iOS MCP tool names.
+- `client/smoke.py` verifies the Android and iOS MCP tool names.

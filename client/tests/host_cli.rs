@@ -804,3 +804,80 @@ fn management_mutations_obey_the_platform_fence() {
         assert!(!parse(&[name, "-p", "android"]).unwrap().is_action());
     }
 }
+
+#[test]
+fn action_output_preserves_results_and_errors_for_every_supported_platform() {
+    use serde_json::{Value, json};
+    use visiontest::host_cli::parse_flow_step;
+    use visiontest::read_operations::Platform;
+
+    for (action, only) in [
+        ("tap_by_coordinates 1 2", None),
+        ("tap_on_element --text Login", None),
+        ("input_text hello", None),
+        ("long_press --x 1 --y 2", None),
+        ("double_tap --text Login", None),
+        ("swipe_direction left", None),
+        ("swipe 1 2 3 4", None),
+        ("swipe_on_element left --text Carousel", None),
+        ("press_home", None),
+        ("press_back", Some("android")),
+        ("press_key enter", Some("android")),
+        ("clear_text", Some("android")),
+        ("dismiss_keyboard", Some("ios")),
+        ("handle_alert accept", Some("ios")),
+    ] {
+        let step: Vec<String> = action.split_whitespace().map(String::from).collect();
+        for (name, platform) in [("android", Platform::Android), ("ios", Platform::Ios)] {
+            let mut args = step.clone();
+            args.extend(["-p", name, "--json"].map(String::from));
+            if only.is_some_and(|supported| supported != name) {
+                assert_eq!(parse_command(&args).unwrap_err().code, 5, "{args:?}");
+                continue;
+            }
+
+            let mut options = step[1..].to_vec();
+            options.push("--json".into());
+            let failure = parse_flow_step(&step[0], &options, platform).unwrap_err();
+            assert_eq!(failure.code, 2, "{args:?}");
+            assert!(failure.message.contains("--json"), "{args:?}");
+
+            let render_result = |body: Value| {
+                let mut reply = body;
+                reply["jsonrpc"] = json!("2.0");
+                reply["id"] = json!(1);
+                parse_command(&args)
+                    .unwrap()
+                    .render(&serde_json::to_vec(&reply)?, std::path::Path::new("."))
+            };
+            for body in [
+                json!({"result":{"success":true,"extra":{"values":[null, 3]}}}),
+                json!({"result":{"success":false,"error":"blocked"}}),
+                json!({"error":{"code":-32601,"message":"Unknown method","data":{"detail":null},"extra":true}}),
+            ] {
+                let output = render_result(body.clone()).unwrap();
+                let actual: Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(&actual, body.get("result").unwrap_or(&body), "{args:?}");
+            }
+            for invalid in [
+                json!({"result":{}}),
+                json!({"result":{"success":"true"}}),
+                json!({"result":{"success":false,"error":null}}),
+                json!({"result":{"success":true},"error":{"code":-1,"message":"bad"}}),
+                json!({"error":{"code":"-1","message":"bad"}}),
+            ] {
+                assert!(
+                    render_result(invalid.clone()).is_err(),
+                    "{args:?} {invalid}"
+                );
+            }
+            args.pop();
+            let raw = br#"{"jsonrpc":"2.0", "id":1, "result":{"success":true}}"#;
+            let response = parse_command(&args)
+                .unwrap()
+                .render(raw, std::path::Path::new("."))
+                .unwrap();
+            assert_eq!(response.as_bytes(), raw, "{args:?}");
+        }
+    }
+}

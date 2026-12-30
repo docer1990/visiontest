@@ -17,20 +17,20 @@ TD-003 defines shared operation dispatch, TD-005 defines screenshot persistence,
 ## Parity matrix
 
 The [installed CLI contract](native-cli.md) maps each command to its platforms,
-options, presentation formats and [MCP tools](native-cli.md#cli-and-mcp-operation-inventory). The [MCP stdio fixture](../../../app/src/test/kotlin/dev/visiontest/McpStdioE2ETest.kt)
+options, presentation formats and [MCP tools](native-cli.md#cli-and-mcp-operation-inventory). The [CLI and MCP inventory](../../../client/fixtures/host-contract.json)
 defines the shipped tool set. The checks below are acceptance criteria for the port. Record actual runs and host coverage separately.
 
 | Surface | Installed Rust host | Verification required |
 | --- | --- | --- |
 | `get_device_info` | Android and iOS, raw text and structured JSON, daemon and standalone | Wire fixtures and real-target JSON comparison |
 | `screenshot` | Android and iOS, default or explicit host output path, daemon and standalone | Wire fixtures, atomic writes, real-target PNG |
-| `android_get_device_info`, `ios_get_device_info`, `android_screenshot`, `ios_screenshot` | MCP stdio with Kotlin tool schemas and cancellation | Real-target stdio, wire fixtures, and request cancellation tests |
+| `android_get_device_info`, `ios_get_device_info`, `android_screenshot`, `ios_screenshot` | MCP stdio with pinned tool schemas and cancellation | Real-target stdio, wire fixtures, and request cancellation tests |
 | `get_ui_hierarchy`, `ios_get_ui_hierarchy` | CLI daemon and standalone on Android and iOS, plus both MCP tools. Uses the native server response as text. The CLI accepts `--bundle-id` on iOS, and the iOS MCP tool accepts `bundleId`. | Java-free wire smoke covers all entry points, app scoping, and validation before dispatch |
 | `find_element`, `ios_find_element` | Android and iOS, daemon and standalone CLI text and JSON, MCP raw response | Wire fixtures verify selector forwarding, iOS scope, returned RPC errors and validation before dispatch |
 | `get_interactive_elements`, `ios_get_interactive_elements` | Both CLI modes and MCP on both platforms, full inspection and compact-v1 | Wire fixtures verify disabled elements, type and region filters, bounds and duplicate counts before filtering |
 | `wait_for_element`, `ios_wait_for_element`, `wait_until_gone`, `ios_wait_until_gone` | Both CLI modes use `--gone` for disappearance. MCP exposes separate tools on both platforms. | Wire fixtures verify one health check per wait, polling transitions, timeouts, protocol failures and MCP cancellation |
 | `daemon start`, `daemon status`, `daemon stop` | Shared local protocol and POSIX lease | Registry, queue, disconnect and control tests |
-| `init` | Offline embedded skill for Claude, OpenCode, and Codex | Kotlin CLI and generated file comparison |
+| `init` | Offline embedded skill for Claude, OpenCode, and Codex | Offline generation and exact file comparison for each agent |
 | `tap_by_coordinates`, `swipe`, `swipe_direction`, `press_home` | Android and iOS, CLI text and JSON, MCP, and flows | Wire fixtures verify arguments, structured output, and a single dispatch |
 | `press_back`, `clear_text`, `press_key` | Android, CLI text and JSON, MCP, and flows | Wire fixtures verify platform rejection, key validation, and returned failures |
 | `dismiss_keyboard`, `handle_alert` | iOS, CLI text and JSON, MCP, and flows | Wire fixtures verify app scoping and alert parameters |
@@ -171,7 +171,7 @@ defines the shipped tool set. The checks below are acceptance criteria for the p
 ## Element inspection and waits (issue #92, step 1)
 
 Use the shared Rust operation path (TD-003) for daemon CLI, standalone CLI
-and MCP. Follow [the CLI inventory](native-cli.md) and Kotlin tool descriptions
+and MCP. Follow [the CLI inventory](native-cli.md) and pinned tool descriptions
 and schemas for both platforms. Validate selectors, app scope, wait budgets and
 inspection filters before device access. An iOS bundle ID alone selects no element.
 Keep mobile RPCs unchanged. Flows reuse the wait operation and interactive element projections.
@@ -192,7 +192,8 @@ Keep mobile RPCs unchanged. Flows reuse the wait operation and interactive eleme
   Transport and protocol errors never confirm disappearance.
 
 Use Rust TDD and Java-free loopback smoke tests on both platforms. Compare
-requests, CLI output, invalid arguments, MCP schemas and results against Kotlin.
+requests, CLI output, invalid arguments, MCP schemas and results against the
+[compatibility fixtures](../../host-test-coverage.md).
 
 ## Element actions (issue #92, step 2)
 
@@ -208,7 +209,7 @@ and [action output](2026-10-22-action-json-design.md). No mobile RPC changes.
   and the distinction between text to enter and text used as a selector.
 - Honor the native timeout and transport grace within the caller's deadline.
   Keep queue time separate from MCP execution time. Shorter flow limits win.
-- Preserve Kotlin tap presentation separately from structured and flow results.
+- Preserve legacy tap presentation separately from structured and flow results.
   Verify all five commands and ten MCP tools with Rust tests and Java-free
   Android and iOS wire fixtures, including failure and cancellation paths.
 
@@ -296,8 +297,11 @@ Ship one executable per supported host under [TD-022](../../decisions/TD-022-shi
 Use the same runtime for the CLI, daemon, MCP, standalone, tracing, argument
 files and offline skill generation. The executable embeds the project skill
 and version. No opt-in, JAR, Java runtime or Java fallback is required.
-Keep the Kotlin implementation for compatibility tests and the Android Gradle
-build for the prebuilt APKs.
+Build and test the Rust executable from a clean checkout without a JDK,
+Gradle or Kotlin host source. Android APKs retain their Gradle build.
+Use the [checksum-pinned legacy daemon](../../legacy-daemon.md) only for the
+isolated upgrade test. Test the installed host on macOS and Linux, each on
+arm64 and x86_64. The fixture must stay out of release packages.
 
 Follow [installation and recovery](../../installation.md) and the
 [release checks](../../release.md). Verify the selected binary, APK pair and

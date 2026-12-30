@@ -136,8 +136,8 @@ cancellation may leave a native action's outcome uncertain.
 ## Verification
 
 Run the [Rust and compatibility checks](../../../AGENTS.md#verification).
-`client/smoke.py BINARY` checks the native CLI and isolated daemon. Adding a
-Kotlin reference JAR exercises upgrade with a live daemon.
+`client/smoke.py BINARY` checks the native CLI and isolated daemon. The separate
+[legacy upgrade test](../../legacy-daemon.md) checks a running Kotlin daemon.
 `client/rust-host-smoke.py BINARY` exercises both CLI modes and MCP against
 controlled Android and iOS wire fixtures. `client/installer-smoke.py` checks
 staged releases on each supported host. Device acceptance still requires
@@ -146,3 +146,23 @@ Android and iOS targets.
 An interruption requests cancellation. If blocked terminal output prevents
 normal cancellation, the client exits and closes its socket after a two-second
 grace period. Disconnect does not confirm that an in-flight native action stopped.
+
+### Compatibility after #111
+
+The [coverage map](../../host-test-coverage.md) replaces the Kotlin host checks
+named in #100, #102, #105 and #109. Keep their compatibility requirements when
+extending the host.
+
+- For #100 and #105, test both CLI modes and MCP discovery and dispatch.
+  Check command names and tool schemas against
+  [the inventory](../../../client/fixtures/host-contract.json).
+- For #102, assert request and connection counts in Rust wire tests, including
+  waits and flows. Exercise cancellation and uncertain dispatch in process tests.
+- For #105 and #109, test new and older endpoint responses in Rust wire and
+  process fixtures, including missing identity fields and target changes.
+  Retain Android instrumentation and Swift server tests and document support
+  for previously installed bundles. Verify that a stale target receives no
+  mutation.
+
+The pinned Kotlin daemon tests only cross-version lifecycle and upgrade behavior.
+These checks do not change the current target selection or mobile RPCs.

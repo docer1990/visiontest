@@ -102,7 +102,7 @@ def record_command(argv, encoding):
 
 
 def commands_for(steps, compact):
-    base = ["java", "-jar", str(ROOT / "app/build/libs/visiontest.jar")]
+    base = [str(ROOT / "build/visiontest"), "--standalone"]
     scope = ["-p", "ios", "--bundle-id", BUNDLE, "--json"]
     options = ["--compact"] if compact else []
     return [
@@ -154,12 +154,12 @@ def main():
         "samples": [],
         "methodology": (
             "One sample per case/mode; setup outside timing; warm native server, "
-            "fresh JVM per invocation; no latency inference; full then compact order; "
+            "fresh standalone host per invocation; no latency inference; full then compact order; "
             "all attempted samples retained."
         ),
     }
     artifacts = {
-        "jar": "app/build/libs/visiontest.jar",
+        "binary": "build/visiontest",
         "fixture": (
             "benchmarks/fixtures/ios/.derivedData/Build/Products/"
             "Debug-iphonesimulator/BenchmarkFixture.app/BenchmarkFixture"

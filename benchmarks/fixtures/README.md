@@ -19,7 +19,8 @@ xcodebuild build -project benchmarks/fixtures/ios/BenchmarkFixture.xcodeproj \
 
 The manifests pin the fixture artifact and identity. Copy the platform manifest
 to a private file, replace `target` with the one isolated device serial or
-simulator UDID, then build the VisionTest JAR (`./gradlew :app:shadowJar`).
+simulator UDID, then build the Rust host with
+`client/build-client.sh build/visiontest`.
 The runner refuses to proceed unless that is the only active Android device or
 booted iOS simulator, installs the dedicated fixture, and verifies its package
 identity before terminating or launching it. Android force-stop and fixture

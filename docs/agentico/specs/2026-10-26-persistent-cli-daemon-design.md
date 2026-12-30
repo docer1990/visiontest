@@ -7,7 +7,7 @@ TD-020 records the architecture. This delivery preserves the shared operations
 from TD-003 and the flow engine from TD-016. It changes host process lifetime,
 not native RPC methods, UI observation freshness or MCP execution.
 
-This document records the Kotlin reference implementation. The
+This document records the retired Kotlin implementation. The
 [installed Rust host](2026-12-10-rust-host-runtime-design.md) retains the
 protocol and lifecycle, with [native CLI routing](native-cli.md), local
 validation, executable-based build identity and no JVM dependency. Its idle
@@ -179,6 +179,6 @@ failures/timeouts/uncertain results, median/p95, idle RSS and repeated-request R
 Android and iOS fixture measurements are required evidence; missing device access
 must be reported as an outstanding acceptance item rather than fabricated results.
 
-Run `./gradlew :app:test`, `./gradlew :app:e2eTest`, `./gradlew build`, the affected
-Python harness tests and `git diff --check`. Update the CLI/lifecycle contracts,
+Run the [repository checks](../../../AGENTS.md#verification) and affected
+Python harness tests. Update the CLI/lifecycle contracts,
 README, contributor guidance and the self-contained distributable skill.

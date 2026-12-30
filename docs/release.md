@@ -15,7 +15,6 @@ Prepare a release from the repository root on the commit intended for publicatio
 2. Choose `X.Y.Z` and update the version declarations to that value:
 
    - Package `version` in `client/Cargo.toml` for local CLI and MCP builds. Refresh the package version in `client/Cargo.lock` as well.
-   - `version` in `app/build.gradle.kts` for the Kotlin reference host
    - `versionName` in `automation-server/build.gradle.kts`
 
    Increment Android `versionCode` so existing installations can upgrade.
@@ -31,7 +30,7 @@ Prepare a release from the repository root on the commit intended for publicatio
 
 Run the [repository gate](../AGENTS.md#verification), then
 [build and smoke-test the native CLI](../CONTRIBUTING.md#build-and-smoke-test-the-cli)
-without Java. The live Kotlin daemon upgrade check uses the reference JAR
+without Java. Run the [pinned Kotlin daemon upgrade check](legacy-daemon.md)
 separately. The release workflow also runs the iOS tests and automation-server
 smoke check on macOS. With the server running, the Rust host reads device
 information, captures a screenshot, waits for a fixture control and records
@@ -68,7 +67,7 @@ gh run view RUN_ID
 ```
 
 A branch dispatch uses `v0.0.0-ci`. Check the tested commit and each matrix
-result. The `legacy-daemon` artifact is only for CI compatibility checks.
+result. The legacy daemon fixture is only for upgrade checks.
 Only a tag push can run the publish job.
 
 ## Publish
@@ -99,7 +98,7 @@ matching `.sha256` file.
 
 The package job stages both Android APKs and the iOS archive. Each native job
 builds the Rust executable with `VISIONTEST_VERSION` set to the tag without
-its leading `v`. Keep the reference JAR out of release staging. Require a
+its leading `v`. Keep the legacy JAR out of release staging. Require a
 fresh install and an upgrade on Linux and macOS, each on arm64 and x86_64,
 before publishing.
 
@@ -141,7 +140,7 @@ gh run list --workflow release.yaml
 gh run view RUN_ID --log-failed
 ```
 
-Identify the failing job first: Kotlin tests, native CLI build or smoke test, Android tests, iOS tests or bundle, or release staging. Reproduce the corresponding command locally where the required platform is available. For a transient runner or network failure, retry only the failed jobs:
+Identify the failing job first: legacy upgrade, native CLI build or smoke test, Android tests, iOS tests or bundle, or release staging. Reproduce the corresponding command locally where the required platform is available. For a transient runner or network failure, retry only the failed jobs:
 
 ```bash
 gh run rerun RUN_ID --failed

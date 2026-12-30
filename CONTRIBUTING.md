@@ -1,16 +1,16 @@
 # Contributing to VisionTest
 
-This guide covers building and changing VisionTest. Start with the [README](README.md) to install a release or test an app. Read [AGENTS.md](AGENTS.md) for repository rules and the [Kotlin guidelines](kotlin-mcp-server.instruction.md) before changing Kotlin CLI or MCP code.
+This guide covers building and changing VisionTest. Start with the [README](README.md) to install a release or test an app. Read [AGENTS.md](AGENTS.md) for repository rules.
 
 ## Build and smoke-test the CLI
 
 From the repository root, use stable Rust with Cargo and Python 3.9+.
 
 ```bash
-client/build-client.sh app/build/libs/visiontest
-app/build/libs/visiontest --version
-python3 client/smoke.py app/build/libs/visiontest
-python3 client/rust-host-smoke.py app/build/libs/visiontest
+client/build-client.sh build/visiontest
+build/visiontest --version
+python3 client/smoke.py build/visiontest
+python3 client/rust-host-smoke.py build/visiontest
 ```
 
 The build uses the version in `client/Cargo.toml`. Set `VISIONTEST_VERSION`
@@ -24,13 +24,11 @@ standalone CLI and MCP stdio against Android and iOS wire fixtures, with local
 stand-ins for ADB, simctl and xcodebuild. Run it separately from `cargo test`
 with local ports 9008 and 9009 free.
 
-Use JDK 17+ for Android APK builds and Kotlin reference checks. To exercise
-the upgrade from a live Kotlin daemon, supply the reference JAR to the first
-smoke test.
+JDK 17+ is needed for Android builds and the [isolated legacy upgrade test](docs/legacy-daemon.md).
+Use the pinned fixture to start the previous Kotlin daemon.
 
 ```bash
-./gradlew :app:shadowJar
-python3 client/smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
+client/test-legacy-upgrade.sh build/visiontest
 ```
 
 The new CLI must refuse device work against that daemon while allowing status
@@ -155,10 +153,10 @@ Put Android Platform Tools on `PATH` and configure the Android SDK for Gradle. B
 
 ```bash
 ./gradlew :automation-server:assembleDebug :automation-server:assembleDebugAndroidTest
-app/build/libs/visiontest install_automation_server -p android
-app/build/libs/visiontest start_automation_server -p android
-app/build/libs/visiontest automation_server_status -p android
-app/build/libs/visiontest get_device_info -p android --json
+build/visiontest install_automation_server -p android
+build/visiontest start_automation_server -p android
+build/visiontest automation_server_status -p android
+build/visiontest get_device_info -p android --json
 ```
 
 The [Android emulator workflow](.github/workflows/android-emulator-smoke.yaml) builds `:android-test-fixture` to exercise a wait and a recorded flow against a synthetic app.
@@ -168,9 +166,9 @@ The [Android emulator workflow](.github/workflows/android-emulator-smoke.yaml) b
 Use full Xcode and a compatible simulator runtime. From the repository root, the CLI can start the automation server from the [Xcode project](ios-automation-server/IOSAutomationServer.xcodeproj).
 
 ```bash
-app/build/libs/visiontest start_automation_server -p ios
-app/build/libs/visiontest automation_server_status -p ios
-app/build/libs/visiontest get_device_info -p ios --json
+build/visiontest start_automation_server -p ios
+build/visiontest automation_server_status -p ios
+build/visiontest get_device_info -p ios --json
 ```
 
 Check server status before running device operations. When finished, use `stop_automation_server -p android` or `-p ios` to stop the platform server. `daemon stop` controls the Rust CLI daemon. Use `--standalone` before a subcommand to run it directly in the calling process.
@@ -188,13 +186,12 @@ cargo test --locked --manifest-path client/Cargo.toml
 Before opening a pull request, run the repository gate:
 
 ```bash
-./gradlew :app:test
-./gradlew :app:e2eTest
+client/test-legacy-upgrade.sh build/visiontest
 ./gradlew build
 git diff --check
 ```
 
-The packaged-JAR E2E suite launches subprocesses and needs no mobile target. When iterating on Android server code, use `./gradlew :automation-server:test`. For native iOS changes, also run:
+See the [host test coverage map](docs/host-test-coverage.md) for the Rust and process tests that preserve compatibility. When iterating on Android server code, use `./gradlew :automation-server:test`. For native iOS changes, also run:
 
 ```bash
 xcodebuild test \
@@ -211,7 +208,6 @@ Keep coverage floors and lint and detekt baselines unchanged.
 | Component | Responsibility |
 | --- | --- |
 | [`client/`](client/) | Installed Rust CLI, Unix socket transport and daemon, MCP stdio, flows, and shared operations |
-| [`app/`](app/) | Kotlin reference host, compatibility tests, and skill source |
 | [`automation-server/`](automation-server/) | Android UIAutomator instrumentation server |
 | [`ios-automation-server/`](ios-automation-server/) | iOS XCUITest server |
 
@@ -219,13 +215,13 @@ The Rust CLI, daemon and MCP server call shared operations in `client/src/host_o
 
 - **CLI or flows.** Register command adapters in `client/src/host_cli.rs`. Prepare flow steps in `client/src/host_flow.rs` before execution. See the [CLI contract](docs/agentico/specs/cli.md) and [flow guide](docs/cli-flow.md).
 - **Daemon.** Keep cwd, environment, stdin, tracing, and output scoped to the request. Use a private `VISIONTEST_DAEMON_DIR` for process tests and stop only processes you started. See the [native CLI contract](docs/agentico/specs/native-cli.md).
-- **Native operations.** Implement the operation in the platform bridge, register its JSON-RPC method, and update the Rust operation and Kotlin reference client. Add native, Rust and Kotlin wire tests. Document installed-bundle compatibility for iOS method changes.
-- **MCP.** Register tools in `client/src/host_mcp.rs` and reuse the CLI operations. Update `McpStdioE2ETest.EXPECTED_TOOLS` when the tool set changes. See the [README](README.md) for client configuration.
-- **Public behavior.** Update the relevant [behavioral contract](docs/agentico/specs/) and user documentation. Keep the [distributed agent skill](app/src/main/resources/agent-instructions.md) self-contained.
+- **Native operations.** Implement the operation in the platform bridge, register its JSON-RPC method, and update the Rust operation. Add native tests, Rust wire tests and process checks against current and older responses. Document installed-bundle compatibility for iOS method changes.
+- **MCP.** Register tools in `client/src/host_mcp.rs` and reuse the CLI operations. Update [the CLI and MCP inventory](client/fixtures/host-contract.json) and discovery tests when commands or tools change. See the [README](README.md) for client configuration.
+- **Public behavior.** Update the relevant [behavioral contract](docs/agentico/specs/) and user documentation. Keep the [distributed agent skill](client/resources/agent-instructions.md) self-contained.
 
 ## Installer, releases, and benchmarks
 
-- The CLI smoke test exercises the local installer in isolation. For a separate local install, use `bash install.sh --local-client app/build/libs/visiontest`. This installs the Rust executable and skips native server downloads.
+- The CLI smoke test exercises the local installer in isolation. For a separate local install, use `bash install.sh --local-client build/visiontest`. This installs the Rust executable and skips native server downloads.
 - Use the [release guide](docs/release.md) for release checks, publishing, and recovery.
-- Use the [performance guide](docs/performance.md) for tracing and the [daemon benchmark guide](docs/benchmarks/daemon.md) for historical Kotlin daemon measurements on real targets. Keep fixture provenance and failed attempts with any published results.
+- Use the [performance guide](docs/performance.md) for tracing and the [daemon benchmark guide](docs/benchmarks/daemon.md) for measuring the Rust host and interpreting historical Kotlin results. Keep fixture provenance and failed attempts with any published results.
 - Browse [technical decisions](docs/decisions/) for architectural rationale.

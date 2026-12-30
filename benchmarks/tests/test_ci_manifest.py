@@ -40,6 +40,8 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(result['fixtureIdentity'], 'dev.visiontest.benchmark')
             self.assertEqual(result['fixtureRevision'], 'fixture-tree')
             self.assertEqual(result['target'], 'selected')
+            self.assertEqual(result['cliPrefix'], ['build/visiontest', '--standalone'])
+            self.assertEqual(result['mcpPrefix'], ['build/visiontest', 'serve'])
             self.assertTrue(all(case['timeoutMs'] == 20000 for case in result['cases']))
             self.assertEqual(result['processEnvironment']['VISIONTEST_TRACE_PERFORMANCE'], '')
             lookup = next(case for case in result['cases'] if case['id'] == 'lookup')
@@ -65,7 +67,7 @@ class CLITests(unittest.TestCase):
         self.patch(ci_manifest, 'ROOT', self.root)
         self.output = self.root / 'results/manifest.json'
         self.files = [
-            'app/build/libs/visiontest.jar',
+            'build/visiontest',
             'benchmarks/fixtures/android/build/outputs/apk/debug/android-test-fixture-debug.apk',
             'automation-server/build/outputs/apk/debug/automation-server-debug.apk',
             'automation-server/build/outputs/apk/androidTest/debug/automation-server-debug-androidTest.apk',
@@ -97,8 +99,6 @@ class CLITests(unittest.TestCase):
             output = 'actual-head\n'
         elif argv[:2] == ['git', 'rev-parse']:
             output = 'actual-fixture-tree\n'
-        elif argv == ['java', '-version']:
-            return SimpleNamespace(stdout='', stderr='openjdk test-version', returncode=0)
         elif 'getprop' in argv:
             output = 'Android test value\n'
         else:
@@ -118,7 +118,10 @@ class CLITests(unittest.TestCase):
         encoded = json.dumps(result)
         self.assertIn('actual-head', encoded)
         self.assertIn('actual-fixture-tree', encoded)
-        self.assertIn(hashlib.sha256(self.files[0].encode()).hexdigest(), encoded)
+        host = result['environment']['build']['value']['host']
+        self.assertEqual(self.files[0], host['path'])
+        self.assertEqual(hashlib.sha256(self.files[0].encode()).hexdigest(), host['sha256'])
+        self.assertIn('Rust', result['environment']['JVM']['unavailableReason'])
         self.assertNotIn('event-sha', encoded)
         self.assertNotIn('secret', encoded)
         self.assertIn('ubuntu24', encoded)
@@ -203,7 +206,7 @@ class CLITests(unittest.TestCase):
         original = self.command
 
         def command(argv, **kwargs):
-            if argv == ['java', '-version'] or 'getprop' in argv:
+            if 'getprop' in argv:
                 raise self.module.subprocess.CalledProcessError(1, argv)
             return original(argv, **kwargs)
 

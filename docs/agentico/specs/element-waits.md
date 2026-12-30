@@ -47,7 +47,7 @@ Both platforms MUST validate an explicit timeout in the range 1 through 30,000 m
 #### Scenario: Timeout is outside bounds
 
 - **Given** an explicit timeout is zero, negative, or greater than 30,000 ms
-- **When** the registrar validates it
+- **When** the host validates it
 - **Then** it MUST fail as an invalid argument before checking server health or polling `ui.findElement`
 
 ### Requirement: MCP appearance and disappearance have distinct success results
@@ -91,7 +91,7 @@ flow's stricter returned-failure handling or JSON-RPC error handling.
 
 ### Requirement: Server and protocol failures never satisfy a gone wait
 
-Each platform registrar MUST validate arguments before checking server health. Valid waits MUST require a successful health check before polling. During polling, an HTTP failure, transport disconnect, JSON-RPC `error`, malformed JSON, missing object `result`, missing `found`, or non-boolean `found` MUST propagate as an error and MUST NOT be interpreted as absence.
+The host MUST validate arguments before checking server health. Valid waits MUST require a successful health check before polling. During polling, an HTTP failure, transport disconnect, JSON-RPC `error`, malformed JSON, missing object `result`, missing `found`, or non-boolean `found` MUST propagate as an error and MUST NOT be interpreted as absence.
 
 #### Scenario: Server is unavailable initially
 
@@ -123,6 +123,7 @@ MCP MUST expose `wait_for_element` and `wait_until_gone` for Android and `ios_wa
 
 ## Verification
 
-- Production polling and configuration: `app/src/main/kotlin/dev/visiontest/common/JsonRpcHttpClient.kt`, `app/src/main/kotlin/dev/visiontest/config/AutomationConfig.kt`, `app/src/main/kotlin/dev/visiontest/config/IOSAutomationConfig.kt`
-- Production selectors and facades: `app/src/main/kotlin/dev/visiontest/android/AndroidElementSelectors.kt`, `app/src/main/kotlin/dev/visiontest/ios/IOSElementSelectors.kt`, `app/src/main/kotlin/dev/visiontest/tools/AndroidWaitToolRegistrar.kt`, `app/src/main/kotlin/dev/visiontest/tools/IOSWaitToolRegistrar.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/WaitForElementCommand.kt`
-- Executable tests: `app/src/test/kotlin/dev/visiontest/android/AutomationClientWaitTest.kt`, `app/src/test/kotlin/dev/visiontest/tools/AndroidWaitToolRegistrarTest.kt`, `app/src/test/kotlin/dev/visiontest/tools/IOSWaitToolRegistrarTest.kt`, `app/src/test/kotlin/dev/visiontest/cli/CliCommandIntegrationTest.kt`, `app/src/test/kotlin/dev/visiontest/McpStdioE2ETest.kt`
+- Check polling and result handling in `client/src/host_operations.rs` and
+  `client/src/inspection.rs`, with argument tests in `client/tests/host_cli.rs`.
+- Exercise both CLI modes and MCP wait tools against controlled Android and
+  iOS responses with `client/rust-host-smoke.py`.

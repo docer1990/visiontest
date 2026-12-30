@@ -67,7 +67,12 @@ jobs:
           metadata['actionsLogs'] = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
           Path(os.environ['EVIDENCE'], 'setup-environment.json').write_text(json.dumps(metadata, indent=2) + '\n')
           PY
+      - name: Build Rust host
+        run: |
+          rustup toolchain install stable --profile minimal
+          client/build-client.sh build/visiontest 2>&1 | tee "$EVIDENCE/host-build.log"
       - name: Setup JDK 17
+        if: matrix.platform == 'android'
         uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
         with:
           distribution: temurin
@@ -88,7 +93,7 @@ jobs:
         if: matrix.platform == 'android'
         run: |
           set -o pipefail
-          bash ./gradlew :app:shadowJar :automation-server:assembleDebug :automation-server:assembleDebugAndroidTest :android-test-fixture:assembleDebug --no-daemon 2>&1 | tee "$EVIDENCE/build.log"
+          bash ./gradlew :automation-server:assembleDebug :automation-server:assembleDebugAndroidTest :android-test-fixture:assembleDebug --no-daemon 2>&1 | tee "$EVIDENCE/build.log"
       - name: Select Xcode and isolated iPhone 17 before boot
         if: matrix.platform == 'ios'
         run: |
@@ -107,7 +112,6 @@ jobs:
         run: |
           set -o pipefail
           {
-            bash ./gradlew :app:shadowJar --no-daemon
             xcodebuild build-for-testing -project ios-automation-server/IOSAutomationServer.xcodeproj -scheme IOSAutomationServer -destination "platform=iOS Simulator,id=$IOS_TARGET" -derivedDataPath test-output/benchmark-native
             xcodebuild build -project benchmarks/fixtures/ios/BenchmarkFixture.xcodeproj -scheme BenchmarkFixture -destination "platform=iOS Simulator,id=$IOS_TARGET" -derivedDataPath benchmarks/fixtures/ios/.derivedData
           } 2>&1 | tee "$EVIDENCE/build.log"

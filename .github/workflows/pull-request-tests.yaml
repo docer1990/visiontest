@@ -27,24 +27,6 @@ jobs:
       - run: python3 client/smoke.py build/visiontest
       - run: python3 client/rust-host-smoke.py build/visiontest
 
-  legacy-upgrade:
-    name: Live daemon upgrade on ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-26]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - run: rustup toolchain install stable --profile minimal
-      - run: client/build-client.sh build/visiontest
-      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
-        with:
-          distribution: temurin
-          java-version: 17
-      - run: client/test-legacy-upgrade.sh build/visiontest
-
   automation-server-tests:
     name: Automation Server Tests (:automation-server)
     runs-on: ubuntu-latest

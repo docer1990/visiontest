@@ -229,7 +229,11 @@ def check_source_launcher(binary, cwd):
         assert selected(env) == "discovered"
         for key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
             assert selected(env | {key: str(explicit)}) == "configured"
-        assert selected(env | {"PATH": f"{tools}:{explicit}/platform-tools"}) == "configured"
+        assert selected(env | {"ANDROID_HOME": "", "ANDROID_SDK_ROOT": str(explicit)}) == "configured"
+        assert selected(env | {"ANDROID_HOME": str(explicit), "ANDROID_SDK_ROOT": str(home / name)}) == "configured"
+        on_path = env | {"PATH": f"{tools}:{explicit}/platform-tools"}
+        assert selected(on_path) == "configured"
+        assert selected(on_path | {"ANDROID_HOME": "", "ANDROID_SDK_ROOT": ""}) == "configured"
 
 
 def main():

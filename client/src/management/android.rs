@@ -336,20 +336,17 @@ mod tests {
     use super::*;
     use crate::read_operations::Platform;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
 
     fn with_adb(script: &str, test: impl FnOnce(&mut Context<'_>)) {
         let root = std::env::temp_dir().join(format!("visiontest-adb-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
-        let adb = root.join("adb");
-        fs::write(
-            &adb,
-            format!("#!/bin/sh\nshift 4\necho \"$*\" >> calls\n{script}\n"),
-        )
-        .unwrap();
-        fs::set_permissions(adb, fs::Permissions::from_mode(0o700)).unwrap();
+        // A parallel fork can keep a freshly written executable busy on Linux (ETXTBSY).
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/fake-adb.sh");
+        symlink(fixture, root.join("adb")).unwrap();
+        fs::write(root.join("behavior.sh"), script).unwrap();
         let environment = [
             ("PATH".into(), root.display().to_string()),
             (

@@ -112,9 +112,10 @@ pub fn admit_target_for(
 }
 
 pub(crate) fn caller_adb(cwd: &Path, environment: &BTreeMap<String, String>) -> PathBuf {
-    environment
-        .get("ANDROID_HOME")
-        .or_else(|| environment.get("ANDROID_SDK_ROOT"))
+    ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+        .into_iter()
+        .filter_map(|key| environment.get(key))
+        .find(|sdk| !sdk.is_empty())
         .map_or_else(
             || PathBuf::from("adb"),
             |sdk| {

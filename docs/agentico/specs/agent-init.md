@@ -41,36 +41,35 @@ The required `--agent` option MUST split on commas and trim surrounding whitespa
 #### Scenario: Missing option
 
 - **Given** `visiontest init` is invoked without `--agent`
-- **When** Clikt parses the command
+- **When** the CLI parses the command
 - **Then** it SHALL report a missing required option and exit with code 2
 
 ### Requirement: Instructions are embedded for offline use
 
-The build MUST package
-`app/src/main/resources/agent-instructions.md` as a classpath resource with the
-same name. Init MUST load that resource locally and prepend YAML frontmatter
-containing `name: visiontest` and an activation-oriented description, followed
-by a generated-by line that identifies the runtime JAR `Implementation-Version`;
-it MUST NOT fetch instructions from the network. The embedded body MUST be
+The Rust build MUST embed `app/src/main/resources/agent-instructions.md`
+directly into the executable. Init MUST prepend YAML frontmatter containing
+`name: visiontest` and an activation-oriented description, followed by a
+generated-by line identifying the version reported by `visiontest --version`.
+It MUST NOT fetch instructions from the network. The embedded body MUST be
 self-contained and MUST NOT depend on paths in the VisionTest source repository.
 
-#### Scenario: Installed JAR initializes offline
+#### Scenario: Installed executable initializes offline
 
-- **Given** the fat JAR contains `agent-instructions.md` and no network is available
+- **Given** only the Rust executable and a writable project without network access
 - **When** init writes a supported agent skill
-- **Then** the generated file SHALL contain the hardcoded frontmatter followed by the embedded instruction body
+- **Then** the file SHALL contain the frontmatter, generated-by line and embedded instructions
 
 #### Scenario: Generated skill identifies its source version
 
-- **Given** the CLI runs from a packaged JAR with `Implementation-Version` set
+- **Given** the executable reports a version
 - **When** init writes a supported agent skill
 - **Then** the generated file SHALL state that version between its frontmatter and instructions
 
-#### Scenario: Embedded resource is absent
+#### Scenario: Embedded resource is absent at build time
 
-- **Given** the runtime classpath does not contain `agent-instructions.md`
-- **When** init tries to load it
-- **Then** it MUST fail before writing files with a generic failure message and exit code 1
+- **Given** the source tree lacks `agent-instructions.md`
+- **When** the Rust executable is built
+- **Then** the build MUST fail before an incomplete executable can be distributed
 
 ### Requirement: Reinitialization overwrites deterministically
 

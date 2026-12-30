@@ -4,25 +4,26 @@
 
 The command-line interface provides scriptable access to selected VisionTest operations while preserving the no-argument MCP stdio entry point used by agent hosts.
 
-The installed Rust executable and bundled Kotlin JAR use the
-[native CLI contract](native-cli.md) for entry point routing and release pairing.
+The installed Rust executable uses the [native CLI contract](native-cli.md)
+for routing, argument files, MCP tool mapping and daemon compatibility.
 
 ## Requirements
 
 ### Requirement: The entry point routes MCP and CLI modes by the first argument
 
-The JAR MUST start the MCP stdio server when invoked with no arguments or when its first argument is exactly `serve`. Ordinary device invocations MUST use the thin automatic daemon client, which
-MUST NOT construct the CLI tree or load Clikt, Mordant, or device components.
-Authoritative parsing and validation run in the daemon. Root `--standalone` opts
-into execution in the caller JVM. Root help/version and `init` run locally.
-`daemon start`, `daemon status`, and `daemon stop` run locally without a
-platform or native backend. All three commands accept `--json`. The internal
-host sentinel is only recognized as the first argument. Root argument files use the local authoritative parser so their
-contents and nesting are never reinterpreted by the launcher.
+The executable MUST start MCP stdio with no arguments or a literal first
+argument of `serve`. For device commands, the Rust client MUST parse and validate
+arguments before contacting a backend. The daemon MUST validate each request
+before device execution. Root `--standalone` selects execution in the calling
+process. Root help/version, command help and `init` run locally.
+`daemon start`, `daemon status`, and `daemon stop` run without a platform
+or native backend. All three commands accept `--json`. Internal host startup
+requires a direct first argument. Expand argument files locally once before
+dispatch, preserving literal values.
 
 #### Scenario: No arguments
 
-- **Given** the VisionTest JAR is started without arguments
+- **Given** the VisionTest executable is started without arguments
 - **When** the entry point routes the invocation
 - **Then** it SHALL register all MCP tools and connect the server to standard input and standard output
 
@@ -65,9 +66,8 @@ or booted iOS simulator. `available_device` and `automation_server_status` remai
 diagnostic exceptions; iOS stop remains usable without a booted simulator. Android
 stop still needs a selected device. App identifiers MUST be validated before target
 admission or component acquisition. Nondefault ADB routing MUST fail before inventory
-with standalone guidance, including JVM properties supplied by the caller or inherited
-by the daemon. Android
-device discovery MUST refresh at each daemon request boundary so diagnostic results
+with standalone guidance. Android device discovery MUST refresh at each daemon
+request boundary so diagnostic results
 and the first admitted command cannot reuse another request's inventory. A target
 change within a platform and failed transport MUST invalidate retained resources
 after execution settles; alternating platforms with stable targets MUST retain
@@ -87,7 +87,7 @@ Tracing MUST preserve stdout, ordinary stderr diagnostics, exit codes, and norma
 returned operation failures. An unavailable trace file MUST add only the fixed
 stderr diagnostic `VisionTest performance trace is unavailable or incomplete.`.
 Every CLI exit gateway MUST complete its spans and drain tracing for at most
-1,000 ms before calling `exitProcess`, including mapped failures and informational
+1,000 ms before process exit, including mapped failures and informational
 help/version output where the trace option was parsed. Parse failures before trace
 configuration is available MAY produce no trace; this is a measurement gap.
 
@@ -101,11 +101,11 @@ Help/version end it at their informational gateway. See
 the [performance guide](../../performance.md) for CLI/MCP measurement examples.
 Preparation can begin before its correlated invocation and MUST NOT be interpreted
 as parser CPU time. MCP startup components have no individual component spans.
-No native timing metadata is available in this host delivery.
+Native timing metadata is optional.
 
 ### Requirement: The CLI exposes the current command set
 
-The CLI SHALL register these 30 subcommands and argument contracts:
+In addition to daemon control and MCP entry points, the CLI SHALL expose these 30 subcommands and argument contracts:
 
 | Subcommand | Platform contract | Operation-specific inputs |
 |---|---|---|
@@ -144,16 +144,16 @@ The CLI SHALL register these 30 subcommands and argument contracts:
 
 - **Given** the root command is constructed
 - **When** its registered subcommands are inspected
-- **Then** their names MUST equal the table above without duplicate registrations
+- **Then** each name in the table above MUST appear exactly once
 
 ### Requirement: Device commands require an explicit supported platform
 
-Every subcommand except `init` MUST require `--platform` or `-p` with exactly `android` or `ios`; there MUST be no default or platform auto-detection. Root `--help` and `--version` MUST also work without a platform. Commands restricted to one platform MUST parse the other valid platform and reject it before creating device components or contacting a backend, with exit code 5.
+Every device command MUST require `--platform` or `-p` with exactly `android` or `ios`; there MUST be no default or platform auto-detection. Root `--help` and `--version` MUST also work without a platform. Commands restricted to one platform MUST parse the other valid platform and reject it before creating device components or contacting a backend, with exit code 5.
 
 #### Scenario: Platform is missing or invalid
 
 - **Given** a device subcommand has no platform or specifies a value other than `android` or `ios`
-- **When** Clikt parses the invocation
+- **When** the CLI parses the invocation
 - **Then** it SHALL report a usage error and exit with code 2
 
 #### Scenario: Android-only command receives iOS
@@ -192,25 +192,32 @@ The CLI MUST use exit code 0 for a normally returned result, 1 for an unexpected
 
 #### Scenario: Help and version
 
-- **Given** a caller invokes `--help` or `--version`
-- **When** Clikt emits informational output
-- **Then** the entry point SHALL print it to stdout and use the status supplied by Clikt
+- **Given** a caller supplies `-h`, `--help` or `--version` before the command, optionally after `--standalone`
+- **When** preceding trace options have passed validation
+- **Then** the entry point SHALL print root help or version to stdout and exit 0 without reading trailing argument files or dispatching a trailing command
+- **And** a help flag after the command SHALL continue to show that command's help
+
+#### Scenario: Tracing without a command
+
+- **Given** a caller supplies a valid `--trace-performance PATH` without a command
+- **Then** the CLI SHALL print root help and exit 1
+- **And** it SHALL finalize the trace even when stdout fails, with the usual diagnostic if tracing is unavailable
 
 ### Requirement: CLI and MCP facades share device-operation handlers
 
-Each device CLI command MUST delegate to the same registrar's internal suspend operation used by its MCP registration. The CLI MUST adapt typed command arguments and platform-specific names without duplicating ADB, XCUITest, JSON-RPC, polling, screenshot, or stop logic.
+Each device operation exposed through both surfaces MUST use the same Rust handler. The CLI MUST adapt typed command arguments and platform-specific names without duplicating ADB, XCUITest, JSON-RPC, polling, screenshot, or stop logic.
 
 #### Scenario: Cross-facade delegation
 
 - **Given** an operation is available through both CLI and MCP
 - **When** either facade invokes it with equivalent inputs
-- **Then** both paths SHALL call the same registrar operation and preserve its returned text or thrown failure semantics
+- **Then** both paths SHALL call the same shared operation and preserve its returned text or thrown failure semantics
 
 #### Scenario: Wait command adapts two MCP operations
 
 - **Given** the CLI `wait_for_element` command is called with or without `--gone`
 - **When** it dispatches by platform
-- **Then** it SHALL invoke the platform wait registrar's appearance or disappearance handler corresponding to `wait_for_element`/`wait_until_gone` on Android or `ios_wait_for_element`/`ios_wait_until_gone` on iOS
+- **Then** it SHALL invoke the platform's appearance or disappearance handler corresponding to `wait_for_element`/`wait_until_gone` on Android or `ios_wait_for_element`/`ios_wait_until_gone` on iOS
 
 ### Requirement: New selector commands validate before contacting the backend
 
@@ -259,7 +266,7 @@ gesture behavior, keyboard operations, alert ordering, and native compatibility.
 
 ### Requirement: Element taps retain default text output
 
-`tap_on_element` MUST accept `--json` and return its existing raw registrar
+`tap_on_element` MUST accept `--json` and return its existing raw
 operation result through the action JSON formatter. Without `--json`, it SHALL
 preserve the normal text result and mapped failure behavior.
 
@@ -279,7 +286,7 @@ returned RPC error SHALL emit a complete top-level `error` object with integer
 Normally returned `success:false` and valid RPC errors SHALL exit 0. Invalid
 responses SHALL exit 1 with diagnostics on stderr and no stdout. Thrown errors
 SHALL retain their mapped codes and stderr behavior. Default output, MCP results,
-registrar execution and flow step results SHALL remain unchanged. `flow` SHALL
+operation execution and flow step results SHALL remain unchanged. `flow` SHALL
 continue to reject a step-level `--json` before device access.
 
 ### Requirement: Standalone waits provide symmetric text and structured results
@@ -361,7 +368,7 @@ Schema validation and RPC error handling MUST remain shared by the adapters.
 `flow` MUST require one platform and exactly one of repeated `--step`, `--file`,
 or `--stdin`. The command MUST parse and validate the complete sequence before
 creating device components. It MUST use the existing command arguments and
-registrar operations with one shared component holder. Supported commands,
+shared operations with one request context. Supported commands,
 quoting, comments, deadlines and observation options are specified in
 [the flow contract](2026-10-19-flow-design.md) and
 [the user guide](../../cli-flow.md).
@@ -450,12 +457,13 @@ shared results and transport deadlines on both platforms.
 
 ## Existing command verification
 
-- Production routing and command registration: `app/src/main/kotlin/dev/visiontest/Main.kt`, `app/src/main/kotlin/dev/visiontest/cli/VisionTestCli.kt`, `app/src/main/kotlin/dev/visiontest/cli/PlatformOption.kt`
-- Production result and dependency wiring: `app/src/main/kotlin/dev/visiontest/cli/CliErrorHandler.kt`, `app/src/main/kotlin/dev/visiontest/cli/CliExit.kt`, `app/src/main/kotlin/dev/visiontest/cli/ComponentHolder.kt`
-- Production command adapters: `app/src/main/kotlin/dev/visiontest/cli/commands/InstallAutomationServerCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/StartAutomationServerCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/StopAutomationServerCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/AutomationServerStatusCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/GetInteractiveElementsCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/GetUiHierarchyCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/GetDeviceInfoCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/ScreenshotCommand.kt`
-- Production command adapters continued: `app/src/main/kotlin/dev/visiontest/cli/commands/WaitForElementCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/TapByCoordinatesCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/InputTextCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/SwipeDirectionCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/PressBackCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/PressHomeCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/LaunchAppCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/InitCommand.kt`
-- P3 adapters and JSON output: `app/src/main/kotlin/dev/visiontest/cli/commands/FindElementCommand.kt`, `SwipeCommand.kt`, `SwipeOnElementCommand.kt`, `ListAppsCommand.kt`, `InfoAppCommand.kt`, `AvailableDeviceCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/InspectionOutput.kt`
-- Executable tests: `app/src/test/kotlin/dev/visiontest/MainDispatchTest.kt`, `app/src/test/kotlin/dev/visiontest/cli/VisionTestCliTest.kt`, `app/src/test/kotlin/dev/visiontest/cli/CliErrorHandlerTest.kt`, `app/src/test/kotlin/dev/visiontest/cli/CliCommandIntegrationTest.kt`, `app/src/test/kotlin/dev/visiontest/McpStdioE2ETest.kt`
+- The installed host routes commands in `client/src/main.rs`, parses them in
+  `client/src/host_cli.rs` and dispatches operations through `client/src/host_operations.rs`.
+- Check [entry point and device command parity](native-cli.md) with the Rust
+  tests under `client/tests/` and both [smoke tests](../../../AGENTS.md#verification).
+- The Kotlin reference suite under `app/src/test/kotlin/dev/visiontest/` includes
+  `MainDispatchTest`, `VisionTestCliTest`, `CliErrorHandlerTest`,
+  `CliCommandIntegrationTest` and `McpStdioE2ETest`.
 
 ## Compact interactive inspection
 
@@ -487,19 +495,12 @@ schema and examples in [CLI JSON](../../cli-json.md#compact-interactive-elements
 
 ### Requirement: Default logging is concise and preserves diagnostics
 
-The packaged SLF4J logger SHALL suppress INFO and DEBUG messages by default,
-retain WARN and ERROR on stderr, and use severity, short logger name and message
-without thread or timestamp prefixes. Logging MUST NOT contaminate structured
-stdout or MCP protocol output. Explicit SLF4J system properties MAY override
-these defaults for diagnosis. `VISION_TEST_LOG_LEVEL` controls handled-error
-detail, not the SLF4J threshold.
+The installed Rust host MUST send diagnostics to stderr and keep routine
+logging out of CLI stdout and MCP protocol output. The Kotlin reference
+implementation retains its SLF4J defaults and logger tests.
 
-#### Scenario: Packaged logging defaults
+#### Scenario: Structured output with diagnostics
 
-- **Given** the packaged JAR with no logging overrides
-- **When** an operation logs routine INFO, warning and error messages
-- **Then** only the warning and error SHALL reach stderr and stdout SHALL retain
-  only the operation result
-
-Verification: `LoggingE2ETest` exercises the logger from the assembled JAR in a
-fresh JVM, independently of the test runner's logging configuration.
+- **Given** a command with structured output and a warning
+- **When** the command completes
+- **Then** the warning SHALL reach stderr and stdout SHALL contain only the operation result

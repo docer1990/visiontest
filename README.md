@@ -53,7 +53,7 @@ for users who prefer a connected tool interface.
 
 ## Requirements
 
-- JDK 17 or newer, on macOS or Linux (arm64 or x86_64).
+- macOS or Linux (arm64 or x86_64). The installed CLI, daemon and MCP server run without Java.
 - Android Platform Tools and an authorized Android device or emulator for Android.
 - macOS, full Xcode and a compatible simulator runtime for iOS. Physical iOS
   devices are not supported. Prebuilt iOS test bundles are available on macOS arm64.
@@ -72,11 +72,17 @@ curl -fsSL https://github.com/docer1990/visiontest/releases/latest/download/inst
 ```
 
 The installer verifies downloads and installs the launcher under `~/.local/bin`.
-It installs the native CLI, its matching Kotlin JAR, and the Android APK pair,
-plus the prebuilt iOS bundle on macOS
-arm64. Add `~/.local/bin` to PATH if needed. See the
+It installs the Rust executable and both prebuilt Android APKs, plus the
+prebuilt iOS bundle on macOS arm64. Add `~/.local/bin` to PATH if needed. See the
 [installation guide](docs/installation.md) for platform setup, custom paths and
 the iOS source fallback.
+
+When upgrading from a Kotlin daemon, let any current operation finish. The new
+CLI can check and stop the old daemon with `visiontest daemon status --json`
+and `visiontest daemon stop`. Wait for `{"running":false}` with no PID
+before issuing the next device command. The installer leaves the daemon alone,
+and the CLI refuses to send work to an incompatible build. See
+[upgrade and recovery](docs/installation.md#upgrades-and-recovery).
 
 In the application repository, check the installed version and install the skill
 for the agents you use:
@@ -98,22 +104,20 @@ Ask your agent for a concrete check, for example:
 
 ## Build and test the CLI from source
 
-From the VisionTest repository root, use JDK 17+, stable Rust with Cargo, and
-`unzip` to build the Kotlin JAR and its matching Rust executable.
+From the VisionTest repository root, build the executable with stable Rust and
+Cargo. Use Python 3.9+ for the device-free smoke tests. The second test needs
+free local ports 9008 and 9009.
 
 ```bash
-./gradlew :app:shadowJar
-client/build-client.sh app/build/libs/visiontest.jar app/build/libs/visiontest
+client/build-client.sh app/build/libs/visiontest
 app/build/libs/visiontest --version
 app/build/libs/visiontest daemon status --json
+python3 client/smoke.py app/build/libs/visiontest
+python3 client/rust-host-smoke.py app/build/libs/visiontest
 ```
 
-Run the CLI smoke test with Python 3.9+ to check installation, MCP stdio, daemon
-startup, and command parity without a mobile device.
-
-```bash
-python3 client/smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
-```
+Contributors need JDK 17+ for Android APK builds and Kotlin reference tests.
+See [Contributing](CONTRIBUTING.md) for the upgrade test with a live Kotlin daemon.
 
 For a manual device check, start the platform's automation server, then run
 `app/build/libs/visiontest get_device_info -p android --json` with one authorized
@@ -123,16 +127,16 @@ Android device or emulator. Use `-p ios` with one booted iOS simulator. See the
 
 ## A first CLI test
 
-The installed Rust executable automatically starts and reuses a local Kotlin
-daemon for device commands. Warm calls run without a caller JVM. The host retains
-connections and serializes whole commands and flows. Java 17+ is still required
-for the daemon, MCP stdio, standalone mode, and `visiontest init`. Use `visiontest --standalone COMMAND ...` to execute in the caller JVM.
+The Rust executable starts and reuses a local daemon for device commands.
+The daemon serializes whole commands and flows. Use `visiontest --standalone COMMAND ...`
+to run a command directly in the current process. The same executable handles
+MCP stdio, [argument files](docs/cli-usage.md#argument-files) and offline `init`.
+
 `visiontest daemon start`, `daemon status`, and `daemon stop` need no platform
 and each accepts `--json`. Start reports the running daemon's PID. Stop reports
 whether it accepted the shutdown request. Use status to confirm shutdown.
-The daemon exits after 15 idle minutes. After upgrading, use `visiontest daemon stop`
-to stop the old host, then run the next command explicitly. If a binary and JAR
-mismatch is reported, rerun the installer with matching release assets first.
+The daemon exits after 15 idle minutes unless an uncertain action has blocked
+further actions on a platform.
 
 To uninstall, stop the daemon and remove `~/.local/bin/visiontest` and the
 VisionTest installation directory (default `~/.local/share/visiontest`, or
@@ -334,7 +338,6 @@ reserved for the protocol. Use discovered tool schemas instead of CLI flags.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `VISION_TEST_LOG_LEVEL` | `PRODUCTION` | Error detail: `PRODUCTION`, `DEVELOPMENT`, or `DEBUG` |
 | `VISION_TEST_APK_PATH` | auto-detected | Explicit Android test APK path |
 | `VISION_TEST_IOS_PROJECT_PATH` | auto-detected | Explicit iOS `.xcodeproj` path |
 | `VISIONTEST_DIR` | `~/.local/share/visiontest` | Install directory under `$HOME` |

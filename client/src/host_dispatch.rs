@@ -259,20 +259,18 @@ fn dispatch(
                 &routing,
                 recording,
                 |program, args| {
-                    let stage = match platform {
-                        Platform::Android => Stage::Adb,
-                        Platform::Ios => Stage::Simctl,
+                    let (stage, timeout) = match platform {
+                        Platform::Android => (Stage::Adb, Duration::from_secs(5)),
+                        Platform::Ios => (Stage::Simctl, management::IOS_INVENTORY_TIMEOUT),
                     };
                     let output = management::trace_output(discovery.as_ref(), stage, || {
+                        let limit = Instant::now() + timeout;
                         run_inventory(
                             program,
                             args,
                             cwd,
                             &environment,
-                            deadline.map_or_else(
-                                || Instant::now() + Duration::from_secs(5),
-                                |end| end.min(Instant::now() + Duration::from_secs(5)),
-                            ),
+                            deadline.map_or(limit, |end| end.min(limit)),
                             cancelled,
                         )
                     })

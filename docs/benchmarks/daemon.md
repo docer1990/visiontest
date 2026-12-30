@@ -1,16 +1,14 @@
 # Automatic CLI daemon: behavior and measurement
 
-Ordinary device commands start and reuse a per-user Kotlin host automatically.
-The installed Rust executable forwards arguments and caller context without a
-caller JVM. The JVM client remains available through the JAR for comparison. In
-both cases, the host parses the existing CLI and calls the same registrars as
-standalone CLI and MCP. UI observations, target inventory and native health are
-fresh. Reusing a host does not cache UI results.
+Ordinary device commands start and reuse a per-user Rust daemon automatically.
+The daemon, standalone CLI and MCP server share operations. UI observations,
+target inventory and native health are fresh. The measurements below describe
+the earlier Kotlin host and cannot establish performance of the Rust daemon.
 
 ## Operation and recovery
 
 Use `visiontest daemon status --json` to check the host, `daemon stop` to stop it,
-and root `--standalone` to execute directly in the JVM. The
+and root `--standalone` to execute directly in the calling process. The
 [CLI contract](../agentico/specs/native-cli.md) documents entry points, overrides,
 and upgrade recovery. The [daemon contract](../agentico/specs/2026-10-26-persistent-cli-daemon-design.md)
 documents request isolation and cancellation.
@@ -19,7 +17,7 @@ Use one active target per platform. The benchmark owns a private daemon
 directory, but separate daemon instances still share the fixed native endpoints.
 Keep other clients away from the test target until collection finishes.
 
-## Reproduce a paired collection
+## Reproduce the Kotlin reference collection
 
 Use Python 3.11+, JDK 17+, the built JAR, exactly one Android device or booted iOS
 simulator, and matching native automation servers. Build/install the dedicated
@@ -41,10 +39,10 @@ python3 -m benchmarks.daemon --platform ios \
   --target SIMULATOR_UDID --output test-output/daemon-ios --repetitions 10
 ```
 
-Pass `--native-cli app/build/libs/visiontest` to alternate Rust and JVM warm
-invocations against the same daemon and backend. Build that executable from the
-measured JAR before running the collection. Paired samples retain raw output and
-record byte-for-byte equality, which can differ for reports with timing fields.
+The optional `--native-cli` comparison requires the historical Rust client
+paired with the measured JAR. The current Rust host refuses to execute against
+a Kotlin daemon. Omit this option when running the reference collection with
+the current checkout.
 
 The runner creates an isolated private daemon directory and stops that host in
 cleanup. It does not start/stop native servers, install apps or shut down devices.

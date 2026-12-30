@@ -15,22 +15,21 @@ usage belongs in `README.md`; the skill installed into other projects by
 
 ## Architecture
 
-VisionTest has four runtime components:
+The installed host and native servers share this repository with a reference implementation.
 
-- `client/`: Rust installed CLI and Unix socket client
-- `app/`: Kotlin/JVM MCP server, daemon, and authoritative CLI parser
+- `client/`: installed Rust CLI, Unix socket client and daemon, MCP stdio, and shared operations
+- `app/`: Kotlin/JVM reference implementation, compatibility tests, and embedded skill source
 - `automation-server/`: Android UIAutomator instrumentation server
 - `ios-automation-server/`: iOS XCUITest automation server
 
 Both native servers expose health and JSON-RPC endpoints. MCP tools and CLI
-commands must share registrar operations rather than duplicate business logic.
-Keep platform clients responsible for transport and registrars responsible for
-validation and user-facing operation results.
+commands must share operations. Keep transport in the platform clients and
+validation and user-facing operation results in the shared operation layer.
 
 ## Public contracts
 
 - Device CLI commands require `--platform android` or `--platform ios`;
-  `init`, root `--help`, and root `--version` do not.
+  `init`, daemon lifecycle commands, root `--help`, and root `--version` do not.
 - Android-only commands must reject iOS with exit code 5.
 - Validate CLI arguments before creating device components or contacting a
   backend.
@@ -39,32 +38,46 @@ validation and user-facing operation results.
 - Structured CLI output must contain one JSON object without JSON-RPC framing.
 - Update `McpStdioE2ETest.EXPECTED_TOOLS` whenever the MCP tool set changes.
 - Changes to native iOS JSON-RPC methods require matching Swift tests, Kotlin
-  client tests, and compatibility guidance for installed bundles.
+  client tests, Rust wire tests, and compatibility guidance for installed bundles.
 - Keep `app/src/main/resources/agent-instructions.md` self-contained because it
   is copied into unrelated repositories. Do not add repository-relative links.
 
 ## Verification
 
-For native CLI changes, build the binary against the current JAR and run the
-Rust checks and isolated daemon smoke test from the repository root:
+Whenever you add, modify, rename or delete a Rust file (`*.rs`) anywhere in
+the repository, you must use `beautiful-rust:rust-review` to review the Rust
+diff before committing or reporting completion. This includes tests and build
+scripts. Repeat the review if the Rust diff changes afterward.
+
+Before opening or updating a pull request that includes Rust changes, use
+`beautiful-rust:rust-review` on the full Rust diff against the target branch.
+Summarize findings by priority, cite the affected files and lines, and report
+the checks you ran. If there are no findings, say so explicitly.
+
+For Rust host changes, build the executable and run these checks from the
+repository root. Run the wire fixtures separately from Cargo tests with ports
+9008 and 9009 free.
 
 ```bash
-./gradlew :app:shadowJar
-client/build-client.sh app/build/libs/visiontest.jar app/build/libs/visiontest
+client/build-client.sh app/build/libs/visiontest
 cargo fmt --manifest-path client/Cargo.toml --check
 cargo clippy --locked --manifest-path client/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path client/Cargo.toml
-python3 client/smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
+python3 client/smoke.py app/build/libs/visiontest
+python3 client/rust-host-smoke.py app/build/libs/visiontest
 ```
 
 For a manual check against a configured target, run
 `app/build/libs/visiontest get_device_info -p android --json` or use `-p ios`
-for iOS. The smoke script uses an isolated daemon and requires no mobile device.
+for iOS. Both smoke tests use isolated daemons and require no mobile device.
 
 Use the narrowest relevant test while iterating, then run the full gate before
-opening a pull request:
+opening a pull request. JDK 17+ is needed for Android builds and Kotlin
+reference checks, including the live daemon upgrade test.
 
 ```bash
+./gradlew :app:shadowJar
+python3 client/smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
 ./gradlew :app:test
 ./gradlew :app:e2eTest
 ./gradlew build

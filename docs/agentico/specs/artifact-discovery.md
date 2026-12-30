@@ -8,7 +8,7 @@ Artifact discovery locates Android installation APKs, an iOS source project, and
 
 ### Requirement: The install directory has explicit resolution precedence
 
-The shared install directory resolver MUST use the first nonblank value among `VISIONTEST_DIR`, the directory containing the running VisionTest JAR, and `${user.home}/.local/share/visiontest`, in that order.
+The shared install directory resolver MUST use the first nonblank value among `VISIONTEST_DIR`, the directory containing the running VisionTest executable, and `$HOME/.local/share/visiontest`, in that order.
 
 #### Scenario: Custom install directory
 
@@ -16,11 +16,11 @@ The shared install directory resolver MUST use the first nonblank value among `V
 - **When** artifact discovery resolves the install directory
 - **Then** it SHALL use that path for installed APK and xctestrun lookup
 
-#### Scenario: Co-located running JAR
+#### Scenario: Co-located executable
 
-- **Given** `VISIONTEST_DIR` is unset or blank and VisionTest is running from a JAR file
+- **Given** `VISIONTEST_DIR` is unset or blank and the executable path is available
 - **When** the install directory is resolved
-- **Then** it SHALL use the JAR's parent directory before considering the user-home default
+- **Then** it SHALL use the executable's parent directory before considering the user-home default
 
 ### Requirement: Android test APK discovery follows a fixed precedence
 
@@ -114,5 +114,6 @@ The iOS startup handler MUST discover both the installed xctestrun and source pr
 
 ## Verification
 
-- Production discovery and startup: `app/src/main/kotlin/dev/visiontest/discovery/ToolDiscovery.kt`, `app/src/main/kotlin/dev/visiontest/config/IOSAutomationConfig.kt`, `app/src/main/kotlin/dev/visiontest/tools/AndroidAutomationToolRegistrar.kt`, `app/src/main/kotlin/dev/visiontest/tools/IOSAutomationToolRegistrar.kt`
-- Executable tests: `app/src/test/kotlin/dev/visiontest/ToolFactoryPathTest.kt`
+- Check the Rust implementation in `client/src/management.rs` and `client/src/management/`
+  with the wire fixtures in `client/rust-host-smoke.py`.
+- `ToolFactoryPathTest` covers the Kotlin reference implementation.

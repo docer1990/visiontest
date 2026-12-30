@@ -64,7 +64,7 @@ Before archiving, the workflow MUST convert the xctestrun plist to XML, MUST req
 
 ### Requirement: The installer consumes the prebuilt asset only on macOS arm64
 
-The network installer MUST download, SHA-256 verify, and extract the prebuilt archive only when the detected host is macOS arm64. It MUST skip the bundle on Linux and macOS x86_64 with an informational message; Intel Mac guidance MUST direct users to a source build. The JAR and Android APK installation MUST remain available on all otherwise supported hosts.
+The network installer MUST download, SHA-256 verify, and extract the prebuilt archive only when the detected host is macOS arm64. It MUST skip the bundle on Linux and macOS x86_64 with an informational message; Intel Mac guidance MUST direct users to a source build. The Rust executable and Android APK installation MUST remain available on all otherwise supported hosts.
 
 #### Scenario: Apple Silicon installation
 
@@ -96,8 +96,7 @@ The installer MUST reject archive entries with absolute paths, parent traversal,
 
 ### Requirement: Installed xctestrun discovery is prebuilt-first
 
-Runtime discovery MUST look under the resolved install directory's `ios-automation-server` child, select the alphabetically first regular `.xctestrun`, and construct `xcodebuild test-without-building -xctestrun <path>` with a destination for the selected simulator. The Kotlin host uses the
-simulator name. The experimental Rust host uses `platform=iOS Simulator,id=<UDID>`
+Runtime discovery MUST look under the resolved install directory's `ios-automation-server` child, select the alphabetically first regular `.xctestrun`, and construct `xcodebuild test-without-building -xctestrun <path>` with a destination for the selected simulator. The Rust host uses `platform=iOS Simulator,id=<UDID>`
 for both launch paths to distinguish simulators that share a name. If no installed xctestrun exists but a source project does, startup MUST construct `xcodebuild test -project <path> -scheme IOSAutomationServer` instead.
 
 #### Scenario: Prebuilt bundle exists
@@ -120,7 +119,7 @@ for both launch paths to distinguish simulators that share a name. If no install
 
 ### Requirement: Compatibility fallback is based on early process exit
 
-Startup MUST poll a prebuilt launch for health every two seconds for up to 30 attempts. If that `xcodebuild` process exits before health succeeds and a source project is available, startup MUST retry once as a source-build fallback for up to 60 attempts. If no source project exists, it MUST return the early exit code and a shell-quoted command for diagnosis. VisionTest does not proactively compare Xcode versions.
+Startup MUST poll a prebuilt launch for health every two seconds for up to 30 attempts. If that `xcodebuild` process exits normally before health succeeds and a source project is available, startup MUST retry once as a source-build fallback for up to 60 attempts. If no source project exists, it MUST return the early exit code and a shell-quoted command for diagnosis. A signal exit before confirmed startup MUST leave the outcome uncertain and MUST NOT trigger a fallback. VisionTest does not proactively compare Xcode versions.
 
 #### Scenario: Prebuilt exits early on an incompatible host
 
@@ -142,7 +141,8 @@ Startup MUST poll a prebuilt launch for health every two seconds for up to 30 at
 
 ## Verification
 
-- Release production workflow: `.github/workflows/release.yaml`
-- Installer production behavior: `install.sh`
-- Runtime production discovery and launch: `app/src/main/kotlin/dev/visiontest/discovery/ToolDiscovery.kt`, `app/src/main/kotlin/dev/visiontest/tools/IOSAutomationToolRegistrar.kt`, `app/src/main/kotlin/dev/visiontest/config/IOSAutomationConfig.kt`
-- Executable discovery and command-construction tests: `app/src/test/kotlin/dev/visiontest/ToolFactoryPathTest.kt`
+- Check the staged release assets and `install.sh` with
+  `client/installer-smoke.py` on all four hosts in `.github/workflows/release.yaml`.
+- Check the Rust implementation in `client/src/management/ios.rs`
+  with the wire fixtures in `client/rust-host-smoke.py`.
+- `ToolFactoryPathTest` covers the Kotlin reference implementation.

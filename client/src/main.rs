@@ -1,3 +1,4 @@
+mod argfiles;
 mod host_daemon;
 mod host_dispatch;
 mod host_flow;
@@ -7,13 +8,13 @@ mod protocol;
 mod runtime;
 
 use anyhow::{Context, Result, ensure};
-use protocol::{Connection, valid_build};
+use protocol::Connection;
 use runtime::Runtime;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Instant;
@@ -22,9 +23,6 @@ use visiontest::host_operations::OperationStop;
 use visiontest::read_operations::Platform;
 use visiontest::trace::{DIAGNOSTIC, Session, Span};
 
-const BUILD: &str = include_str!(concat!(env!("OUT_DIR"), "/daemon-build.sha256"));
-const VERSION: &str = include_str!(concat!(env!("OUT_DIR"), "/version"));
-const HELP: &str = include_str!(concat!(env!("OUT_DIR"), "/help"));
 const LIFECYCLE_USAGE: &str = "Usage: visiontest daemon {start|status|stop} [--json]";
 
 fn main() -> ExitCode {
@@ -42,41 +40,16 @@ fn main() -> ExitCode {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Route<'a> {
-    Kotlin,
     Lifecycle(&'a [String]),
     Execute,
     StartServer,
 }
 
 fn route(arguments: &[String]) -> Route<'_> {
-    if arguments.is_empty() || matches!(arguments[0].as_str(), "serve" | "--internal-daemon-host") {
-        return Route::Kotlin;
-    }
-    let mut kotlin_lifecycle = false;
-    let mut root_local = false;
-    let mut cursor = arguments.iter().enumerate();
-    while let Some((index, argument)) = cursor.next() {
-        match argument.as_str() {
-            "--" => break,
-            "--standalone" | "--help" | "-h" | "--version" => root_local = true,
-            "--trace-performance" => {
-                kotlin_lifecycle = true;
-                cursor.next();
-            }
-            option if option.starts_with("--trace-performance=") => kotlin_lifecycle = true,
-            option if option.starts_with('-') => kotlin_lifecycle = true,
-            "init" => return Route::Kotlin,
-            "daemon" if root_local || kotlin_lifecycle => return Route::Kotlin,
-            "daemon" => return Route::Lifecycle(&arguments[index + 1..]),
-            file if file.starts_with('@') && !file.starts_with("@@") => return Route::Kotlin,
-            "start_automation_server" if !root_local => return Route::StartServer,
-            _ => break,
-        }
-    }
-    if root_local {
-        Route::Kotlin
-    } else {
-        Route::Execute
+    match arguments.split_first() {
+        Some((command, action)) if command == "daemon" => Route::Lifecycle(action),
+        Some((command, _)) if command == "start_automation_server" => Route::StartServer,
+        _ => Route::Execute,
     }
 }
 
@@ -89,101 +62,20 @@ fn run() -> Result<u8> {
                 .map_err(|_| anyhow::anyhow!("Command arguments must be UTF-8"))
         })
         .collect::<Result<Vec<_>>>()?;
-    if env::var_os("VISIONTEST_EXPERIMENTAL_RUST_HOST").is_some_and(|value| value == "1") {
-        return run_rust_host(arguments, entry);
-    }
-    let version = VERSION.trim();
-    let build = BUILD.trim();
-    ensure!(
-        valid_build(build) && !version.is_empty(),
-        "Unbound client; build it with client/build-client.sh"
-    );
-    match arguments.as_slice() {
-        [arg] if matches!(arg.as_str(), "--help" | "-h") => {
-            print!("{HELP}");
-            return Ok(0);
-        }
-        [arg] if arg == "--version" => {
-            println!("visiontest version {version}");
-            return Ok(0);
-        }
-        _ => (),
-    }
-
-    let route = route(&arguments);
-    if let Route::Lifecycle(action) = &route {
-        match &action.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            [] | ["-h"] | ["--help"] => {
-                println!("{LIFECYCLE_USAGE}");
-                return Ok(0);
-            }
-            ["start" | "status" | "stop"] | ["start" | "status" | "stop", "--json"] => (),
-            _ => {
-                eprintln!("{LIFECYCLE_USAGE}");
-                return Ok(2);
-            }
-        }
-    }
-    let jar = jar_path()?;
-    verify_jar(&jar, build)?;
-    if arguments == ["--internal-check-install"] {
+    let version = option_env!("VISIONTEST_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    if arguments.is_empty() || arguments[0] == "serve" {
+        host_mcp::serve(version, install_signal_handlers(true)?.as_ref(), entry)?;
         return Ok(0);
     }
-    if route == Route::Kotlin {
-        return Err(java(&jar).args(&arguments).exec())
-            .context("Cannot launch Java; set JAVA_HOME or add java to PATH");
-    }
-
-    let interrupted = install_signal_handlers(true)?;
-    let runtime = Runtime::new()?;
-    let start = || {
-        runtime.start(&interrupted, || {
-            java(&jar)
-                .arg("--internal-daemon-host")
-                .env("VISIONTEST_DAEMON_DIR", runtime.directory())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .context("Cannot start daemon; set JAVA_HOME or add java to PATH")?;
-            Ok(())
-        })
+    let internal_daemon = arguments == ["--internal-rust-daemon-host"];
+    let arguments = match argfiles::expand(arguments) {
+        Ok(arguments) => arguments,
+        Err((code, message)) => {
+            let _ = write!(io::stderr().lock(), "{message}");
+            return Ok(code);
+        }
     };
-    let connect = |stream, execution| -> Result<_> {
-        let connection = Connection::new(stream, &interrupted)?;
-        connection.handshake(version, build, execution)?;
-        Ok(connection)
-    };
-
-    match route {
-        Route::Lifecycle(action) if action[0] == "start" => {
-            connect(start()?, true)?;
-            let pid = runtime.pid()?;
-            if action.len() == 2 {
-                println!("{}", json!({"running": true, "pid": pid}));
-            } else {
-                println!("Daemon running (PID {pid}).");
-            }
-            Ok(0)
-        }
-        Route::Lifecycle(action) => {
-            let kind = action[0].as_str();
-            let response = runtime
-                .connect()?
-                .map(|stream| connect(stream, false)?.control(kind))
-                .transpose()?;
-            print_lifecycle(action, response)?;
-            Ok(0)
-        }
-        Route::Execute | Route::StartServer => {
-            let show_progress = route == Route::StartServer
-                && io::stderr().is_terminal()
-                && env::var_os("TERM").is_none_or(|term| term != "dumb");
-            let request = execution_request(arguments)?;
-            connect(start()?, true)?.execute(request, show_progress)
-        }
-        Route::Kotlin => unreachable!(),
-    }
+    run_cli(arguments, version, entry, internal_daemon)
 }
 
 fn print_lifecycle(action: &[String], response: Option<Value>) -> Result<()> {
@@ -232,47 +124,6 @@ fn print_lifecycle(action: &[String], response: Option<Value>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn jar_path() -> Result<PathBuf> {
-    if let Some(path) = env::var_os("VISIONTEST_JAR") {
-        return Ok(PathBuf::from(path));
-    }
-    let binary = env::current_exe()?.canonicalize()?;
-    Ok(binary.with_file_name("visiontest.jar"))
-}
-
-fn verify_jar(path: &Path, build: &str) -> Result<()> {
-    let verify = || -> Result<()> {
-        let mut zip = zip::ZipArchive::new(fs::File::open(path)?)?;
-        let mut value = String::new();
-        zip.by_name("daemon-build.sha256")?
-            .take(256)
-            .read_to_string(&mut value)?;
-        ensure!(
-            value.trim() == build,
-            "JAR build differs from the client build"
-        );
-        Ok(())
-    };
-    verify().with_context(|| {
-        format!(
-            "Cannot use {}; reinstall the matching visiontest executable and JAR",
-            path.display()
-        )
-    })
-}
-
-fn java(jar: &Path) -> Command {
-    let executable = env::var_os("JAVA_HOME")
-        .filter(|path| !path.is_empty())
-        .map_or_else(
-            || PathBuf::from("java"),
-            |path| PathBuf::from(path).join("bin/java"),
-        );
-    let mut command = Command::new(executable);
-    command.arg("-jar").arg(jar);
-    command
 }
 
 fn caller_environment() -> BTreeMap<String, String> {
@@ -386,13 +237,18 @@ fn trace_operation(command: &str) -> &'static str {
     match command {
         "--help" | "-h" => "help",
         "--version" => "version",
-        "daemon" | "serve" => "other",
-        _ => include_str!("root_help.txt")
-            .lines()
-            .filter_map(|line| line.strip_prefix("  ")?.split_ascii_whitespace().next())
-            .find(|name| !name.starts_with('-') && *name == command)
-            .unwrap_or("other"),
+        _ => cli_subcommand(command).unwrap_or("other"),
     }
+}
+
+fn cli_subcommand(command: &str) -> Option<&'static str> {
+    if matches!(command, "daemon" | "serve") || command.starts_with('-') {
+        return None;
+    }
+    include_str!("root_help.txt")
+        .lines()
+        .filter_map(|line| line.strip_prefix("  ")?.split_ascii_whitespace().next())
+        .find(|name| *name == command)
 }
 
 struct CliTrace<'a> {
@@ -444,16 +300,12 @@ impl CliTrace<'_> {
     }
 }
 
-fn run_rust_host(mut arguments: Vec<String>, entry: Instant) -> Result<u8> {
-    let version = if VERSION.trim().is_empty() {
-        env!("CARGO_PKG_VERSION")
-    } else {
-        VERSION.trim()
-    };
-    if arguments.is_empty() || arguments[0] == "serve" {
-        host_mcp::serve(version, install_signal_handlers(true)?.as_ref(), entry)?;
-        return Ok(0);
-    }
+fn run_cli(
+    mut arguments: Vec<String>,
+    version: &str,
+    entry: Instant,
+    internal_daemon: bool,
+) -> Result<u8> {
     let mut path = None;
     let mut index = 0;
     while let Some(arg) = arguments.get(index) {
@@ -480,23 +332,37 @@ fn run_rust_host(mut arguments: Vec<String>, entry: Instant) -> Result<u8> {
         };
         path = Some(value);
     }
-    let command = arguments.get(index).map_or("", String::as_str);
+    if index > 0
+        && matches!(
+            arguments.get(index).map(String::as_str),
+            None | Some("--version" | "--help" | "-h" | "init")
+        )
+    {
+        arguments.drain(..index);
+        index = 0;
+    }
+    let command = arguments.get(index).map(String::as_str);
     let mut trace = CliTrace {
         path,
         version,
         entry,
-        operation: trace_operation(command),
+        operation: command.map_or("help", trace_operation),
         platform: None,
         span: None,
         stop: None,
         failed: false,
     };
-    let result = run_host_command(arguments, version, &mut trace);
+    let result = run_host_command(arguments, version, &mut trace, internal_daemon);
     trace.finish(result.as_ref().copied().unwrap_or(1));
     result
 }
 
-fn run_host_command(arguments: Vec<String>, version: &str, trace: &mut CliTrace<'_>) -> Result<u8> {
+fn run_host_command(
+    arguments: Vec<String>,
+    version: &str,
+    trace: &mut CliTrace<'_>,
+    internal_daemon: bool,
+) -> Result<u8> {
     use sha2::{Digest, Sha256};
     if arguments.first().is_some_and(|command| command == "init") {
         return host_init::run(&arguments, &env::current_dir()?, version, |code| {
@@ -504,12 +370,12 @@ fn run_host_command(arguments: Vec<String>, version: &str, trace: &mut CliTrace<
         });
     }
     if host_flow::help_requested(&arguments) {
+        install_signal_handlers(true)?;
         return Ok(standalone_output_code(
             &format!("{}\n", host_flow::HELP),
             false,
         ));
     }
-    let internal_daemon = arguments == ["--internal-rust-daemon-host"];
     if matches!(arguments.as_slice(), [mode, command, ..] if mode == "--standalone" && command == "flow")
     {
         // Recording cleanup can outlive the blocked-output watchdog.
@@ -518,16 +384,16 @@ fn run_host_command(arguments: Vec<String>, version: &str, trace: &mut CliTrace<
     }
     let interrupted = install_signal_handlers(!internal_daemon)?;
 
-    match arguments.as_slice() {
-        [arg] if arg == "--version" => {
+    match arguments.first().map(String::as_str) {
+        Some("--version") => {
             writeln!(io::stdout().lock(), "visiontest version {version}")?;
             return Ok(0);
         }
-        [arg] if matches!(arg.as_str(), "--help" | "-h") => {
+        None | Some("--help" | "-h") => {
             io::stdout()
                 .lock()
                 .write_all(include_bytes!("root_help.txt"))?;
-            return Ok(0);
+            return Ok(u8::from(arguments.is_empty()));
         }
         _ => (),
     }
@@ -621,7 +487,7 @@ fn run_host_command(arguments: Vec<String>, version: &str, trace: &mut CliTrace<
 
     let executable = env::current_exe()?;
     let mut digest = Sha256::new();
-    digest.update(b"visiontest experimental Rust daemon\0");
+    digest.update(b"visiontest Rust daemon\0");
     io::copy(&mut fs::File::open(&executable)?, &mut digest)?;
     let build = format!("{:x}", digest.finalize());
     let runtime = Runtime::new()?;
@@ -737,19 +603,8 @@ mod tests {
 
     #[test]
     fn only_a_root_start_command_selects_startup_progress() {
-        for args in [
-            vec!["start_automation_server", "-p", "ios"],
-            vec![
-                "--trace-performance",
-                "trace.jsonl",
-                "start_automation_server",
-                "-p",
-                "ios",
-            ],
-        ] {
-            let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
-            assert_eq!(route(&args), Route::StartServer);
-        }
+        let args = ["start_automation_server", "-p", "ios"].map(String::from);
+        assert_eq!(route(&args), Route::StartServer);
         let args = ["input_text", "start_automation_server"].map(String::from);
         assert_eq!(route(&args), Route::Execute);
     }
@@ -764,8 +619,8 @@ mod tests {
                 vec!["--trace-performance", "daemon", "flow"],
                 Route::Execute,
             ),
-            (vec!["--standalone", "flow"], Route::Kotlin),
-            (vec!["@commands.txt"], Route::Kotlin),
+            (vec!["--standalone", "flow"], Route::Execute),
+            (vec!["@commands.txt"], Route::Execute),
             (vec!["@@commands.txt"], Route::Execute),
         ];
         for (args, expected) in cases {

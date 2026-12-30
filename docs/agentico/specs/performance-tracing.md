@@ -10,6 +10,10 @@ Command benchmarks and agent usage/outcome measurements remain later deliveries 
 See the [measurement guide](../../performance.md) for activation examples and
 interpretation.
 
+The [installed Rust host](2026-12-10-rust-host-runtime-design.md) shares
+the trace format and outcome rules. References below to JVM exceptions,
+coroutines, registrars and Kotlin constructors describe the reference host.
+
 ## Activation and session lifecycle
 
 CLI tracing requires a root `--trace-performance PATH` option before the subcommand
@@ -118,8 +122,9 @@ counts refer to UTF-8 bodies at their actual transport boundary, not character
 counts or total network traffic. Decoded bytes refer to decoded screenshot data;
 poll counts and waits belong to their measured polling boundary.
 
-Durations and session-relative start offsets use the injected monotonic JVM clock
-(`System.nanoTime()` by default). Values are nonnegative. Coroutine context carries
+Durations and session-relative start offsets use a monotonic clock, Rust
+`Instant` or the reference JVM clock (`System.nanoTime()` by default). Values
+are nonnegative. In Kotlin, coroutine context carries
 the invocation and immutable parent identity across suspensions and dispatcher
 changes; leaving a span restores its parent. Overlapping invocations remain
 isolated, and a different recorder cannot inherit another recorder's active span.
@@ -296,7 +301,7 @@ the screenshot response solely for a duplicate metric.
 
 ## Device discovery and processes
 
-Production CLI and MCP construction passes the session recorder to Android and to
+Kotlin CLI and MCP construction passes the session recorder to Android and to
 IOSManager's simulator and both its ordinary and 120,000 ms boot-wait executors.
 Legacy public Kotlin and JVM constructors, including no-argument constructors,
 continue to disable tracing.

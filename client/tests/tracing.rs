@@ -25,7 +25,6 @@ impl Fixture {
         cmd.current_dir(&self.0)
             .env_clear()
             .env("PATH", &self.0)
-            .env("VISIONTEST_EXPERIMENTAL_RUST_HOST", "1")
             .env("VISIONTEST_DAEMON_DIR", self.0.join("d"))
             .env("VISIONTEST_TRACE_PERFORMANCE", "mcp.jsonl");
         cmd
@@ -105,10 +104,55 @@ fn cli_routing_and_relative_paths_are_scoped_to_each_caller() {
 }
 
 #[test]
+fn slow_simulator_discovery_completes_in_standalone_mode() {
+    let result = slow_simulator_inventory(&["--standalone", "available_device"]);
+    assert_eq!(result["id"], "fixture");
+}
+
+#[test]
+fn slow_simulator_discovery_completes_during_daemon_admission() {
+    let result = slow_simulator_inventory(&["list_apps"]);
+    assert_eq!(result["apps"], json!(["dev.demo"]));
+}
+
+fn slow_simulator_inventory(args: &[&str]) -> Value {
+    let f = Fixture::new();
+    let tool = f.0.join("xcrun");
+    fs::write(
+        &tool,
+        r#"#!/bin/sh
+case "$*" in
+    "simctl list devices available --json")
+        /bin/sleep 6
+        echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26":[{"udid":"fixture","state":"Booted"}]}}' ;;
+    "simctl listapps fixture") echo '{"dev.demo" = { };}' ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(tool, fs::Permissions::from_mode(0o700)).unwrap();
+    let out = f
+        .command()
+        .args(["--trace-performance", "discovery.jsonl"])
+        .args(args)
+        .args(["-p", "ios", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let records = f.records("discovery.jsonl");
+    let inventory = records.iter().find(|r| r["stage"] == "simctl").unwrap();
+    assert_eq!(inventory["outcome"], "returned");
+    assert!(inventory["durationNs"].as_u64().unwrap() >= 5_000_000_000);
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
 fn trace_paths_are_normalized_before_opening_the_file() {
     let f = Fixture::new();
     for (name, args) in [
         ("local", &["--version"][..]),
+        ("help", &["--standalone", "--help", "get_device_info"][..]),
         (
             "daemon",
             &["available_device", "-p", "android", "--json"][..],
@@ -266,6 +310,50 @@ fn rejected_opens_do_not_release_the_same_daemons_trace_lock() {
     assert!(open().is_err());
     assert!(session.close());
     assert!(open().unwrap().close());
+}
+
+#[test]
+fn missing_command_finalizes_tracing_even_if_stdout_is_closed() {
+    let f = Fixture::new();
+    let help = f.command().arg("--help").output().unwrap().stdout;
+    let out = f
+        .command()
+        .args(["--trace-performance", "trace"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stdout, help);
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let records = f.records("trace");
+    assert!(
+        records
+            .iter()
+            .any(|r| r["stage"] == "invocation" && r["operation"] == "help")
+    );
+
+    let out = f
+        .command()
+        .args(["--standalone", "--trace-performance=."])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stdout, help);
+    assert_eq!(
+        out.stderr,
+        b"VisionTest performance trace is unavailable or incomplete.\n"
+    );
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = f
+        .command()
+        .arg("--trace-performance=closed")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    f.records("closed");
+    assert!(!f.0.join("d").exists());
 }
 
 #[test]

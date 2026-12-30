@@ -7,7 +7,11 @@ TD-020 records the architecture. This delivery preserves the shared operations
 from TD-003 and the flow engine from TD-016. It changes host process lifetime,
 not native RPC methods, UI observation freshness or MCP execution.
 
-The [installed Rust CLI](native-cli.md) uses this same protocol and host lifecycle.
+This document records the Kotlin reference implementation. The
+[installed Rust host](2026-12-10-rust-host-runtime-design.md) retains the
+protocol and lifecycle, with [native CLI routing](native-cli.md), local
+validation, executable-based build identity and no JVM dependency. Its idle
+timeout is suspended while a platform is fenced.
 
 ## Entry points
 

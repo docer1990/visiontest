@@ -79,7 +79,7 @@ error. An operation failure MUST never report that a tap occurred.
 
 `ui.tapOnElement` is a new native JSON-RPC method. Users MUST update the Android
 automation APK pair and the iOS automation bundle before using it; updating only
-the CLI/MCP JAR does not add the method to installed native servers. A
+the CLI/MCP executable does not add the method to installed native servers. A
 method-not-found response from an older server remains an operation error.
 
 ## Verification

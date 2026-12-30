@@ -3,9 +3,7 @@
 # Usage: curl -fsSL https://github.com/docer1990/visiontest/releases/latest/download/install.sh | bash
 #
 # Flags:
-#   --local-jar PATH    Use a local JAR instead of downloading from GitHub Releases
-#                       (also skips APK/iOS bundle download — useful for testing)
-#   --local-client PATH  Use a matching prebuilt Rust binary with --local-jar
+#   --local-client PATH  Install a local Rust binary and skip server downloads
 #
 # Environment variables:
 #   VISIONTEST_DIR  — override install directory (default: ~/.local/share/visiontest)
@@ -14,28 +12,22 @@ set -eu
 umask 077
 
 # ---------- parse flags ----------
-LOCAL_JAR=""
 LOCAL_CLIENT=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --local-jar|--local-client)
-            if [ "$#" -lt 2 ] || [[ "$2" == --* ]]; then
+        --local-client)
+            if [ "$#" -lt 2 ] || [ -z "$2" ] || [[ "$2" == --* ]]; then
                 printf '%s requires a file path argument\n' "$1" >&2
                 exit 2
             fi
-            if [ "$1" = "--local-jar" ]; then LOCAL_JAR="$2"; else LOCAL_CLIENT="$2"; fi
+            LOCAL_CLIENT="$2"
             shift 2
             ;;
         *) printf 'Unknown installer option %s\n' "$1" >&2; exit 2 ;;
     esac
 done
-if [ -n "$LOCAL_CLIENT" ] && [ -z "$LOCAL_JAR" ]; then
-    printf '%s\n' '--local-client requires --local-jar' >&2
-    exit 2
-fi
-
-if [ -n "$LOCAL_JAR" ] && [ ! -f "$LOCAL_JAR" ]; then
-    printf '  \033[1;31mx\033[0m --local-jar: file not found: %s\n' "$LOCAL_JAR" >&2
+if [ -n "$LOCAL_CLIENT" ] && [ ! -f "$LOCAL_CLIENT" ]; then
+    printf '  \033[1;31mx\033[0m --local-client: file not found: %s\n' "$LOCAL_CLIENT" >&2
     exit 2
 fi
 
@@ -124,38 +116,6 @@ detect_platform() {
     info "Detected $PLATFORM ($ARCH)"
 }
 
-# ---------- Java check ----------
-
-check_java() {
-    local java_cmd="${JAVA_HOME:+$JAVA_HOME/bin/}java"
-    if command -v "$java_cmd" >/dev/null 2>&1; then
-        # Prefer java.version property (reliable across vendors); fall back to parsing -version output
-        JAVA_VER=$("$java_cmd" -XshowSettings:properties -version 2>&1 | grep '^ *java\.version = ' | sed -E 's/.*= (1\.)?([0-9]*).*/\2/')
-        if [ -z "$JAVA_VER" ]; then
-            JAVA_VER=$("$java_cmd" -version 2>&1 | head -1 | sed -E 's/.*"(1\.)?([0-9]*).*/\2/')
-        fi
-        if [ "$JAVA_VER" -ge 17 ] 2>/dev/null; then
-            ok "Java $JAVA_VER found"
-            return
-        fi
-        error "Java 17+ is required (found version $JAVA_VER)"
-    else
-        error "Java is not installed"
-    fi
-
-    echo ""
-    echo "  Install Java 17+ using one of:"
-    if [ "$PLATFORM" = "macOS" ]; then
-        echo "    brew install openjdk@17"
-        echo "    sdk install java 17.0.13-tem   # via SDKMAN"
-    else
-        echo "    sudo apt install openjdk-17-jdk   # Debian/Ubuntu"
-        echo "    sudo dnf install java-17-openjdk  # Fedora/RHEL"
-        echo "    sdk install java 17.0.13-tem      # via SDKMAN"
-    fi
-    exit 1
-}
-
 # ---------- fetch latest release ----------
 
 fetch_latest_version() {
@@ -205,10 +165,8 @@ download_and_verify() {
     local DV_LABEL="$4"
 
     local DV_TEMP_FILE DV_TEMP_SHA
-    DV_TEMP_FILE=$(mktemp "$RESOLVED_VISIONTEST_HOME/${DV_LABEL}.XXXXXX")
-    DV_TEMP_SHA=$(mktemp "$RESOLVED_VISIONTEST_HOME/${DV_LABEL}.sha256.XXXXXX")
-    # Track temp files for cleanup
-    CLEANUP_FILES+=("$DV_TEMP_FILE" "$DV_TEMP_SHA")
+    DV_TEMP_FILE=$(mktemp "$STAGE/${DV_LABEL}.XXXXXX")
+    DV_TEMP_SHA=$(mktemp "$STAGE/${DV_LABEL}.sha256.XXXXXX")
 
     if command -v curl >/dev/null 2>&1; then
         curl -fSL --progress-bar -o "$DV_TEMP_FILE" "$DV_URL"
@@ -245,49 +203,54 @@ download_and_verify() {
     mv -f "$DV_TEMP_SHA" "${DV_DEST}.sha256"
 }
 
-# ---------- stage and verify the matching client and JAR ----------
+# ---------- stage and verify the native host ----------
 
-install_pair() {
+stage_client() {
     mkdir -p "$RESOLVED_VISIONTEST_HOME"
     chmod 700 "$RESOLVED_VISIONTEST_HOME"
-    CLEANUP_FILES=()
-    PAIR_STAGE=$(mktemp -d "$RESOLVED_VISIONTEST_HOME/pair.XXXXXX")
-    trap 'if [ "${#CLEANUP_FILES[@]}" -gt 0 ]; then rm -f -- "${CLEANUP_FILES[@]}"; fi; rm -rf -- "$PAIR_STAGE"' EXIT
+    STAGE=$(mktemp -d "$RESOLVED_VISIONTEST_HOME/stage.XXXXXX")
+    trap 'rm -rf -- "$STAGE"' EXIT
 
-    if [ -n "$LOCAL_JAR" ]; then
-        cp "$LOCAL_JAR" "$PAIR_STAGE/visiontest.jar"
-        if [ -z "$LOCAL_CLIENT" ]; then
-            local builder
-            builder="$(dirname "${BASH_SOURCE[0]}")/client/build-client.sh"
-            if [ -x "$(dirname "$LOCAL_JAR")/visiontest" ]; then
-                LOCAL_CLIENT="$(dirname "$LOCAL_JAR")/visiontest"
-            elif [ -x "$builder" ] && command -v cargo >/dev/null 2>&1; then
-                "$builder" "$LOCAL_JAR" "$PAIR_STAGE/visiontest"
-            else
-                error "Provide --local-client with a matching Rust binary built by client/build-client.sh"
-                exit 1
-            fi
-        fi
-        if [ -n "$LOCAL_CLIENT" ]; then
-            cp "$LOCAL_CLIENT" "$PAIR_STAGE/visiontest"
-        fi
+    if [ -n "$LOCAL_CLIENT" ]; then
+        cp "$LOCAL_CLIENT" "$STAGE/visiontest"
     else
         local asset="visiontest-$(printf '%s' "$OS" | tr '[:upper:]' '[:lower:]')-$ARCH"
         local release="https://github.com/$REPO/releases/download/$LATEST_TAG"
-        download_and_verify "$release/visiontest.jar" "$release/visiontest.jar.sha256" \
-            "$PAIR_STAGE/visiontest.jar" "visiontest.jar"
-        download_and_verify "$release/$asset" "$release/$asset.sha256" "$PAIR_STAGE/visiontest" "$asset"
+        download_and_verify "$release/$asset" "$release/$asset.sha256" "$STAGE/visiontest" "$asset"
     fi
 
-    chmod 755 "$PAIR_STAGE/visiontest"
-    chmod 600 "$PAIR_STAGE/visiontest.jar"
-    VISIONTEST_JAR="$PAIR_STAGE/visiontest.jar" "$PAIR_STAGE/visiontest" --internal-check-install
-    # Publish both files after verification. During an interrupted upgrade each
-    # client checks the JAR before dispatch and reports a mismatch.
-    mv -f "$PAIR_STAGE/visiontest.jar" "$RESOLVED_VISIONTEST_HOME/visiontest.jar"
-    mv -f "$PAIR_STAGE/visiontest" "$RESOLVED_VISIONTEST_HOME/visiontest"
-    printf '%s\n' "$LATEST_TAG" > "$RESOLVED_VISIONTEST_HOME/version.txt"
-    chmod 600 "$RESOLVED_VISIONTEST_HOME/version.txt"
+    chmod 755 "$STAGE/visiontest"
+    # Probe the default runtime even when the caller opted into Rust on a legacy client.
+    unset VISIONTEST_EXPERIMENTAL_RUST_HOST
+    local version
+    version=$("$STAGE/visiontest" --version)
+    if [[ "$version" != "visiontest version "?* ]] ||
+       { [ -z "$LOCAL_CLIENT" ] && [ "$version" != "visiontest version ${LATEST_TAG#v}" ]; }; then
+        error "Unexpected VisionTest binary version: $version"
+        exit 1
+    fi
+    # Older clients can print their version even when the companion JAR is absent.
+    if ! VISIONTEST_JAR="$STAGE/absent.jar" JAVA_HOME="$STAGE/absent-jdk" \
+        "$STAGE/visiontest" init --help >/dev/null 2>&1; then
+        error "Expected a Java-free VisionTest executable that supports init --help"
+        exit 1
+    fi
+    printf '%s\n' "$LATEST_TAG" > "$STAGE/version.txt"
+}
+
+publish_client() {
+    if [ -z "$LOCAL_CLIENT" ]; then
+        mv -f "$STAGE"/*.apk "$STAGE"/*.apk.sha256 "$RESOLVED_VISIONTEST_HOME/"
+        ok "APKs installed to $RESOLVED_VISIONTEST_HOME/"
+    fi
+    mv -f "$STAGE/visiontest" "$RESOLVED_VISIONTEST_HOME/visiontest"
+    link_client
+    # A custom directory may also contain a developer's build outputs.
+    if [ -f "$RESOLVED_VISIONTEST_HOME/version.txt" ] && [ -f "$RESOLVED_VISIONTEST_HOME/visiontest.jar" ]; then
+        rm -f "$RESOLVED_VISIONTEST_HOME/visiontest.jar" "$RESOLVED_VISIONTEST_HOME/visiontest.jar.sha256"
+        info "If an older daemon is running, check 'visiontest daemon status' and stop it with 'visiontest daemon stop' when ready."
+    fi
+    mv -f "$STAGE/version.txt" "$RESOLVED_VISIONTEST_HOME/version.txt"
 }
 
 # ---------- download APKs ----------
@@ -298,16 +261,14 @@ download_apks() {
     download_and_verify \
         "https://github.com/$REPO/releases/download/$LATEST_TAG/automation-server.apk" \
         "https://github.com/$REPO/releases/download/$LATEST_TAG/automation-server.apk.sha256" \
-        "$RESOLVED_VISIONTEST_HOME/automation-server.apk" \
+        "$STAGE/automation-server.apk" \
         "automation-server.apk"
 
     download_and_verify \
         "https://github.com/$REPO/releases/download/$LATEST_TAG/automation-server-test.apk" \
         "https://github.com/$REPO/releases/download/$LATEST_TAG/automation-server-test.apk.sha256" \
-        "$RESOLVED_VISIONTEST_HOME/automation-server-test.apk" \
+        "$STAGE/automation-server-test.apk" \
         "automation-server-test.apk"
-
-    ok "APKs installed to $RESOLVED_VISIONTEST_HOME/"
 }
 
 # ---------- download iOS bundle (macOS arm64 only) ----------
@@ -329,12 +290,12 @@ download_ios_bundle() {
     download_and_verify \
         "https://github.com/$REPO/releases/download/$LATEST_TAG/ios-automation-server.tar.gz" \
         "https://github.com/$REPO/releases/download/$LATEST_TAG/ios-automation-server.tar.gz.sha256" \
-        "$RESOLVED_VISIONTEST_HOME/ios-automation-server.tar.gz" \
+        "$STAGE/ios-automation-server.tar.gz" \
         "ios-automation-server.tar.gz"
 
     # Validate archive entries: reject absolute paths, parent traversal, and symlinks
     # Done BEFORE removing the existing bundle to avoid data loss on failure
-    IOS_ARCHIVE="$RESOLVED_VISIONTEST_HOME/ios-automation-server.tar.gz"
+    IOS_ARCHIVE="$STAGE/ios-automation-server.tar.gz"
     if tar -tzf "$IOS_ARCHIVE" | grep -qE '(^/|/\.\.(/|$)|^\.\./|^\.\.$)'; then
         error "iOS bundle archive contains unsafe paths (absolute or parent traversal)"
         rm -f "$IOS_ARCHIVE"
@@ -443,20 +404,19 @@ main() {
     echo ""
 
     detect_platform
-    check_java
 
-    if [ -n "$LOCAL_JAR" ]; then
+    if [ -n "$LOCAL_CLIENT" ]; then
         LATEST_TAG="local-dev"
     else
         fetch_latest_version
     fi
-    install_pair
-    if [ -z "$LOCAL_JAR" ]; then
+    stage_client
+    if [ -z "$LOCAL_CLIENT" ]; then
         download_apks
         download_ios_bundle
     fi
 
-    link_client
+    publish_client
     ensure_path
 
     echo ""
@@ -464,8 +424,7 @@ main() {
     echo ""
     echo "  Installed:"
     echo "    CLI:  $BIN_DIR/visiontest"
-    echo "    JAR:  $RESOLVED_VISIONTEST_HOME/visiontest.jar"
-    if [ -z "$LOCAL_JAR" ]; then
+    if [ -z "$LOCAL_CLIENT" ]; then
         echo "    APKs: $RESOLVED_VISIONTEST_HOME/automation-server.apk"
         echo "          $RESOLVED_VISIONTEST_HOME/automation-server-test.apk"
         if [ "$PLATFORM" = "macOS" ] && [ "$ARCH" = "arm64" ]; then

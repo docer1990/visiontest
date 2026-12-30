@@ -1,5 +1,23 @@
 # CLI interactions and outcomes
 
+## Argument files
+
+Use `@path` to read arguments for a single CLI invocation. For example, put
+`wait_for_element -p android --text "Search results" --timeout 5000` in
+`wait.args` and run `visiontest @wait.args`. You can also supply individual
+arguments with a file, as in `visiontest wait_for_element @options.args`.
+For a sequence of commands, use a [flow](cli-flow.md).
+
+Use regular UTF-8 files. Whitespace separates arguments, single or double
+quotes keep spaces together, a backslash escapes the next character, and
+an unquoted `#` starts a comment. Nested paths resolve from the caller's
+working directory. Use `@@text` for a literal `@text`. Option values and flow
+step contents stay literal. The `--` separator disables expansion for the rest
+of that command. A subcommand starts its own parser, so
+`visiontest -- get_device_info @opts` still expands `@opts`. Invoke `serve`
+and daemon controls directly. An invocation can read up to 64 files, 8 MiB in total,
+and 65,536 tokens from files.
+
 ## Forms, gestures, and permissions
 
 Use targeted input to wait for a field, focus it, and type in one native request.
@@ -43,7 +61,7 @@ iOS `--bundle-id` must be nonblank and does not count as a selector; Android
 rejects it.
 
 Upgrade both Android automation APKs or the iOS XCUITest bundle before using
-these new native methods or targeted input. Update the platform server alongside the VisionTest CLI and JAR. Restart the automation server after upgrading its artifacts.
+these new native methods or targeted input. Update the platform server alongside the VisionTest CLI. Restart the automation server after upgrading its artifacts.
 Inspect the action result and verify the app outcome. All 14 UI interactions
 support opt-in `--json`, including `tap_on_element`, gestures and keyboard/alert
 actions. JSON results contain `success` without JSON-RPC framing. A normal
@@ -76,19 +94,7 @@ including the action-result format.
 
 ## Diagnostics
 
-Default logs contain warnings and errors on stderr with a short logger name.
-Routine INFO/DEBUG messages, thread names and timestamps are omitted. Keep
-stdout and stderr separate when consuming JSON; do not use `grep -v INFO` or
-hide stderr, since this can remove meaningful errors or application text.
-
-`VISION_TEST_LOG_LEVEL` controls handled-error detail (`PRODUCTION`,
-`DEVELOPMENT`, `DEBUG`), not the logger threshold. For explicit diagnostics,
-SLF4J system properties can override packaged defaults, for example:
-
-```bash
-JAVA_TOOL_OPTIONS="-Dorg.slf4j.simpleLogger.defaultLogLevel=debug" \
-  visiontest available_device -p android --json
-```
-
-Debug logging can be verbose. Use it to investigate a specific problem, then
-return to the defaults for routine agent runs.
+The CLI sends warnings and errors to stderr. Keep it separate from stdout
+when consuming JSON. Filtering output with `grep -v INFO` or hiding stderr
+can remove meaningful errors or application text. For timing diagnostics,
+use [local performance tracing](performance.md).

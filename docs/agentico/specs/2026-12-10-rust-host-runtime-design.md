@@ -2,7 +2,7 @@
 
 [Issue #92](https://github.com/docer1990/visiontest/issues/92) moves the installed host runtime to Rust on macOS and Linux, arm64 and x86_64. The Android instrumentation APKs and iOS XCUITest server retain their existing health and JSON-RPC contracts.
 
-## Migration
+## Migration sequence
 
 1. Add a development-only Rust runtime selection. Implement `get_device_info` and `screenshot` once and dispatch them from CLI daemon requests and MCP stdio on both platforms. Reuse the Unix socket protocol and preserve current target admission and selection. Validate arguments before constructing a backend. Resolve screenshot paths in the caller's working directory and atomically replace the destination after decoding the PNG.
 2. Compare the Rust and Kotlin paths for output, errors, exit codes, and artifacts. Run both Rust entry points with Java absent and smoke test against an Android target and an iOS simulator. Keep the release runtime on Kotlin during this comparison.
@@ -14,13 +14,13 @@
 
 TD-003 defines shared operation dispatch, TD-005 defines screenshot persistence, and TD-016 defines prepared flow execution and dispatch evidence. TD-020 and TD-021 describe the Kotlin daemon and its Rust client. Their lifecycle and transport contracts are the compatibility baseline. [Issue #42](https://github.com/docer1990/visiontest/issues/42) owns explicit device selection.
 
-## Parity coverage
+## Parity matrix
 
 The [installed CLI contract](native-cli.md) maps each command to its platforms,
-options, and presentation formats. The [MCP stdio fixture](../../../app/src/test/kotlin/dev/visiontest/McpStdioE2ETest.kt)
-defines the shipped tool set. These are the comparison inventories for the port.
+options, presentation formats and [MCP tools](native-cli.md#cli-and-mcp-operation-inventory). The [MCP stdio fixture](../../../app/src/test/kotlin/dev/visiontest/McpStdioE2ETest.kt)
+defines the shipped tool set. The checks below are acceptance criteria for the port. Record actual runs and host coverage separately.
 
-| Surface | Rust development mode | Verification |
+| Surface | Installed Rust host | Verification required |
 | --- | --- | --- |
 | `get_device_info` | Android and iOS, raw text and structured JSON, daemon and standalone | Wire fixtures and real-target JSON comparison |
 | `screenshot` | Android and iOS, default or explicit host output path, daemon and standalone | Wire fixtures, atomic writes, real-target PNG |
@@ -43,10 +43,12 @@ defines the shipped tool set. These are the comparison inventories for the port.
 | `flow --observe`, `--on-failure` | Scoped hierarchy, screenshot and interactive elements including compact output | Both platforms, separate evidence deadline, failure precedence and caller-relative paths |
 | `flow --record` | Android screenrecord and iOS Simulator recordVideo | Controlled subprocess tests verify readiness, video sample validation, premature exit, transfer and cleanup |
 | `--trace-performance`, `VISIONTEST_TRACE_PERFORMANCE` | Local CLI and MCP JSONL sessions with optional native timing headers | CLI, daemon and MCP fixtures check context, privacy, transport and failure isolation |
-| Remaining parity work | Argument files and final parity checks | The 52 MCP names are registered. Real-device and release checks remain open. |
-| Installer and release | Kotlin distribution | Java-free install and upgrade checks remain open |
+| Root and command `@file` | Caller-relative expansion with quoting, comments, nesting, escapes and bounded input | Check both CLI modes, missing and malformed files, literal arguments, and failure before dispatch |
+| Root help, version, command help, `--standalone`, no arguments and `serve` | Rust CLI or MCP stdio with no Java dependency | Verify help, local validation, exit codes, MCP discovery and version against the executable |
+| Installer and release | Rust binary, both Android APKs and macOS arm64 iOS bundle | Fresh install, checksum rejection and upgrade on macOS and Linux, each on arm64 and x86_64 |
+| Live Kotlin daemon upgrade | Status and explicit stop remain available across compatible protocol versions | Refuse work before dispatch, wait for explicit shutdown, then start Rust on the next command without replay |
 
-## Experimental host flow and dispatch safeguards
+## Host flow and dispatch safeguards
 
 - Root `--help` and `-h` group commands by task and show one command with
   a short description per line.
@@ -217,6 +219,10 @@ They use the caller's working directory and environment. Validate package names,
 bundle IDs and platform restrictions before discovery. App operations use ADB
 or simctl directly and do not require a running automation server.
 
+Allow up to 30 seconds for `simctl list devices available --json` during
+device discovery and daemon admission. Honor cancellation and any shorter
+operation or flow deadline. Other simulator commands keep their own limits.
+
 Keep [target admission](2026-10-26-persistent-cli-daemon-design.md) unchanged
 until #42 defines explicit device selection. Diagnostics select the first usable
 device or probe health. A daemon mutation must use the admitted target. If a
@@ -228,7 +234,7 @@ after launching instrumentation or Xcode leaves the outcome uncertain.
 
 Follow [artifact discovery](artifact-discovery.md) and
 [server lifecycle](server-lifecycle.md). Use the Rust executable directory for
-co-located artifacts in development mode. When an explicit APK or Xcode
+co-located artifacts. When an explicit APK or Xcode
 project path is invalid, warn the caller on stderr and continue discovery.
 Keep the warning separate from CLI results and MCP messages on stdout.
 Android installs the main APK before the test APK. Repeated starts while
@@ -282,5 +288,20 @@ Failed reads do not fence mutations. Interpret `satisfied` only for wait steps.
 
 Keep local tracing opt-in and separate from user output under TD-015 and the
 [performance contract](2026-10-05-performance-baseline-design.md). Rust tests
-and isolated process fixtures check these contracts without changing the shipped
-default. Existing decisions TD-005, TD-016 through TD-019 apply.
+and isolated process fixtures check these contracts. Existing decisions TD-005, TD-016 through TD-019 apply.
+
+## Step 5 of #92. Installed Rust host
+
+Ship one executable per supported host under [TD-022](../../decisions/TD-022-ship-the-rust-host.md).
+Use the same runtime for the CLI, daemon, MCP, standalone, tracing, argument
+files and offline skill generation. The executable embeds the project skill
+and version. No opt-in, JAR, Java runtime or Java fallback is required.
+Keep the Kotlin implementation for compatibility tests and the Android Gradle
+build for the prebuilt APKs.
+
+Follow [installation and recovery](../../installation.md) and the
+[release checks](../../release.md). Verify the selected binary, APK pair and
+applicable iOS archive before use. An upgrade from a previous installation
+removes its obsolete JAR and checksum. The installer leaves an active daemon
+alone. Only the operator can stop it with lifecycle control. Check compatible
+control and rejected execution separately from installer asset checks.

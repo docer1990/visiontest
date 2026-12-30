@@ -1,9 +1,9 @@
 # Test mobile apps with VisionTest
 
-The installed VisionTest CLI uses a native executable and starts a Kotlin daemon
-for device commands. Java 17+ is required for the daemon, standalone mode, and
-`visiontest init`. After updating VisionTest, run `visiontest daemon stop` if the
-running daemon is from an earlier build.
+The installed VisionTest CLI and daemon run without Java.
+After an upgrade, check `visiontest daemon status`. If the running daemon is
+incompatible, run `visiontest daemon stop` and wait for it to stop before
+issuing a new command.
 
 ## Workflow
 
@@ -52,11 +52,11 @@ Retain the serial/UDID. Use `start_automation_server` and `launch_app APP_ID` as
 Reuse device/server setup across tests/retries until target changes, restarts,
 disconnects or failures. App reuse does not waive the restart before a recorded flow.
 
-Ordinary device commands automatically start and reuse a per-user Kotlin daemon.
+Ordinary device commands automatically start and reuse a per-user Rust daemon.
 Use `visiontest daemon status --json` to inspect it. Start, status, and stop accept
 `--json` and need no platform. Stop reports acceptance. Use status to confirm
 shutdown. The host serializes commands and whole flows and exits after 15 idle
-minutes. `visiontest --standalone COMMAND ...` executes in the caller JVM. Paths,
+minutes. `visiontest --standalone COMMAND ...` executes in the caller process. Paths,
 environment, stdin and trace paths belong to each caller. Do not run external or
 standalone automation concurrently with daemon work on the same target.
 

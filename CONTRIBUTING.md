@@ -4,27 +4,39 @@ This guide covers building and changing VisionTest. Start with the [README](READ
 
 ## Build and smoke-test the CLI
 
-From the repository root, use JDK 17+, stable Rust with Cargo, `unzip`, and Python 3.9+. Use the Gradle wrapper `./gradlew` and the task name `shadowJar`.
+From the repository root, use stable Rust with Cargo and Python 3.9+.
+
+```bash
+client/build-client.sh app/build/libs/visiontest
+app/build/libs/visiontest --version
+python3 client/smoke.py app/build/libs/visiontest
+python3 client/rust-host-smoke.py app/build/libs/visiontest
+```
+
+The build uses the version in `client/Cargo.toml`. Set `VISIONTEST_VERSION`
+to override it at build time. The legacy `client/build-client.sh JAR OUTPUT`
+form ignores its first argument. For a debug build, run
+`cargo build --locked --manifest-path client/Cargo.toml`.
+
+Both smoke tests exercise the default Rust host without Java or a mobile device.
+The first checks the installed CLI and daemon. The second runs daemon CLI,
+standalone CLI and MCP stdio against Android and iOS wire fixtures, with local
+stand-ins for ADB, simctl and xcodebuild. Run it separately from `cargo test`
+with local ports 9008 and 9009 free.
+
+Use JDK 17+ for Android APK builds and Kotlin reference checks. To exercise
+the upgrade from a live Kotlin daemon, supply the reference JAR to the first
+smoke test.
 
 ```bash
 ./gradlew :app:shadowJar
-client/build-client.sh app/build/libs/visiontest.jar app/build/libs/visiontest
-app/build/libs/visiontest --version
 python3 client/smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
-python3 client/rust-host-smoke.py app/build/libs/visiontest app/build/libs/visiontest.jar
 ```
 
-The build pairs the Rust executable with that exact Kotlin JAR. Rebuild the executable whenever the JAR changes. Both smoke tests run in PR CI without a mobile target. The first verifies installation, upgrade, CLI parity, and MCP stdio. The second requires free local ports 9008 and 9009 and checks the experimental host and its compatibility with the Kotlin daemon.
+The new CLI must refuse device work against that daemon while allowing status
+and explicit stop. It must never replay a command or silently switch to standalone.
 
-## Experimental Rust host
-
-Build with `cargo build --locked --manifest-path client/Cargo.toml` and run the
-fixture smoke test with `python3 client/rust-host-smoke.py client/target/debug/visiontest`.
-The smoke test requires free local ports 9008 and 9009. It exercises daemon
-and standalone CLI commands and MCP stdio against Android and iOS wire
-fixtures without Java. It uses local stand-ins for ADB, simctl and xcodebuild.
-Run it separately from `cargo test`. The lifecycle tests expect both server
-ports to be idle.
+## Rust host behavior
 
 Use `available_device`, `list_apps`, `info_app <id>` and `launch_app <id>`
 before starting the automation server. The first three accept `--json`.
@@ -50,11 +62,10 @@ or omit the target to type into the focused field. An empty string is valid.
 Tap, targeted input and selector gestures accept `--timeout` from 1 to 30,000 ms
 (default 10,000). Native servers resolve the target and act in one request.
 
-For manual development, set `VISIONTEST_EXPERIMENTAL_RUST_HOST=1` and set
-`VISIONTEST_DAEMON_DIR` to an isolated absolute path. Run `visiontest --help` for the ported commands
-and `visiontest flow --help` for input and timeout options. Local help
-and argument validation work even if the daemon directory is invalid.
-The installed runtime still uses the bundled JAR by default.
+For manual development, set `VISIONTEST_DAEMON_DIR` to an isolated absolute
+path. Run `visiontest --help` for the command list and `visiontest flow --help`
+for input and timeout options. Local help and argument validation work even
+if the daemon directory is invalid.
 
 The Rust host supports the [flow steps, observations and recording options](docs/cli-flow.md)
 in daemon and standalone mode. Waits and screenshots are valid steps. To
@@ -69,7 +80,7 @@ Use `--trace-performance trace.jsonl` before the CLI command or set
 session even when the daemon is reused. Use separate files for simultaneous
 sessions. See [performance tracing](docs/performance.md) for the schema.
 
-The experimental host accepts up to 4,096 steps per flow, 4,096 observation
+The host accepts up to 4,096 steps per flow, 4,096 observation
 and evidence requests combined, and 64 tokens per step including the command.
 Use `--file` for regular files and `--stdin` for pipes. Both inputs have an 8 MiB limit.
 The host waits up to five seconds for a file before failing preflight.
@@ -95,7 +106,7 @@ mode a closed output pipe also yields exit 1. Check stderr for the action
 diagnostic before deciding what to do next. Even a failed flow can have
 completed earlier actions. Avoid repeating the flow to recover lost output.
 
-The experimental MCP server also blocks further actions on the affected
+The MCP server also blocks further actions on the affected
 platform for the rest of the session if an action has an uncertain outcome,
 including cancellation after dispatch. Reads and the other platform remain
 available. On a fenced iOS session, `ios_list_apps` and `ios_info_app` can
@@ -134,10 +145,6 @@ If you interrupt a flow or lose the daemon connection before the client
 finishes sending stdin, no steps can run. After the client sends the end of
 input, the outcome can be uncertain. Check the device before retrying.
 
-With a paired executable, pass the path to its JAR as a second argument to
-also verify that the experimental client rejects execution against a live
-Kotlin daemon and can still use its lifecycle controls.
-
 ## Test on a device
 
 Use one authorized Android device or emulator, or one booted iOS simulator. See the [installation guide](docs/installation.md) for platform setup.
@@ -166,7 +173,7 @@ app/build/libs/visiontest automation_server_status -p ios
 app/build/libs/visiontest get_device_info -p ios --json
 ```
 
-Check server status before running device operations. When finished, use `stop_automation_server -p android` or `-p ios` to stop the platform server. `daemon stop` controls the Kotlin CLI daemon. Use `--standalone` before a subcommand to run it directly in the JVM.
+Check server status before running device operations. When finished, use `stop_automation_server -p android` or `-p ios` to stop the platform server. `daemon stop` controls the Rust CLI daemon. Use `--standalone` before a subcommand to run it directly in the calling process.
 
 ## Run development checks
 
@@ -203,22 +210,22 @@ Keep coverage floors and lint and detekt baselines unchanged.
 
 | Component | Responsibility |
 | --- | --- |
-| [`client/`](client/) | Installed Rust CLI, Unix socket transport, and daemon lifecycle |
-| [`app/`](app/) | Kotlin daemon, CLI parsing and validation, shared operations, and MCP stdio |
+| [`client/`](client/) | Installed Rust CLI, Unix socket transport and daemon, MCP stdio, flows, and shared operations |
+| [`app/`](app/) | Kotlin reference host, compatibility tests, and skill source |
 | [`automation-server/`](automation-server/) | Android UIAutomator instrumentation server |
 | [`ios-automation-server/`](ios-automation-server/) | iOS XCUITest server |
 
-Device commands go from the Rust client to the Kotlin daemon, which parses arguments and calls shared registrar operations. Keep transport in the platform clients and user-facing results in the registrars. Validate arguments before initializing device components or contacting a backend.
+The Rust CLI, daemon and MCP server call shared operations in `client/src/host_operations.rs`. Keep transport in the platform clients and user-facing results in the operation layer. Validate arguments before initializing device components or contacting a backend.
 
-- **CLI or flows.** Register command adapters in `VisionTestCli.kt`. Use `PreparedCommand` for operations that flows can validate before execution. See the [CLI contract](docs/agentico/specs/cli.md) and [flow guide](docs/cli-flow.md).
+- **CLI or flows.** Register command adapters in `client/src/host_cli.rs`. Prepare flow steps in `client/src/host_flow.rs` before execution. See the [CLI contract](docs/agentico/specs/cli.md) and [flow guide](docs/cli-flow.md).
 - **Daemon.** Keep cwd, environment, stdin, tracing, and output scoped to the request. Use a private `VISIONTEST_DAEMON_DIR` for process tests and stop only processes you started. See the [native CLI contract](docs/agentico/specs/native-cli.md).
-- **Native operations.** Implement the operation in the platform bridge, register its JSON-RPC method, and update the Kotlin client and registrar. Add native and Kotlin wire tests. Document installed-bundle compatibility for iOS method changes.
-- **MCP.** Reuse the same registrar operations as the CLI. Update `McpStdioE2ETest.EXPECTED_TOOLS` when the tool set changes. See the [README](README.md) for client configuration.
+- **Native operations.** Implement the operation in the platform bridge, register its JSON-RPC method, and update the Rust operation and Kotlin reference client. Add native, Rust and Kotlin wire tests. Document installed-bundle compatibility for iOS method changes.
+- **MCP.** Register tools in `client/src/host_mcp.rs` and reuse the CLI operations. Update `McpStdioE2ETest.EXPECTED_TOOLS` when the tool set changes. See the [README](README.md) for client configuration.
 - **Public behavior.** Update the relevant [behavioral contract](docs/agentico/specs/) and user documentation. Keep the [distributed agent skill](app/src/main/resources/agent-instructions.md) self-contained.
 
 ## Installer, releases, and benchmarks
 
-- The CLI smoke test exercises the local installer in isolation. For a separate local install, use `bash install.sh --local-jar app/build/libs/visiontest.jar --local-client app/build/libs/visiontest`. This installs the paired CLI and JAR and skips native server downloads.
+- The CLI smoke test exercises the local installer in isolation. For a separate local install, use `bash install.sh --local-client app/build/libs/visiontest`. This installs the Rust executable and skips native server downloads.
 - Use the [release guide](docs/release.md) for release checks, publishing, and recovery.
-- Use the [performance guide](docs/performance.md) for tracing and the [daemon benchmark guide](docs/benchmarks/daemon.md) for paired CLI measurements on real targets. Keep fixture provenance and failed attempts with any published results.
+- Use the [performance guide](docs/performance.md) for tracing and the [daemon benchmark guide](docs/benchmarks/daemon.md) for historical Kotlin daemon measurements on real targets. Keep fixture provenance and failed attempts with any published results.
 - Browse [technical decisions](docs/decisions/) for architectural rationale.

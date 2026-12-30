@@ -71,17 +71,17 @@ jq -r 'select(.stage != null) | [.invocationSequence, .operation, .stage, (.dura
 remain unknown. A normal return, absent element, English result text, or successful
 child span does not establish the enclosing operation's success.
 
-When a wait or HTTP request stops an experimental Rust CLI command, look for
+When a wait or HTTP request stops a Rust CLI command, look for
 `timeout` or `cancelled` on both `operation` and `invocation`. A timeout after
 dispatch can still leave the action outcome unknown. Check the CLI diagnostic
 before deciding whether to retry.
 
-Timings use the JVM monotonic clock. Divide nanoseconds by 1,000,000 for
+Timings use the host monotonic clock. Divide nanoseconds by 1,000,000 for
 milliseconds. Durations are inclusive and may overlap; adding parent and child
 durations double counts work. Self time requires subtracting the union of child
 intervals in the same clock domain. Never subtract host and device timestamps.
-The session origin begins at the JVM entry point; it does not measure shell
-launcher or JVM startup before that point.
+The session origin begins at the host entry point. Use external timing to
+include process startup.
 
 ## What each stage measures
 
@@ -112,7 +112,7 @@ startup creates components before invocations and has no individual component
 spans; its session origin covers startup. A stage absent from one invocation can
 mean that boundary was never reached, rather than zero time.
 
-For commands forwarded to the experimental Rust daemon, `cli.prepare` combines
+For commands forwarded to the Rust daemon, `cli.prepare` combines
 two measured intervals.
 The client measures from entry through validation, executable hashing, daemon
 startup and connection. The daemon measures from request handling through
@@ -220,8 +220,8 @@ host lifecycles, and leave unavailable timing boundaries as gaps. They do not
 claim speedups or agent usage from command timings.
 
 Each tracing pair resets the same fixture revision before both attempts and
-alternates off/on order. CLI external process timing includes JVM startup and
-trace drain. CLI operation-only overhead is unavailable with tracing disabled;
+alternates off/on order. In this Kotlin reference benchmark, CLI external process timing includes JVM
+startup and trace drain. CLI operation-only overhead is unavailable with tracing disabled;
 MCP tools/call overhead excludes verification and initialization. Per-sample
 process overhead is unavailable in persistent warm MCP. Full details are in the
 [benchmark behavioral contract](agentico/specs/performance-benchmarks.md).

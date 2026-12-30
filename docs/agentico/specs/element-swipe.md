@@ -69,4 +69,5 @@ existing JSON-RPC method-not-found response remains an operation response.
 - Kotlin iOS client and registrar tests cover wire mapping, defaults, validation,
   schema registration, and delegation.
 - Swift tests cover request validation and bounded gesture geometry.
-- `McpStdioE2ETest` verifies the public tool registration through the packaged JAR.
+- Rust MCP discovery tests check the installed tool set. `McpStdioE2ETest`
+  checks the Kotlin reference registration.

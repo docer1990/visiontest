@@ -99,10 +99,27 @@ def check_install(binary, jar, env, cwd, commands):
     assert installed.is_symlink() and installed.resolve() == prefix / "visiontest"
     assert not (prefix / "visiontest.jar").exists()
     tools = check_mcp(str(installed), env, cwd)
+
+    legacy = prefix / "visiontest.jar"
+    legacy.write_bytes(b"previous JAR")
+    checksum = prefix / "visiontest.jar.sha256"
+    checksum.write_bytes(b"previous checksum")
+    old_client = home / "legacy-client"
+    old_client.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = --version ]; then echo "visiontest version 1.0.0"; exit 0; fi\n'
+        '[ "$*" = "init --help" ] && [ "${VISIONTEST_EXPERIMENTAL_RUST_HOST:-}" = 1 ]\n'
+    )
+    rejected = run(["bash"], install_env | {"VISIONTEST_EXPERIMENTAL_RUST_HOST": "1"},
+                   cwd, [str(installer), "--local-client", str(old_client)])
+    assert rejected[0] == 1 and b"Expected a Java-free" in rejected[2], rejected
+    assert installed.read_bytes() == Path(binary).read_bytes()
+    assert legacy.read_bytes() == b"previous JAR"
+    assert checksum.read_bytes() == b"previous checksum"
+
     installed.unlink()
     installed.write_text("#!/bin/sh\nexit 99\n")
     installed.chmod(0o755)
-    legacy = prefix / "visiontest.jar"
     if jar:
         shutil.copyfile(jar, legacy)
         java = Path(os.environ["JAVA_HOME"]) / "bin/java" if os.getenv("JAVA_HOME") else "java"
@@ -115,7 +132,7 @@ def check_install(binary, jar, env, cwd, commands):
         pid = json.loads(old[1])["pid"]
     upgrade = run(["bash"], install_env, cwd, args)
     assert upgrade[0] == 0 and installed.is_symlink(), upgrade
-    assert not legacy.exists()
+    assert not legacy.exists() and not checksum.exists()
     if jar:
         def invoke(*args):
             return run([str(installed)], env, cwd, args)

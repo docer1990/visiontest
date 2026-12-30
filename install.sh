@@ -220,6 +220,8 @@ stage_client() {
     fi
 
     chmod 755 "$STAGE/visiontest"
+    # Probe the default runtime even when the caller opted into Rust on a legacy client.
+    unset VISIONTEST_EXPERIMENTAL_RUST_HOST
     local version
     version=$("$STAGE/visiontest" --version)
     if [[ "$version" != "visiontest version "?* ]] ||

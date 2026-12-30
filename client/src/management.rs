@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, OperationFailure>;
 
+/// Upper bound for listing simulators when `CoreSimulator` is slow to respond.
+pub const IOS_INVENTORY_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Debug)]
 pub enum Operation {
     Available,
@@ -303,10 +306,10 @@ impl Context<'_> {
     }
 
     fn simctl(&self, args: &[&str]) -> Result<String> {
-        let timeout = if args.first() == Some(&"bootstatus") {
-            120
-        } else {
-            5
+        let timeout = match args {
+            ["list", "devices", "available", "--json"] => IOS_INVENTORY_TIMEOUT.as_secs(),
+            ["bootstatus", ..] => 120,
+            _ => 5,
         };
         let mutation = matches!(args.first(), Some(&("boot" | "bootstatus" | "launch")));
         if mutation && self.fenced {

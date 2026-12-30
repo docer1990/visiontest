@@ -132,6 +132,11 @@ jobs:
             -destination 'platform=iOS Simulator,name=iPhone 17' \
             -only-testing:IOSAutomationServerTests
 
+      - name: Build Rust host for simulator checks
+        run: |
+          rustup toolchain install stable --profile minimal
+          client/build-client.sh app/build/libs/visiontest
+
       # The JSON-RPC server itself (JsonRpcServer + XCUITestBridge) only runs
       # inside a UI test, so the unit suite above never exercises it. Boot it
       # for real and verify the health endpoint and a couple of JSON-RPC
@@ -205,3 +210,5 @@ jobs:
             -d '{"jsonrpc":"2.0","id":3,"method":"no.suchMethod","params":{}}')
           echo "$ERR"
           echo "$ERR" | grep -q '"error"'
+
+          bash .github/scripts/ios-host-smoke.sh

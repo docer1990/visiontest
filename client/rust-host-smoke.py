@@ -735,9 +735,11 @@ def check_blocked_mcp_output(binary, env, root, android):
 def check_inventory_timeout(cli, root, env):
     slow = root / "slow-bin"
     slow.mkdir()
-    for name in ("xcrun", "adb"):
-        fixture_executable(slow / name, 'exec /bin/sleep 15')
+    fixture_executable(slow / "adb", "exec /bin/sleep 15")
+    fixture_executable(slow / "xcrun", "exec /bin/sleep 60")
     environment = dict(env, PATH=str(slow))
+    # A slow iOS admission must not consume the Android request's queue budget.
+    ios_env = dict(environment, VISIONTEST_DAEMON_DIR=str(root / "slow-ios"))
 
     def check(case):
         platform, mode, command = case
@@ -750,7 +752,9 @@ def check_inventory_timeout(cli, root, env):
             assert text == "ADB initialization failed: Unable to start ADB [Code: ERR_ADB_INIT]", text
         else:
             flags = ["--standalone"] if mode == "standalone" else []
-            result = cli(*flags, "--trace-performance", trace, command, "-p", platform, environment=environment)
+            ios = platform == "ios"
+            result = cli(*flags, "--trace-performance", trace, command, "-p", platform,
+                         environment=ios_env if ios else environment, timeout=45 if ios else 20)
             assert result.returncode == 1 and not result.stdout, result
             message = b"Unable to start ADB" if platform == "android" else b"Inventory command deadline exceeded"
             assert message in result.stderr, result
@@ -762,6 +766,8 @@ def check_inventory_timeout(cli, root, env):
         for stage in stages:
             event, = (r for r in records if r.get("stage") == stage)
             assert event["outcome"] == "timeout" and "errorCategory" not in event, event
+            if stage == "simctl":
+                assert event["durationNs"] >= 30_000_000_000, event
 
     cases = [
         ("ios", "standalone", "available_device"),
@@ -770,8 +776,11 @@ def check_inventory_timeout(cli, root, env):
         ("android", "daemon", "available_device"),
         ("android", "mcp", "available_device"),
     ]
-    with ThreadPoolExecutor(max_workers=len(cases)) as workers:
-        list(workers.map(check, cases))
+    try:
+        with ThreadPoolExecutor(max_workers=len(cases)) as workers:
+            list(workers.map(check, cases))
+    finally:
+        cli("daemon", "stop", environment=ios_env)
 
 
 def check_management_trace(binary, env, root, servers):
@@ -979,9 +988,9 @@ esac
             "VISIONTEST_DAEMON_DIR": str(root / "daemon"),
         }
 
-        def cli(*args, input_data=None, environment=env):
+        def cli(*args, input_data=None, environment=env, timeout=20):
             return subprocess.run(
-                [binary, *args], env=environment, cwd=root, capture_output=True, timeout=20,
+                [binary, *args], env=environment, cwd=root, capture_output=True, timeout=timeout,
                 **({"stdin": subprocess.DEVNULL} if input_data is None else {"input": input_data}),
                 check=False,
             )

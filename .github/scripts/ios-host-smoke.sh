@@ -4,9 +4,29 @@ set -euo pipefail
 
 cli=app/build/libs/visiontest
 app=dev.visiontest.benchmark
-target=$("$cli" --standalone available_device -p ios --json |
-    python3 -c 'import json,sys; device=json.load(sys.stdin); assert device["state"]=="Booted"; print(device["id"])')
 output=$(mktemp -d /tmp/vt-ios.XXXXXX)
+"$cli" --trace-performance "$output/discovery.jsonl" --standalone available_device -p ios --json \
+    > "$output/device.json" || {
+    status=$?
+    if [[ -s "$output/discovery.jsonl" ]]; then
+        grep '"stage":"simctl"' "$output/discovery.jsonl" >&2 || true
+    fi
+    exit "$status"
+}
+target=$(python3 - "$output" <<'DISCOVERY'
+import json
+import sys
+from pathlib import Path
+
+output = Path(sys.argv[1])
+with (output / "discovery.jsonl").open() as trace:
+    inventory = next(event for event in map(json.loads, trace) if event.get("stage") == "simctl")
+print(f"simctl list devices took {inventory['durationNs'] / 1e9:.3f}s", file=sys.stderr)
+device = json.loads((output / "device.json").read_text())
+assert device["state"] == "Booted", device
+print(device["id"])
+DISCOVERY
+)
 echo "Testing $target with artifacts in $output"
 xcodebuild build -project benchmarks/fixtures/ios/BenchmarkFixture.xcodeproj \
     -scheme BenchmarkFixture -destination "platform=iOS Simulator,id=$target" \

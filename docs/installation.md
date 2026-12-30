@@ -54,6 +54,10 @@ sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
 For a single terminal session, use
 `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` instead.
 Boot one simulator, then run `visiontest start_automation_server -p ios`.
+If discovery times out, run `xcrun simctl list devices available --json`
+to check whether Xcode can list the simulators. VisionTest allows up to
+30 seconds for this step.
+
 The prebuilt bundle is available on macOS arm64 and must match the installed
 Xcode major version. For Intel Macs or an incompatible bundle, use the
 [contributor guide](../CONTRIBUTING.md#ios) to run from the Xcode project.

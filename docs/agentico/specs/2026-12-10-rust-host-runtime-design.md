@@ -219,6 +219,10 @@ They use the caller's working directory and environment. Validate package names,
 bundle IDs and platform restrictions before discovery. App operations use ADB
 or simctl directly and do not require a running automation server.
 
+Allow up to 30 seconds for `simctl list devices available --json` during
+device discovery and daemon admission. Honor cancellation and any shorter
+operation or flow deadline. Other simulator commands keep their own limits.
+
 Keep [target admission](2026-10-26-persistent-cli-daemon-design.md) unchanged
 until #42 defines explicit device selection. Diagnostics select the first usable
 device or probe health. A daemon mutation must use the admitted target. If a

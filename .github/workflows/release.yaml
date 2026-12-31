@@ -14,12 +14,15 @@ jobs:
     name: Rust CLI, daemon and MCP
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - run: cargo fmt --manifest-path client/Cargo.toml --check
-      - run: cargo clippy --locked --manifest-path client/Cargo.toml --all-targets -- -D warnings
+      - run: cargo clippy --locked --manifest-path client/Cargo.toml --all-targets --all-features -- -D warnings
       - run: cargo test --locked --manifest-path client/Cargo.toml
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --manifest-path client/Cargo.toml --no-deps
       - run: client/build-client.sh build/visiontest
       - run: python3 client/smoke.py build/visiontest
       - run: python3 client/rust-host-smoke.py build/visiontest

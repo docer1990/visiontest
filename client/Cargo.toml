@@ -2,7 +2,16 @@
 name = "visiontest"
 version = "1.0.1"
 edition = "2024"
+rust-version = "1.91.0"
 publish = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
 
 [dependencies]
 anyhow = "1"

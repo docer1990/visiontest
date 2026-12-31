@@ -25,12 +25,16 @@ Java. JDK 17+ is needed to build Android APKs and run the isolated
 ## Implementation pointers
 
 - **CLI and MCP.** In `client/src/`, adapt arguments in `host_cli.rs` and
-  `host_mcp.rs`. Both surfaces call `host_operations.rs`. Keep transport in
+  `host_mcp/calls.rs`. Define schemas in `host_mcp/catalog.rs`. The MCP server
+  handles framing in `host_mcp/stdio.rs` and admission in `host_mcp/queue.rs`.
+  Both surfaces call `host_operations.rs`. Keep transport in
   the platform clients. Update `client/fixtures/host-contract.json` and
   discovery tests when commands or tools change.
 - **Validation and flow.** Validate before acquiring device components. Use
-  `host_flow.rs` to prepare flow steps. Preserve structured output,
-  operation-level failures, and the CLI exit mapping. See the [CLI contract](docs/agentico/specs/cli.md)
+  `host_flow/preflight.rs` to prepare all steps before admission. Keep execution
+  in `host_flow/execution.rs` and report formatting in `host_flow/reporting.rs`.
+  Preserve structured output, operation-level failures and the CLI exit mapping.
+  See the [CLI contract](docs/agentico/specs/cli.md)
   and [flow guide](docs/cli-flow.md).
 - **Daemon.** Keep caller inputs and outputs request-scoped. Use an owned,
   private `VISIONTEST_DAEMON_DIR` for process tests. The
@@ -47,10 +51,13 @@ Java. JDK 17+ is needed to build Android APKs and run the isolated
 
 ## Test and release references
 
-Use the narrowest affected tests while iterating and run the
-[repository gate](AGENTS.md#verification) before opening a PR. The PR workflow
-checks the Rust host, the [compatibility suite](docs/host-test-coverage.md)
-and the native servers. The [Android emulator workflow](.github/workflows/android-emulator-smoke.yaml)
+For MCP or flow changes, run
+`cargo test --locked --manifest-path client/Cargo.toml --bin visiontest host_mcp::`
+or replace the filter with `host_flow::`. Run the [repository gate](AGENTS.md#verification)
+before opening a PR. CI builds the locked host with Rust 1.91.0 and runs
+formatting, Clippy, tests and rustdoc on stable. It also checks the
+[compatibility suite](docs/host-test-coverage.md) and native servers.
+The [Android emulator workflow](.github/workflows/android-emulator-smoke.yaml)
 covers the device-side chain with the shared Android test fixture.
 
 See the [installation guide](docs/installation.md) for platform setup, the

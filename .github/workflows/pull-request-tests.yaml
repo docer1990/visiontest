@@ -17,12 +17,20 @@ jobs:
     name: Rust CLI, daemon and MCP
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Build with the minimum rust-version from client/Cargo.toml
+        run: |
+          msrv=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path client/Cargo.toml | jq -er '.packages[0].rust_version')
+          rustup toolchain install "$msrv" --profile minimal
+          cargo "+$msrv" build --locked --manifest-path client/Cargo.toml
       - run: cargo fmt --manifest-path client/Cargo.toml --check
-      - run: cargo clippy --locked --manifest-path client/Cargo.toml --all-targets -- -D warnings
+      - run: cargo clippy --locked --manifest-path client/Cargo.toml --all-targets --all-features -- -D warnings
       - run: cargo test --locked --manifest-path client/Cargo.toml
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --manifest-path client/Cargo.toml --no-deps
       - run: client/build-client.sh build/visiontest
       - run: python3 client/smoke.py build/visiontest
       - run: python3 client/rust-host-smoke.py build/visiontest
@@ -61,6 +69,8 @@ jobs:
     name: iOS Automation Server Tests
     runs-on: xcode-27
     timeout-minutes: 30
+    env:
+      IOS_FIXTURE_APP: build/ios-fixture/Build/Products/Debug-iphonesimulator/BenchmarkFixture.app
 
     steps:
       - name: Checkout
@@ -69,8 +79,22 @@ jobs:
       - name: Select Xcode Version
         run: sudo xcode-select -switch /Applications/Xcode_27.2.app
 
-      - name: Show Xcode version
-        run: xcodebuild -version
+      - name: Select one iPhone 17 and identify the fixture build
+        id: simulator
+        run: |
+          target=$(python3 -B -m benchmarks.ci_manifest ios-target)
+          echo "IOS_TARGET=$target" >> "$GITHUB_ENV"
+          echo "Selected simulator $target"
+          xcode=$(xcodebuild -version)
+          echo "$xcode"
+          echo "xcode_build=${xcode##* }" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the simulator fixture
+        id: fixture
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.IOS_FIXTURE_APP }}
+          key: ios-fixture-v1-${{ runner.arch }}-${{ steps.simulator.outputs.xcode_build }}-${{ hashFiles('benchmarks/fixtures/ios/**') }}
 
       - name: Cache SPM dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -81,25 +105,45 @@ jobs:
           key: spm-${{ hashFiles('ios-automation-server/IOSAutomationServer.xcodeproj/project.pbxproj') }}
           restore-keys: spm-
 
-      - name: Build for testing
+      - name: Boot the simulator while building the server, fixture and host
+        env:
+          FIXTURE_CACHE_HIT: ${{ steps.fixture.outputs.cache-hit }}
         run: |
+          set -euo pipefail
+          xcrun simctl bootstatus "$IOS_TARGET" -b > "$RUNNER_TEMP/boot.log" 2>&1 &
+          boot_pid=$!
+          trap 'kill "$boot_pid" 2>/dev/null || true' EXIT
+
           xcodebuild build-for-testing \
             -project ios-automation-server/IOSAutomationServer.xcodeproj \
             -scheme IOSAutomationServer \
-            -destination 'platform=iOS Simulator,name=iPhone 17'
+            -destination "platform=iOS Simulator,id=$IOS_TARGET"
+
+          if [[ "$FIXTURE_CACHE_HIT" != true ]]; then
+            xcodebuild build -project benchmarks/fixtures/ios/BenchmarkFixture.xcodeproj \
+              -scheme BenchmarkFixture -destination "platform=iOS Simulator,id=$IOS_TARGET" \
+              -derivedDataPath build/ios-fixture -quiet
+          fi
+          test -x "$IOS_FIXTURE_APP/BenchmarkFixture"
+
+          rustup toolchain install stable --profile minimal
+          client/build-client.sh build/visiontest
+          echo "Builds ready after ${SECONDS}s"
+          if ! wait "$boot_pid"; then
+            tail -50 "$RUNNER_TEMP/boot.log"
+            exit 1
+          fi
+          trap - EXIT
+          echo "Simulator and builds ready after ${SECONDS}s"
 
       - name: Run iOS tests
         run: |
           xcodebuild test-without-building \
             -project ios-automation-server/IOSAutomationServer.xcodeproj \
             -scheme IOSAutomationServer \
-            -destination 'platform=iOS Simulator,name=iPhone 17' \
+            -destination "platform=iOS Simulator,id=$IOS_TARGET" \
+            -parallel-testing-enabled NO \
             -only-testing:IOSAutomationServerTests
-
-      - name: Build Rust host for simulator checks
-        run: |
-          rustup toolchain install stable --profile minimal
-          client/build-client.sh build/visiontest
 
       # The JSON-RPC server itself (JsonRpcServer + XCUITestBridge) only runs
       # inside a UI test, so the unit suite above never exercises it. Boot it
@@ -111,7 +155,7 @@ jobs:
           NSUnbufferedIO=YES xcodebuild test-without-building \
             -project ios-automation-server/IOSAutomationServer.xcodeproj \
             -scheme IOSAutomationServer \
-            -destination 'platform=iOS Simulator,name=iPhone 17' \
+            -destination "platform=iOS Simulator,id=$IOS_TARGET" \
             -parallel-testing-enabled NO \
             -only-testing:IOSAutomationServerUITests/AutomationServerUITest/testRunAutomationServer \
             > server-xcodebuild.log 2>&1 &

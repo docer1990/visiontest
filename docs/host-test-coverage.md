@@ -14,16 +14,20 @@ against controlled Android and iOS HTTP servers, recording requests and
 injecting timeouts, malformed responses and lost connections. Run it separately
 with ports 9008 and 9009 free.
 
+To run just the MCP or flow module tests from the repository root, use
+`cargo test --locked --manifest-path client/Cargo.toml --bin visiontest host_mcp::`
+or substitute `host_flow::` for the filter.
+
 ## Entry points and operations
 
 | Removed suites | Replacement checks |
 | --- | --- |
 | MainDispatchTest, CliRoutingTest, VisionTestCliTest, CliCommandIntegrationTest, AppConfigTest | `src/main.rs`, `tests/standalone_output.rs`, `tests/argfiles.rs` and `smoke.py` check local routing, version, help, required platform, errors and the exact command list in [host-contract.json](../client/fixtures/host-contract.json). |
-| McpStdioE2ETest, ToolDslTest | `smoke.py` checks the handshake and all tool names, descriptions and schemas against the same fixture in both stdio entry modes. `src/host_mcp.rs` checks typed values, invalid requests, bounded framing, deadlines and cancellation. |
+| McpStdioE2ETest, ToolDslTest | `smoke.py` checks the handshake and all tool names, descriptions and schemas against the same fixture in both stdio entry modes. Under `src/host_mcp/`, `catalog.rs` checks schemas, `calls/tests.rs` checks typed values and invalid requests, and `stdio/tests.rs` and `queue.rs` cover bounded framing, deadlines and cancellation. |
 | InitCommandTest, InitCommandE2ETest | `src/host_init.rs` and `smoke.py` check offline file contents, paths, replacement and validation for Claude, Codex and OpenCode. |
 | CliErrorHandlerTest, CliRequestExecutorTest, ParityCliTest, LoggingE2ETest | `tests/host_cli.rs`, `tests/standalone_output.rs` and both smoke scripts check validation before admission, stdout and stderr separation, mapped exit codes and returned failures in standalone and daemon modes. |
 | ActionJsonOutputTest, ActionJsonE2ETest | `tests/host_cli.rs` exercises all 14 actions on both platforms, including unsupported pairs, step-level JSON rejection, raw output, unwrapped results, RPC errors and malformed replies. `rust-host-smoke.py` checks actual process output and dispatch counts. |
-| InteractionCliTest, InteractionTargetSupportTest, ElementTapToolRegistrarTest, IOSInteractionToolRegistrarTest, IOSSwipeToolRegistrarTest | `tests/host_cli.rs`, `src/host_mcp.rs` and `check_element_actions` in the wire smoke test check target selection, app scope, gesture arguments and native RPCs. |
+| InteractionCliTest, InteractionTargetSupportTest, ElementTapToolRegistrarTest, IOSInteractionToolRegistrarTest, IOSSwipeToolRegistrarTest | `tests/host_cli.rs`, `src/host_mcp/calls/tests.rs` and `check_element_actions` in the wire smoke test check target selection, app scope, gesture arguments and native RPCs. |
 | InspectionOutputTest, AndroidWaitToolRegistrarTest, IOSWaitToolRegistrarTest, AutomationClientWaitTest, WaitOutputTest, WaitOutputE2ETest, WaitValidationCliTest | `tests/host_cli.rs`, `src/inspection.rs`, `src/host_operations.rs` and wire checks `check_inspection` and `check_wait_cancellation` cover response shapes, appearance and disappearance, polling, timeouts and cancellation. |
 | CompactInspectionTest, CompactInspectionAdaptersTest, CompactInspectionFlowTest, CompactInspectionEvaluationTest | `tests/host_cli.rs`, `tests/compact_inspection.rs`, `src/host_operations/flow_read.rs` and `check_flow_reads` cover compact filters, counts, selectors, failed reads and all eight [reference projections](benchmarks/compact-inspection.md). |
 | AndroidScreenshotToolTest, IOSScreenshotToolTest | `tests/read_operations.rs`, `tests/host_cli.rs` and `src/host_operations/flow_read.rs` check capture failures, missing methods, decoding, caller paths and file preservation. |
@@ -33,7 +37,7 @@ with ports 9008 and 9009 free.
 | Removed suites | Replacement checks |
 | --- | --- |
 | AutomationClientTest, IOSAutomationClientTest, RequestDeadlineTest | `tests/host_http.rs`, `tests/read_operations.rs` and the wire smoke test check health, exact RPC methods and parameters, typed responses, failed uploads, cancellation and deadlines. |
-| DispatchEvidenceTest, JsonRpcMutationEvidenceTest | `src/actions.rs`, `src/host_operations.rs`, `src/host_flow.rs` and `tests/host_http.rs` distinguish confirmed failures from lost or mismatched replies. An accepted POST followed by disconnect must never send a second mutation. |
+| DispatchEvidenceTest, JsonRpcMutationEvidenceTest | `src/actions.rs`, `src/host_operations.rs`, `src/host_flow/execution/tests.rs` and `tests/host_http.rs` distinguish confirmed failures from lost or mismatched replies. An accepted POST followed by disconnect must never send a second mutation. |
 | AndroidDeviceSelectionTest, AndroidValidationTest, AndroidDeviceToolRegistrarTest, IOSDeviceToolRegistrarTest, IOSSimulatorParsingTest, IOSSimulatorTest, ToolFactoryHelpersTest | `tests/target_admission.rs`, `tests/host_cli.rs`, `src/management/devices.rs` and `check_management` cover inventory parsing, diagnostics, package validation, app metadata and launch. |
 | AndroidAutomationToolRegistrarTest, AndroidStopToolRegistrarTest, ToolFactoryPathTest, ComponentHolderLifecycleTest | `src/management/android.rs`, `src/management/ios.rs` and `tests/management_mcp.rs` check discovery, installation order, forwarding, readiness, stop, process ownership and uncertain startup. |
 | HostProcessContextTest, ProcessExecutorTest, CliRequestContextTest, CallerTerminalTest | `tests/host_process.rs`, `tests/argfiles.rs`, `tests/tracing.rs` and `smoke.py` exercise caller-specific directories, environment, tool resolution, redirected streams and process limits. |
@@ -51,9 +55,9 @@ with ports 9008 and 9009 free.
 
 | Removed suites | Replacement checks |
 | --- | --- |
-| FlowBehaviorTest, FlowCommandTest, FlowCommandE2ETest, FlowInputTest, FlowPreparationTest, FlowPreparedExecutionTest | `src/host_flow.rs` and `rust-host-smoke.py` check repeated steps, files and stdin, tokenization, validation of every step before admission and execution order. |
-| FlowExecutorTest, FlowObservationTest, FlowStrictJsonTest, FlowTextOutputTest, FlowWaitResponseTest | `src/host_flow.rs`, `src/host_operations/flow_read.rs`, `check_flow_reads`, `check_step_timeouts` and `check_cancelled_evidence` check first failure, text and structured reports, strict responses, lost replies, observations and evidence. |
-| FlowRecordingBehaviorTest, FlowRecordingCommandTest, FlowRecordingE2ETest, FlowRecordingReportTest, FlowRecordingStartupTest | `src/host_flow.rs` and `check_recording` check preflight, startup deadlines, readiness, report fields and saved artifacts in both CLI modes. |
+| FlowBehaviorTest, FlowCommandTest, FlowCommandE2ETest, FlowInputTest, FlowPreparationTest, FlowPreparedExecutionTest | `src/host_flow/preflight.rs`, `src/host_flow/execution/tests.rs` and `rust-host-smoke.py` check repeated steps, files and stdin, tokenization, validation of every step before admission and execution order. |
+| FlowExecutorTest, FlowObservationTest, FlowStrictJsonTest, FlowTextOutputTest, FlowWaitResponseTest | `src/host_flow/execution/tests.rs`, `src/host_flow/reporting.rs`, `src/host_operations/flow_read.rs`, `check_flow_reads`, `check_step_timeouts` and `check_cancelled_evidence` check first failure, text and structured reports, strict responses, lost replies, observations and evidence. |
+| FlowRecordingBehaviorTest, FlowRecordingCommandTest, FlowRecordingE2ETest, FlowRecordingReportTest, FlowRecordingStartupTest | `src/host_flow/preflight.rs`, `src/host_flow/execution/tests.rs` and `check_recording` check preflight, startup deadlines, readiness, report fields and saved artifacts in both CLI modes. |
 | FlowRecordingCancellationTest, FlowRecordingEvidenceTest, FlowRecordingFinalizationTest, FlowRecordingInterruptionTest | `src/host_flow/video.rs`, `src/recording/tests.rs` and `check_recording` preserve the primary failure, saved evidence and dispatch certainty during cleanup and interruptions. |
 | AndroidRecordingCapabilitiesTest, AndroidRecordingProtocolTest, AndroidRecordingSessionTest, IosRecordingSessionTest | `src/recording/android.rs` and `src/recording/tests.rs` check time limits, owned recorder identity, simulator selection, completion, transfer and recovery. |
 | RecordingContainerInspectorTest, RecordingProcessDeadlineTest, RecordingProcessRunnerTest | `src/recording/tests.rs` and `tests/host_process.rs` check structural readiness, corrupt sample tables and video descriptions, deadlines, cancellation and reaping. |

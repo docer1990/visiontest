@@ -4,7 +4,8 @@ This guide covers building and changing VisionTest. Start with the [README](READ
 
 ## Build and smoke-test the CLI
 
-From the repository root, use stable Rust with Cargo and Python 3.9+.
+Use stable Rust with Cargo and Python 3.9+ from the repository root.
+The locked host requires Rust 1.91.0 or later.
 
 ```bash
 client/build-client.sh build/visiontest
@@ -175,12 +176,17 @@ Check server status before running device operations. When finished, use `stop_a
 
 ## Run development checks
 
-For changes to the Rust CLI:
+For Rust CLI changes, build with the minimum compiler declared in
+[`client/Cargo.toml`](client/Cargo.toml), then run the remaining checks on
+stable. With rustup, install the minimum compiler once with
+`rustup toolchain install 1.91.0 --profile minimal`.
 
 ```bash
+cargo +1.91.0 build --locked --manifest-path client/Cargo.toml
 cargo fmt --manifest-path client/Cargo.toml --check
-cargo clippy --locked --manifest-path client/Cargo.toml --all-targets -- -D warnings
+cargo clippy --locked --manifest-path client/Cargo.toml --all-targets --all-features -- -D warnings
 cargo test --locked --manifest-path client/Cargo.toml
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --manifest-path client/Cargo.toml --no-deps
 ```
 
 Before opening a pull request, run the repository gate:
@@ -213,10 +219,10 @@ Keep coverage floors and lint and detekt baselines unchanged.
 
 The Rust CLI, daemon and MCP server call shared operations in `client/src/host_operations.rs`. Keep transport in the platform clients and user-facing results in the operation layer. Validate arguments before initializing device components or contacting a backend.
 
-- **CLI or flows.** Register command adapters in `client/src/host_cli.rs`. Prepare flow steps in `client/src/host_flow.rs` before execution. See the [CLI contract](docs/agentico/specs/cli.md) and [flow guide](docs/cli-flow.md).
+- **CLI or flows.** Register command adapters in `client/src/host_cli.rs`. In `client/src/host_flow/`, validate every step in `preflight.rs` before admission, run steps in `execution.rs` and format results in `reporting.rs`. See the [CLI contract](docs/agentico/specs/cli.md) and [flow guide](docs/cli-flow.md).
 - **Daemon.** Keep cwd, environment, stdin, tracing, and output scoped to the request. Use a private `VISIONTEST_DAEMON_DIR` for process tests and stop only processes you started. See the [native CLI contract](docs/agentico/specs/native-cli.md).
 - **Native operations.** Implement the operation in the platform bridge, register its JSON-RPC method, and update the Rust operation. Add native tests, Rust wire tests and process checks against current and older responses. Document installed-bundle compatibility for iOS method changes.
-- **MCP.** Register tools in `client/src/host_mcp.rs` and reuse the CLI operations. Update [the CLI and MCP inventory](client/fixtures/host-contract.json) and discovery tests when commands or tools change. See the [README](README.md) for client configuration.
+- **MCP.** In `client/src/host_mcp/`, define tool schemas in `catalog.rs` and prepare calls in `calls.rs` using the shared CLI operations. Keep framing in `stdio.rs` and queue admission in `queue.rs`. Update [the CLI and MCP inventory](client/fixtures/host-contract.json) and discovery tests when commands or tools change. See the [README](README.md) for client configuration.
 - **Public behavior.** Update the relevant [behavioral contract](docs/agentico/specs/) and user documentation. Keep the [distributed agent skill](client/resources/agent-instructions.md) self-contained.
 
 ## Installer, releases, and benchmarks

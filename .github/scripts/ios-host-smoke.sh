@@ -34,7 +34,26 @@ xcodebuild build -project benchmarks/fixtures/ios/BenchmarkFixture.xcodeproj \
 xcrun simctl install "$target" "$output/fixture/Build/Products/Debug-iphonesimulator/BenchmarkFixture.app"
 xcrun simctl launch --terminate-running-process "$target" "$app" navigation en
 
-"$cli" --standalone get_device_info -p ios --json > "$output/info.json"
+# Building and launching the fixture can take minutes after the initial health check.
+# Exit 3 means the host failed its health probe before dispatching device.getInfo.
+max_attempts=12
+for ((attempt=1; attempt<=max_attempts; attempt++)); do
+    trace="$output/info-$attempt.jsonl"
+    if "$cli" --trace-performance "$trace" --standalone get_device_info -p ios --json > "$output/info.json"; then
+        break
+    else
+        status=$?
+    fi
+    if [[ -s "$trace" ]]; then
+        grep '"stage":"health"' "$trace" >&2 || true
+    fi
+    if (( status != 3 || attempt == max_attempts )); then
+        exit "$status"
+    fi
+    echo "Waiting for iOS server readiness after fixture launch (attempt $attempt/$max_attempts)" >&2
+    sleep 2
+done
+
 "$cli" --standalone wait_for_element -p ios --resource-id continue --bundle-id "$app" --json
 "$cli" --standalone screenshot -p ios --output "$output/screen.png"
 "$cli" --standalone flow -p ios --json --record \

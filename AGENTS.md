@@ -47,6 +47,12 @@ validation in `calls.rs`. In `client/src/host_flow/`, validate every step in
 
 ## Verification
 
+Keep short Rust unit tests inline. When fixtures or scenarios make the
+implementation hard to navigate, move the private test module to
+`<module>/tests.rs` and declare it with `#[cfg(test)] mod tests;` in the
+parent. Keep integration tests in `client/tests/`. Preserve private visibility
+when moving tests.
+
 Whenever you add, modify, rename or delete a Rust file (`*.rs`) anywhere in
 the repository, you must use `beautiful-rust:rust-review` to review the Rust
 diff before committing or reporting completion. This includes tests and build

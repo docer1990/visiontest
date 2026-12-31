@@ -27,14 +27,21 @@ assert device["state"] == "Booted", device
 print(device["id"])
 DISCOVERY
 )
+if [[ -n "${IOS_TARGET:-}" && "$target" != "$IOS_TARGET" ]]; then
+    echo "Expected XCUITest simulator $IOS_TARGET, host selected $target" >&2
+    exit 1
+fi
 echo "Testing $target with artifacts in $output"
-xcodebuild build -project benchmarks/fixtures/ios/BenchmarkFixture.xcodeproj \
-    -scheme BenchmarkFixture -destination "platform=iOS Simulator,id=$target" \
-    -derivedDataPath "$output/fixture" -quiet
-xcrun simctl install "$target" "$output/fixture/Build/Products/Debug-iphonesimulator/BenchmarkFixture.app"
+if [[ -z "${IOS_FIXTURE_APP:-}" ]]; then
+    xcodebuild build -project benchmarks/fixtures/ios/BenchmarkFixture.xcodeproj \
+        -scheme BenchmarkFixture -destination "platform=iOS Simulator,id=$target" \
+        -derivedDataPath "$output/fixture" -quiet
+    IOS_FIXTURE_APP="$output/fixture/Build/Products/Debug-iphonesimulator/BenchmarkFixture.app"
+fi
+xcrun simctl install "$target" "$IOS_FIXTURE_APP"
 xcrun simctl launch --terminate-running-process "$target" "$app" navigation en
 
-# Building and launching the fixture can take minutes after the initial health check.
+# The simulator may be busy again after installing and launching the fixture.
 # Exit 3 means the host failed its health probe before dispatching device.getInfo.
 max_attempts=12
 for ((attempt=1; attempt<=max_attempts; attempt++)); do

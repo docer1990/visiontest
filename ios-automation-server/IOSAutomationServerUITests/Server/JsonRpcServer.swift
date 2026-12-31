@@ -66,7 +66,8 @@ class JsonRpcServer {
         // binding all interfaces would expose unauthenticated UI automation to the
         // Mac's local network. The MCP server always connects via localhost.
         server.listenAddressIPv4 = "127.0.0.1"
-        try server.start(port, forceIPv4: true)
+        // Swifter defaults to background QoS, which can delay health probes on a busy simulator.
+        try server.start(port, forceIPv4: true, priority: .default)
         NSLog("JsonRpcServer: Started on 127.0.0.1:\(port)")
     }
 

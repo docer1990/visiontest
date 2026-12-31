@@ -21,7 +21,7 @@ Pinch and zoom are outside this contract.
 
 Every device CLI command MUST require an explicit platform. A valid unsupported
 platform MUST exit 5 before device setup or backend access. CLI and MCP callers
-MUST use the same registrar operations. The [CLI contract](cli.md) defines
+MUST use the same shared operations. The [CLI contract](cli.md) defines
 argument errors, output channels, and exit codes.
 
 ## Target validation

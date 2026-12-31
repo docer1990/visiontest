@@ -16,7 +16,7 @@ Android and iOS automation servers capture PNG bytes inside a device or simulato
 
 ## Decision
 
-Automation servers return the PNG as base64 in the JSON-RPC result. The Kotlin host resolves absolute or project-relative output paths, creates missing parent directories, decodes the payload, and writes through a sibling temporary file before atomically replacing the destination when supported.
+Automation servers return the PNG as base64 in the JSON-RPC result. The host resolves absolute or project-relative output paths, creates missing parent directories, decodes the payload, and writes through a sibling temporary file before atomically replacing the destination when supported.
 
 ## Rationale
 

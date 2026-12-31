@@ -2,7 +2,7 @@
 # Run against the simulator serving the XCUITest session on port 9009.
 set -euo pipefail
 
-cli=app/build/libs/visiontest
+cli=build/visiontest
 app=dev.visiontest.benchmark
 output=$(mktemp -d /tmp/vt-ios.XXXXXX)
 "$cli" --trace-performance "$output/discovery.jsonl" --standalone available_device -p ios --json \

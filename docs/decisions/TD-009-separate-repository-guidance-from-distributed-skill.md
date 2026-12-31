@@ -20,22 +20,21 @@ become invalid after `visiontest init` copies it elsewhere.
 ## Decision
 
 `AGENTS.md` guides coding agents working in the VisionTest repository.
-`app/src/main/resources/agent-instructions.md` is the self-contained source
-embedded in the JAR and written as each generated `SKILL.md`. Init prepends the
+`client/resources/agent-instructions.md` is the self-contained source
+embedded in the Rust executable and written as each generated `SKILL.md`. Init prepends the
 shared YAML frontmatter at runtime.
 
 ## Rationale
 
 Separate sources keep repository conventions out of client projects and let the
 distributed skill focus on end-to-end mobile testing. Keeping the skill in
-regular application resources preserves offline, version-aligned initialization
-without a custom Gradle copy step.
+the Rust crate preserves offline, version-aligned initialization.
 
 ## Consequences
 
 - **Positive:** Each document has one audience; an E2E packaging check rejects
   VisionTest repository-only references in the generated skill.
-- **Positive:** The packaged resource follows the standard Gradle resource path.
+- **Positive:** The host embeds the resource at compile time via `include_str!`.
 - **Negative:** Public command changes may require coordinated edits to both
   repository guidance and the distributed skill.
 

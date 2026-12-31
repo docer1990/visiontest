@@ -6,7 +6,7 @@ The eight-configuration preflight passed 128 attempts across Android/iOS, CLI/MC
 
 ## Environment and scope
 
-The completed run uses runner `5a0a7b1`, the current built JAR/native timing bundle, and the `fixture-v2-settled` fixture. Its manifest records artifact SHA256 values and fixture tree revision. The host is a MacBook Pro Mac16,8 with an Apple M4 Pro (12 cores), 24 GB RAM and macOS 27.0.1 (26A434). The JVM is Amazon Corretto 17.0.18.9.1; Python is 3.14.7. The target is an iPhone 17 simulator running iOS 26.5 over localhost HTTP. Both that simulator and the Android API 37 emulator were running while benchmark commands executed sequentially on an interactive development host.
+The completed run uses runner `5a0a7b1`, the historical Kotlin host and native timing bundle, and the `fixture-v2-settled` fixture. Its manifest records artifact SHA256 values and fixture tree revision. The host is a MacBook Pro Mac16,8 with an Apple M4 Pro (12 cores), 24 GB RAM and macOS 27.0.1 (26A434). The JVM is Amazon Corretto 17.0.18.9.1; Python is 3.14.7. The target is an iPhone 17 simulator running iOS 26.5 over localhost HTTP. Both that simulator and the Android API 37 emulator were running while benchmark commands executed sequentially on an interactive development host.
 
 Collection pins a 20-second per-case timeout. An earlier run using the template’s 8–10 second limits had one isolated warmup readiness timeout and was stopped for diagnosis. Sixty traced fixture resets then passed without reproducing it. The cause of the isolated delay remains unconfirmed. That original partial run is retained separately, including its failed attempt.
 
@@ -74,14 +74,16 @@ The runtime checkpoint passed 109 Python tests (104 passed, five device smoke te
 
 ## Prepare an isolated target
 
-Run from the repository root with Python 3.11+, the JDK, and the platform SDK.
+Run from the repository root with Python 3.11+, stable Rust and the platform SDK.
+Android builds also require a JDK. Keep new runs separate from the Kotlin results above.
 Use only the dedicated synthetic fixture. Keep exactly one Android device online
 or exactly one iOS simulator booted for the selected platform. Save its serial or
 UDID in a local manifest; the runner checks target isolation before every attempt.
 
-Build the JAR and fixtures using the [fixture guide](../../benchmarks/fixtures/README.md).
+Run `client/build-client.sh build/visiontest` and build the
+[fixtures](../../benchmarks/fixtures/README.md).
 Build/install the current Android automation APK pair or build the current iOS
-XCUITest bundle using the [contributor guide](../../CONTRIBUTING.md#build-from-source).
+XCUITest bundle using the [contributor guide](../../CONTRIBUTING.md#test-on-a-device).
 Start that platform's automation server before smoke or collection. An older
 installed server still runs commands but cannot supply a complete native baseline.
 The runner installs/resets the fixture before each operation. Setup is outside
@@ -101,7 +103,8 @@ Edit each applicable copy's `target` to the single isolated serial/UDID. Verify
 `fixtureArtifact` matches the built APK/app. Preserve the fixture identity and
 scenario setup. Fill `fixtureRevision` with the tested fixture revision and fill
 `environment` with actual build commit, installed native artifact versions,
-connection type, target OS/model, JVM version, and host OS/hardware. Use a precise
+connection type, target OS/model, and host OS/hardware. Retain the Rust
+manifest’s `unavailableReason` for the legacy `JVM` field. Use a precise
 `unavailableReason` when a fact cannot be collected; template placeholders are
 not recorded hardware or version evidence. Keep launch-only environment values
 in `processEnvironment`; do not put credentials into shared artifacts.
@@ -182,7 +185,7 @@ reviewed evidence under `benchmarks/results/baseline-<run_id>/` together with
 its provenance; the runner can write there directly using
 `--output 'benchmarks/results/baseline-{run_id}'` after local smoke succeeds.
 
-CLI `process_duration_ns` includes launcher/JVM startup and teardown/trace drain.
+CLI `process_duration_ns` includes standalone process startup, teardown and trace drain.
 CLI `operation_duration_ns` stays unavailable because tracing-off has no internal
 operation timer; `host_operation_duration_ns` describes traced registrar work
 only. MCP `operation_duration_ns` measures the timed tools/call round trip,

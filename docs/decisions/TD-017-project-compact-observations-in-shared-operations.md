@@ -16,7 +16,7 @@ Installed native servers already provide the fields required for this view.
 Native selector arguments use precedence rather than conjunction.
 
 ## Decision
-Project an opt-in versioned compact representation in shared Kotlin operations.
+Project an opt-in versioned compact representation in shared host operations.
 Return a single observed selector and identify duplicates before host filtering.
 
 ## Rationale

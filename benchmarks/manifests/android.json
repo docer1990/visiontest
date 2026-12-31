@@ -6,14 +6,11 @@
   "fixtureArtifact": "benchmarks/fixtures/android/build/outputs/apk/debug/android-test-fixture-debug.apk",
   "fixtureRevision": "fixture-v2-settled",
   "cliPrefix": [
-    "java",
-    "-jar",
-    "app/build/libs/visiontest.jar"
+    "build/visiontest",
+    "--standalone"
   ],
   "mcpPrefix": [
-    "java",
-    "-jar",
-    "app/build/libs/visiontest.jar",
+    "build/visiontest",
     "serve"
   ],
   "environment": {
@@ -33,7 +30,7 @@
       "unavailableReason": "Record on the benchmark host before collection"
     },
     "JVM": {
-      "unavailableReason": "Record on the benchmark host before collection"
+      "unavailableReason": "The Rust host runs without a JVM"
     },
     "hostOS": {
       "unavailableReason": "Record on the benchmark host before collection"

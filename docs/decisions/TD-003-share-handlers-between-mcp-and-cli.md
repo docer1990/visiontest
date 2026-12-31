@@ -16,7 +16,9 @@ VisionTest exposes automation operations through MCP and a command-line interfac
 
 ## Decision
 
-Operations exposed through both surfaces call the same internal suspend handlers on the focused registrars. MCP registrations extract `CallToolRequest` arguments and delegate through `ToolScope`; CLI commands parse typed arguments and delegate through `ComponentHolder`.
+Both surfaces call the same operation handlers. Under [TD-022](TD-022-ship-the-rust-host.md),
+the Rust MCP and CLI adapters parse their respective inputs and delegate to
+shared operations. These replace the original Kotlin registrar handlers.
 
 ## Rationale
 
@@ -26,8 +28,7 @@ Sharing the behavior-bearing handler preserves platform semantics without duplic
 
 - **Positive:** Fixes to device behavior apply consistently to MCP and CLI callers.
 - **Positive:** Adapter tests can focus on argument and error translation rather than re-testing device logic.
-- **Negative:** Internal registrar handlers form a shared seam that both front ends depend on.
-- **Negative:** CLI wiring constructs registrars even though it does not register MCP tools.
+- **Negative:** Changes to the shared handler contract affect both adapters.
 
 ## Alternatives Considered
 

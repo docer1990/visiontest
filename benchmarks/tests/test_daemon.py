@@ -19,9 +19,9 @@ class DaemonBenchmarkTest(unittest.TestCase):
     def test_modes_preserve_command_and_failure_evidence(self):
         result = dict(duration_ns=1200000, exit_code=1, stdout='', stderr='outcome is uncertain', timed_out=False)
         with patch.object(daemon, 'run_process', return_value=result) as execute:
-            row = daemon.measure(['java', '-jar', 'app.jar'], ['get_device_info', '-p', 'ios'],
+            row = daemon.measure(['build/visiontest'], ['get_device_info', '-p', 'ios'],
                                  mode='standalone', phase='subsequent', timeout_ms=10, env={})
-        self.assertEqual(['java', '-jar', 'app.jar', '--standalone', 'get_device_info', '-p', 'ios'],
+        self.assertEqual(['build/visiontest', '--standalone', 'get_device_info', '-p', 'ios'],
                          execute.call_args.args[0])
         self.assertEqual(['get_device_info', '-p', 'ios'], row['command'])
         self.assertEqual(1.2, row['duration_ms'])
@@ -48,7 +48,7 @@ class DaemonBenchmarkTest(unittest.TestCase):
                     'command': command, 'uncertain': False}
         with tempfile.TemporaryDirectory() as temporary, patch.object(daemon, 'run_process', return_value=result):
             output = Path(temporary) / 'result'
-            summary = daemon.collect(['java'], platform_name='ios', output=output,
+            summary = daemon.collect(['build/visiontest'], platform_name='ios', output=output,
                                      repetitions=2, timeout_ms=1000, env={}, target='fixture', execute=execute,
                                      prepare=lambda *a, **kw: {'setup_duration_ns': 9000000000, 'setup_error': None})
             self.assertEqual(12, len(calls))
@@ -62,7 +62,7 @@ class DaemonBenchmarkTest(unittest.TestCase):
             self.assertEqual(1, summary['flow/daemon']['median_ms'])
             self.assertEqual(16, len((output / 'samples.jsonl').read_text().splitlines()))
             calls.clear()
-            daemon.collect(['java'], platform_name='android', output=Path(temporary) / 'android',
+            daemon.collect(['build/visiontest'], platform_name='android', output=Path(temporary) / 'android',
                            repetitions=2, timeout_ms=1000, env={}, target='fixture', execute=execute,
                                      prepare=lambda *a, **kw: {'setup_duration_ns': 9000000000, 'setup_error': None})
             self.assertEqual(['flow', '-p', 'android', '--step',
@@ -71,23 +71,38 @@ class DaemonBenchmarkTest(unittest.TestCase):
                               '--json'], calls[6][0])
             self.assertEqual(calls[6][0], calls[9][0])
 
-    def test_interrupted_pair_preserves_completed_measurement(self):
+    def test_interrupted_collection_preserves_completed_measurement(self):
         result = dict(exit_code=0, stdout='{}', stderr='', timed_out=False)
 
         def execute(prefix, command, *, mode, phase, **kwargs):
-            if mode == 'rust':
+            if mode == 'daemon' and phase == 'subsequent':
                 raise KeyboardInterrupt
             return {**result, 'mode': mode, 'phase': phase}
 
         with tempfile.TemporaryDirectory() as temporary, patch.object(daemon, 'run_process', return_value=result):
             output = Path(temporary) / 'result'
             with self.assertRaises(KeyboardInterrupt):
-                daemon.collect(['java'], native_prefix=['rust'], platform_name='ios', target='fixture',
+                daemon.collect(['build/visiontest'], platform_name='ios', target='fixture',
                                output=output, repetitions=1, timeout_ms=1000, env={}, execute=execute,
                                prepare=lambda *args, **kwargs: {'setup_error': None})
             rows = [json.loads(line) for line in (output / 'samples.jsonl').read_text().splitlines()]
             self.assertEqual(('daemon', 'first_use'), (rows[-1]['mode'], rows[-1]['phase']))
-            self.assertNotIn('paired_output_equal', rows[-1])
+            self.assertEqual('command', rows[-1]['case'])
+
+    def test_default_binary_is_used_for_collection_and_provenance(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            argv = ['daemon', '--platform', 'ios', '--target', 'one', '--output', temporary]
+            with patch('sys.argv', argv), patch('builtins.print'), \
+                    patch.object(Path, 'read_bytes', return_value=b'host'), \
+                    patch.object(daemon, 'collect', return_value={}) as collect, \
+                    patch.object(daemon, 'run_process', return_value={'stdout': 'test'}) as run:
+                daemon.main()
+            host = str(Path('build/visiontest').resolve())
+            self.assertEqual([host], collect.call_args.args[0])
+            run.assert_any_call([host, '--version'], 5000)
+            provenance = json.loads((output / 'environment.json').read_text())
+            self.assertIn('native_cli_sha256', provenance)
 
     def test_complete_trace_exposes_host_costs_and_no_initialization_is_explicit_zero(self):
         result = dict(duration_ns=1200000, exit_code=0, stdout='{}', stderr='', timed_out=False)
@@ -97,7 +112,7 @@ class DaemonBenchmarkTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, patch.object(daemon, 'run_process', return_value=result):
             trace = Path(temporary) / 'trace.jsonl'
             trace.write_text('\n'.join(json.dumps(row) for row in rows))
-            row = daemon.measure(['java'], ['get_device_info'], mode='daemon', phase='subsequent',
+            row = daemon.measure(['build/visiontest'], ['get_device_info'], mode='daemon', phase='subsequent',
                                  timeout_ms=10, env={}, trace_path=trace)
             self.assertTrue(row['trace_complete'])
             self.assertEqual(23, row['host_invocation_ns'])
@@ -110,7 +125,7 @@ class DaemonBenchmarkTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, patch.object(daemon, 'run_process', return_value=result), \
                 patch.object(daemon, 'measure') as execute:
             output = Path(temporary) / 'result'
-            summary = daemon.collect(['java'], platform_name='ios', target='fixture', output=output,
+            summary = daemon.collect(['build/visiontest'], platform_name='ios', target='fixture', output=output,
                                      repetitions=1, timeout_ms=1000, env={}, execute=execute,
                                      prepare=lambda *a, **kw: {'setup_duration_ns': 9, 'setup_error': 'fixture not ready'})
             execute.assert_not_called()
@@ -127,17 +142,17 @@ class DaemonBenchmarkTest(unittest.TestCase):
         installed = {**success, 'stdout': 'package:/fixture.apk'}
         with patch.object(daemon, 'run_process', side_effect=[inventory, installed, success, success]) as run, \
                 patch.object(daemon, 'wait_fixture_ready', return_value=(True, None)) as ready:
-            result = daemon.prepare_fixture(['java'], platform_name='android', target='fixture', timeout_ms=1000, env={})
+            result = daemon.prepare_fixture(['build/visiontest'], platform_name='android', target='fixture', timeout_ms=1000, env={})
             self.assertIsNone(result['setup_error'])
             self.assertEqual(['adb', '-s', 'fixture', 'shell', 'am', 'force-stop', 'dev.visiontest.benchmark'],
                              run.call_args_list[2].args[0])
-            self.assertEqual(['java', '--standalone'], ready.call_args.args[1]['cliPrefix'])
+            self.assertEqual(['build/visiontest', '--standalone'], ready.call_args.args[1]['cliPrefix'])
 
     def test_ambiguous_target_never_resets_an_app(self):
         inventory = dict(exit_code=0, stdout='List of devices attached\nfixture device\nother device\n',
                          stderr='', timed_out=False, duration_ns=1)
         with patch.object(daemon, 'run_process', return_value=inventory) as run:
-            result = daemon.prepare_fixture(['java'], platform_name='android', target='fixture', timeout_ms=1000, env={})
+            result = daemon.prepare_fixture(['build/visiontest'], platform_name='android', target='fixture', timeout_ms=1000, env={})
         self.assertIsNotNone(result['setup_error'])
         self.assertEqual(1, run.call_count)
 
@@ -148,7 +163,7 @@ class DaemonBenchmarkTest(unittest.TestCase):
         absent = {**success, 'exit_code': 3}
         with patch.object(daemon, 'run_process', side_effect=[inventory, installed, absent, success]) as run, \
                 patch.object(daemon, 'wait_fixture_ready', return_value=(True, None)):
-            result = daemon.prepare_fixture(['java'], platform_name='ios', target='fixture', timeout_ms=1000, env={})
+            result = daemon.prepare_fixture(['build/visiontest'], platform_name='ios', target='fixture', timeout_ms=1000, env={})
         self.assertIsNone(result['setup_error'])
         self.assertEqual(['xcrun', 'simctl', 'terminate', 'fixture', 'dev.visiontest.benchmark'], run.call_args_list[2].args[0])
         self.assertEqual(['xcrun', 'simctl', 'launch', 'fixture', 'dev.visiontest.benchmark', 'navigation', 'en'],
@@ -158,6 +173,6 @@ class DaemonBenchmarkTest(unittest.TestCase):
         result = dict(duration_ns=1200000, exit_code=0, stdout='{"success":false,"error":"native failure"}',
                       stderr='', timed_out=False)
         with patch.object(daemon, 'run_process', return_value=result):
-            row = daemon.measure(['java'], ['get_device_info'], mode='daemon', phase='subsequent',
+            row = daemon.measure(['build/visiontest'], ['get_device_info'], mode='daemon', phase='subsequent',
                                  timeout_ms=10, env={})
         self.assertTrue(row['operation_failed'])

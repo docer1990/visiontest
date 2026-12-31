@@ -12,7 +12,7 @@
 
 set -euo pipefail
 
-CLI=app/build/libs/visiontest
+CLI=build/visiontest
 OUTPUT="${VISIONTEST_SMOKE_OUTPUT:-.}"
 mkdir -p "$OUTPUT"
 export VISIONTEST_DAEMON_DIR

@@ -1,4 +1,4 @@
-"""Measure JSON strings exported by CompactInspectionEvaluationTest."""
+"""Measure JSON strings exported by client/tests/compact_inspection.rs."""
 import argparse
 import json
 from pathlib import Path

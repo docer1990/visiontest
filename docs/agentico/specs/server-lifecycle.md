@@ -126,6 +126,5 @@ A fenced platform requires explicit native-backend and daemon restart.
 
 - Check the shared lifecycle operations in `client/src/management/android.rs`
   and `client/src/management/ios.rs` with `client/rust-host-smoke.py`.
-- Use `client/smoke.py` for daemon control and live Kotlin daemon compatibility.
-- The Kotlin reference tests include `AndroidStopToolRegistrarTest`,
-  `CliCommandIntegrationTest` and `McpStdioE2ETest`.
+- Use `client/smoke.py` for daemon control and
+  `client/test-legacy-upgrade.sh` for [live Kotlin daemon upgrades](../../legacy-daemon.md).

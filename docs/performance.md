@@ -220,8 +220,8 @@ host lifecycles, and leave unavailable timing boundaries as gaps. They do not
 claim speedups or agent usage from command timings.
 
 Each tracing pair resets the same fixture revision before both attempts and
-alternates off/on order. In this Kotlin reference benchmark, CLI external process timing includes JVM
-startup and trace drain. CLI operation-only overhead is unavailable with tracing disabled;
+alternates off/on order. The default CLI manifest uses `build/visiontest --standalone`.
+External timing includes process startup and trace drain. CLI operation-only overhead is unavailable with tracing disabled;
 MCP tools/call overhead excludes verification and initialization. Per-sample
 process overhead is unavailable in persistent warm MCP. Full details are in the
 [benchmark behavioral contract](agentico/specs/performance-benchmarks.md).

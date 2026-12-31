@@ -59,7 +59,7 @@ class CompactCollectionTest(unittest.TestCase):
         report, commands, request_count = self.collect()
         self.assertEqual(8, len(report["samples"]))
         self.assertEqual(8, request_count)
-        self.assertEqual(16, len([argv for argv in commands if argv[0] == "java"]))
+        self.assertEqual(16, len([argv for argv in commands if argv[:2] == [str(COLLECTOR.parents[2] / "build/visiontest"), "--standalone"]]))
         forms = [argv for argv in commands if any("input_text " in arg for arg in argv)]
         self.assertEqual(2, len(forms))
         for argv in forms:
@@ -134,7 +134,7 @@ class CompactCollectionTest(unittest.TestCase):
                 self.assertIn("error", record)
 
     def test_command_timeout_keeps_partial_process_evidence(self):
-        error = subprocess.TimeoutExpired("java", 60, output=b"partial output", stderr=b"partial error")
+        error = subprocess.TimeoutExpired("visiontest", 60, output=b"partial output", stderr=b"partial error")
         report, _, _ = self.collect(command_error=error)
         for sample in report["samples"]:
             for kind in ("inspection", "flow"):

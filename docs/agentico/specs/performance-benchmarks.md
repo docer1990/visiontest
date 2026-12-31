@@ -14,6 +14,9 @@ The local JSON manifest is configuration, not a trace. It pins `platform`
 select among multiple targets. The environment requires entries for `build`,
 `nativeArtifactVersions`, `connectionType`, `targetOS`, `targetModel`, `JVM`, and
 `hostOS`; each entry has either a `value` or an `unavailableReason`.
+For Rust manifests, set the legacy `JVM` field to an `unavailableReason`
+explaining that the host runs without a JVM. Use `build/visiontest --standalone`
+for fresh CLI processes and `build/visiontest serve` for persistent MCP.
 Optional `processEnvironment` maps explicit child-process environment variable
 names to string values; those values are launch configuration, not environment
 metadata or timing trace content.
@@ -157,12 +160,12 @@ started/completed/observed invocation counts. Missing, extra, discontinuous, or
 mismatched invocations invalidate attribution for the whole session. Samples then
 retain a false trace_complete and a fixed gap category, without attributed IDs.
 Valid attribution may still contain measurement gaps. A traced attempt that never
-reaches a registrar operation has host_operation_missing, rather than zero time.
+reaches a shared operation has host_operation_missing, rather than zero time.
 
 Attributed samples retain trace_file and trace_dispatches for review, session_id,
 invocation_id, invocation_sequence, host_operation_duration_ns, host_stages,
 native_stages, and optional http_service_difference_estimate_ns. Stage totals have
-count, inclusive_ns and self_ns. Only registrar operation spans and their
+count, inclusive_ns and self_ns. Only shared operation spans and their
 descendants contribute; preparation, component startup and unrelated invocations
 are excluded. Self time subtracts the union of direct child intervals clipped to
 the parent's interval, in one clock domain. Native request clocks remain separate
@@ -187,7 +190,7 @@ process including initialize/discovery/verification and orderly close/drain.
 Warm MCP has no per-operation process lifetime and leaves that boundary null.
 operation_duration_ns is the MCP tools/call round trip excluding verification.
 CLI leaves this field null in both states because disabled tracing has no internal
-operation timer. Traced registrar timing is a separate host_operation_duration_ns;
+operation timer. Traced operation timing is a separate host_operation_duration_ns;
 it cannot stand in for a missing tracing-off value.
 
 summary.json keeps existing overall fields and adds groups by case/mode/lifecycle/

@@ -20,7 +20,6 @@ plugins {
 }
 
 rootProject.name = "VisionTest"
-include("app")
 include("automation-server")
 include(":android-test-fixture")
 project(":android-test-fixture").projectDir = file("benchmarks/fixtures/android")

@@ -135,11 +135,11 @@ def prepare_fixture(prefix, *, platform_name, target, timeout_ms, env):
 
 
 def collect(prefix, *, platform_name, target, output, repetitions, timeout_ms, env,
-            execute=measure, prepare=prepare_fixture, native_prefix=None):
+            execute=measure, prepare=prepare_fixture):
     """Fresh client process per sample; lifecycle calls are outside operation samples."""
     output.mkdir(parents=True, exist_ok=False)
     samples = []
-    measured_modes = ['standalone', 'daemon'] + (['rust'] if native_prefix else [])
+    measured_modes = ['standalone', 'daemon']
 
     def control(*args):
         return run_process(prefix + ['daemon', *args], timeout_ms, env)
@@ -164,7 +164,7 @@ def collect(prefix, *, platform_name, target, output, repetitions, timeout_ms, e
             stream.write(json.dumps(row, sort_keys=True) + '\n'); stream.flush()
         try:
             for name, command in commands.items():
-                for mode in ['standalone', 'daemon']:
+                for mode in measured_modes:
                     control('stop')
                     # Stop acknowledges before cleanup; wait for metadata removal without starting work.
                     deadline = time.monotonic() + 35
@@ -179,34 +179,18 @@ def collect(prefix, *, platform_name, target, output, repetitions, timeout_ms, e
                                 'mode': mode, 'phase': 'cold_host', 'command': ['daemon', 'start'],
                                 'case': name, 'uncertain': False, 'rss_kib': rss_kib(status().get('pid'))})
                     for index in range(repetitions + 1):
-                        clients = [(mode, prefix)]
-                        if mode == 'daemon' and native_prefix:
-                            clients.append(('rust', native_prefix))
-                            if index % 2:
-                                clients.reverse()
-                        paired_outputs = []
-                        try:
-                            for client_mode, client_prefix in clients:
-                                trace = output / f'{name}-{client_mode}-{index}.trace.jsonl'
-                                phase = 'first_use' if index == 0 else 'subsequent'
-                                setup = prepare(prefix, platform_name=platform_name, target=target, timeout_ms=timeout_ms, env=env)
-                                if setup['setup_error']:
-                                    row = {'duration_ns': None, 'duration_ms': None, 'exit_code': None, 'stdout': '',
-                                           'stderr': '', 'timed_out': False, 'mode': client_mode, 'phase': phase,
-                                           'command': command, 'uncertain': False, 'trace_complete': False}
-                                else:
-                                    row = execute(client_prefix, command, mode=client_mode, phase=phase,
-                                                  timeout_ms=timeout_ms, env=env, trace_path=trace)
-                                row.update(case=name, iteration=index, rss_kib=rss_kib(status().get('pid')), **setup)
-                                paired_outputs.append(row)
-                            if len(paired_outputs) == 2:
-                                first, second = paired_outputs
-                                parity = all(first[key] == second[key] for key in ('exit_code', 'stdout', 'stderr'))
-                                for row in paired_outputs:
-                                    row['paired_output_equal'] = parity
-                        finally:
-                            for row in paired_outputs:
-                                record(row)
+                        trace = output / f'{name}-{mode}-{index}.trace.jsonl'
+                        phase = 'first_use' if index == 0 else 'subsequent'
+                        setup = prepare(prefix, platform_name=platform_name, target=target, timeout_ms=timeout_ms, env=env)
+                        if setup['setup_error']:
+                            row = {'duration_ns': None, 'duration_ms': None, 'exit_code': None, 'stdout': '',
+                                   'stderr': '', 'timed_out': False, 'mode': mode, 'phase': phase,
+                                   'command': command, 'uncertain': False, 'trace_complete': False}
+                        else:
+                            row = execute(prefix, command, mode=mode, phase=phase,
+                                          timeout_ms=timeout_ms, env=env, trace_path=trace)
+                        row.update(case=name, iteration=index, rss_kib=rss_kib(status().get('pid')), **setup)
+                        record(row)
                     if mode == 'daemon':
                         time.sleep(1)
                         record({'mode': mode, 'phase': 'idle_rss', 'case': name,
@@ -232,35 +216,30 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--platform', choices=['android', 'ios'], required=True)
     parser.add_argument('--target', required=True, help='Sole Android serial or booted iOS simulator UDID')
-    parser.add_argument('--jar', type=Path, default=Path('app/build/libs/visiontest.jar'))
-    parser.add_argument('--java', default='java')
-    parser.add_argument('--native-cli', type=Path, help='Matching Rust executable for paired warm samples')
+    parser.add_argument('--native-cli', type=Path, default=Path('build/visiontest'))
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--repetitions', type=int, default=10)
     parser.add_argument('--timeout-ms', type=int, default=60000)
     args = parser.parse_args()
     if args.repetitions < 1 or args.timeout_ms < 1:
         parser.error('repetitions and timeout must be positive')
-    jar = args.jar.resolve()
+    binary = args.native_cli.resolve()
     with tempfile.TemporaryDirectory(prefix='vtd-', dir='/tmp') as runtime:
-        env = {**os.environ, 'VISIONTEST_DAEMON_DIR': runtime, 'VISIONTEST_JAR': str(jar)}
-        native_prefix = [str(args.native_cli.resolve())] if args.native_cli else None
-        summary = collect([args.java, '-jar', str(jar)], platform_name=args.platform,
+        env = {**os.environ, 'VISIONTEST_DAEMON_DIR': runtime}
+        summary = collect([str(binary)], platform_name=args.platform,
                           target=args.target, output=args.output, repetitions=args.repetitions,
-                          timeout_ms=args.timeout_ms, env=env, native_prefix=native_prefix)
+                          timeout_ms=args.timeout_ms, env=env)
     provenance = {'host': platform.platform(), 'python': platform.python_version(),
-                  'java': run_process([args.java, '-version'], 5000)['stderr'], 'platform': args.platform,
+                  'native_cli_version': run_process([str(binary), '--version'], 5000)['stdout'].strip(),
+                  'platform': args.platform,
                   'target': args.target,
-                  'jar_sha256': hashlib.sha256(jar.read_bytes()).hexdigest(),
+                  'native_cli_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
                   'git_commit': run_process(['git', 'rev-parse', 'HEAD'], 2000)['stdout'].strip(),
                   'worktree': run_process(['git', 'status', '--porcelain'], 2000)['stdout'],
                   'limitations': ['Synthetic fixture reset/readiness precedes every timed sample; setup native calls are untraced.',
                                    'RSS is host resident set after completion, not peak client RSS.',
                                    'Native HTTP and health spans are reported without subtracting admission costs.',
                                    'Short local pilot; no hardware-independent speed threshold.']}
-    if args.native_cli:
-        provenance['native_cli_version'] = run_process([str(args.native_cli.resolve()), '--version'], 5000)['stdout'].strip()
-        provenance['native_cli_sha256'] = hashlib.sha256(args.native_cli.read_bytes()).hexdigest()
     (args.output / 'environment.json').write_text(json.dumps(provenance, indent=2) + '\n')
     print(json.dumps(summary, indent=2))
 

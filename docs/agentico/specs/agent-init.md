@@ -46,7 +46,7 @@ The required `--agent` option MUST split on commas and trim surrounding whitespa
 
 ### Requirement: Instructions are embedded for offline use
 
-The Rust build MUST embed `app/src/main/resources/agent-instructions.md`
+The Rust build MUST embed `client/resources/agent-instructions.md`
 directly into the executable. Init MUST prepend YAML frontmatter containing
 `name: visiontest` and an activation-oriented description, followed by a
 generated-by line identifying the version reported by `visiontest --version`.
@@ -178,8 +178,10 @@ Servers already running before the session SHALL remain active.
 
 ## Verification
 
-- Production command and resource packaging: `app/src/main/kotlin/dev/visiontest/cli/commands/InitCommand.kt`, `app/src/main/kotlin/dev/visiontest/cli/VisionTestCli.kt`, `app/src/main/resources/agent-instructions.md`
-- Executable tests: `app/src/test/kotlin/dev/visiontest/cli/InitCommandTest.kt`, `app/src/test/kotlin/dev/visiontest/cli/InitCommandE2ETest.kt`, `app/src/test/kotlin/dev/visiontest/cli/VisionTestCliTest.kt`
+- `client/src/host_init.rs` embeds `client/resources/agent-instructions.md`.
+- `client/smoke.py` checks the installed executable offline for Claude, Codex
+  and OpenCode. Compare the generated files with the embedded guidance and
+  the required frontmatter.
 
 ## Native lifecycle and evidence guidance
 

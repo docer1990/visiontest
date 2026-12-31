@@ -450,7 +450,7 @@ saved path. See [the recording design](2026-10-22-flow-recording-design.md).
 
 ## Flow verification
 
-The executable scenarios in `app/src/test/resources/features/flow.feature` cover
+Rust flow tests and `client/rust-host-smoke.py` cover
 preflight, ordered execution, operation failure, uncertainty, bounded evidence,
 final observations and observation failure. Focused tests cover parsing,
 shared results and transport deadlines on both platforms.
@@ -461,9 +461,8 @@ shared results and transport deadlines on both platforms.
   `client/src/host_cli.rs` and dispatches operations through `client/src/host_operations.rs`.
 - Check [entry point and device command parity](native-cli.md) with the Rust
   tests under `client/tests/` and both [smoke tests](../../../AGENTS.md#verification).
-- The Kotlin reference suite under `app/src/test/kotlin/dev/visiontest/` includes
-  `MainDispatchTest`, `VisionTestCliTest`, `CliErrorHandlerTest`,
-  `CliCommandIntegrationTest` and `McpStdioE2ETest`.
+- `client/smoke.py` checks root help and MCP discovery against the
+  [CLI and MCP inventory](../../../client/fixtures/host-contract.json).
 
 ## Compact interactive inspection
 
@@ -496,8 +495,7 @@ schema and examples in [CLI JSON](../../cli-json.md#compact-interactive-elements
 ### Requirement: Default logging is concise and preserves diagnostics
 
 The installed Rust host MUST send diagnostics to stderr and keep routine
-logging out of CLI stdout and MCP protocol output. The Kotlin reference
-implementation retains its SLF4J defaults and logger tests.
+logging out of CLI stdout and MCP protocol output.
 
 #### Scenario: Structured output with diagnostics
 

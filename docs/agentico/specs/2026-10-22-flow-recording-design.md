@@ -127,7 +127,7 @@ finalization. Signal only the owned recorder; stopping the ADB client alone is
 not proof that Android's remote recorder stopped. Bound all waits and transfers.
 Use forced termination only as bounded cleanup after graceful stop fails and
 report recording failure. Clean up within cancellation-resistant finalization
-when a coroutine is cancelled. JVM shutdown should attempt bounded cleanup of
+when a request is cancelled. Host shutdown should attempt bounded cleanup of
 owned resources, but abrupt process or host termination cannot guarantee a saved
 video or a final JSON report.
 
@@ -176,8 +176,7 @@ Test stdout framing and text output using the packaged CLI and fake executables.
 Use synchronization gates and virtual clocks for ordering rather than timing
 thresholds in unit tests.
 
-Run `./gradlew :app:test`, `./gradlew :app:e2eTest`, `./gradlew build` and
-`git diff --check` before delivery. Run device smoke tests and paired recordings
+Run the [repository checks](../../../AGENTS.md#verification) before delivery. Run device smoke tests and paired recordings
 on Android and iOS Simulator. Confirm that the saved video contains the expected
 screen transition, not only a successful subprocess exit. Compare identical
 flows with and without recording, separating startup, flow execution and

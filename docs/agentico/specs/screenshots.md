@@ -34,7 +34,7 @@ The MCP server MUST expose `android_screenshot` and `ios_screenshot`. Each tool 
 
 #### Scenario: MCP tool selection
 
-- **Given** both platform registrars are registered
+- **Given** both platform tools are registered
 - **When** an MCP client lists tools
 - **Then** `android_screenshot` and `ios_screenshot` SHALL each appear once with an input schema and description
 
@@ -80,7 +80,7 @@ The saver MUST create missing parent directories, decode the base64 before creat
 
 ### Requirement: Invalid server responses do not create screenshots
 
-Malformed JSON, malformed JSON-RPC result or error shapes, `success: false`, missing or empty `pngBase64`, invalid base64, and handled file-system `IOException` paths MUST produce descriptive `Screenshot failed` text and MUST NOT leave a new completed screenshot. JSON-RPC error code `-32601` MUST identify an outdated Android APK or iOS bundle and advise rebuilding or updating it. An unexpected non-I/O exception after temporary-file creation MUST trigger best-effort temporary-file deletion and then propagate through the normal MCP or CLI error path.
+Malformed JSON, malformed JSON-RPC result or error shapes, `success: false`, missing or empty `pngBase64`, invalid base64, and handled file-system errors MUST produce descriptive `Screenshot failed` text and MUST NOT leave a new completed screenshot. JSON-RPC error code `-32601` MUST identify an outdated Android APK or iOS bundle and advise rebuilding or updating it. An unexpected non-I/O exception after temporary-file creation MUST trigger best-effort temporary-file deletion and then propagate through the normal MCP or CLI error path.
 
 #### Scenario: Invalid base64
 
@@ -109,5 +109,6 @@ Malformed JSON, malformed JSON-RPC result or error shapes, `success: false`, mis
 ## Verification
 
 - Production JSON-RPC and capture: `automation-server/src/androidTest/java/dev/visiontest/automationserver/JsonRpcServerInstrumented.kt`, `automation-server/src/main/java/dev/visiontest/automationserver/uiautomator/BaseUiAutomatorBridge.kt`, `automation-server/src/main/java/dev/visiontest/automationserver/uiautomator/UiAutomatorModels.kt`, `ios-automation-server/IOSAutomationServerUITests/Server/JsonRpcServer.swift`, `ios-automation-server/IOSAutomationServerUITests/Bridge/XCUITestBridge.swift`, `ios-automation-server/IOSAutomationServerUITests/Models/AutomationModels.swift`
-- Production clients and persistence: `app/src/main/kotlin/dev/visiontest/android/AutomationClient.kt`, `app/src/main/kotlin/dev/visiontest/ios/IOSAutomationClient.kt`, `app/src/main/kotlin/dev/visiontest/tools/ToolDsl.kt`, `app/src/main/kotlin/dev/visiontest/tools/ScreenshotSaver.kt`, `app/src/main/kotlin/dev/visiontest/tools/AndroidAutomationToolRegistrar.kt`, `app/src/main/kotlin/dev/visiontest/tools/IOSAutomationToolRegistrar.kt`, `app/src/main/kotlin/dev/visiontest/cli/commands/ScreenshotCommand.kt`
-- Executable tests: `app/src/test/kotlin/dev/visiontest/tools/AndroidScreenshotToolTest.kt`, `app/src/test/kotlin/dev/visiontest/tools/IOSScreenshotToolTest.kt`, `app/src/test/kotlin/dev/visiontest/McpStdioE2ETest.kt`, `automation-server/src/test/java/dev/visiontest/automationserver/uiautomator/UiAutomatorModelsTest.kt`, `ios-automation-server/IOSAutomationServerTests/AutomationModelsTests.swift`
+- Check host persistence in `client/src/read_operations.rs` with
+  `client/tests/read_operations.rs` and `client/rust-host-smoke.py`.
+- Native model tests include `automation-server/src/test/java/dev/visiontest/automationserver/uiautomator/UiAutomatorModelsTest.kt`, `ios-automation-server/IOSAutomationServerTests/AutomationModelsTests.swift`

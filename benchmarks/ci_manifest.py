@@ -130,7 +130,7 @@ def _environment(platform: str, target_metadata: dict, template: dict) -> tuple[
     fixture_revision = _run(['git', 'rev-parse', f'HEAD:benchmarks/fixtures/{platform}'])
     if not source_sha or not fixture_revision:
         raise ValueError('cannot resolve source and fixture revisions')
-    jar = _artifact('app/build/libs/visiontest.jar')
+    host = _artifact(template['cliPrefix'][0])
     fixture_path = template['fixtureArtifact']
     if platform == 'android':
         fixture = _artifact(fixture_path)
@@ -157,9 +157,9 @@ def _environment(platform: str, target_metadata: dict, template: dict) -> tuple[
                      if os.environ.get(name)}
     return {
         **target_metadata,
-        'build': {'value': {'sourceSHA': source_sha, 'jar': jar, 'fixture': fixture}},
+        'build': {'value': {'sourceSHA': source_sha, 'host': host, 'fixture': fixture}},
         'nativeArtifactVersions': {'value': native},
-        'JVM': _optional(['java', '-version']),
+        'JVM': template['environment']['JVM'],
         'hostOS': {'value': {'system': host_platform.system(), 'release': host_platform.release(),
                              'version': host_platform.version()}},
         'hostCPU': {'value': {'architecture': host_platform.machine(), 'logicalCores': os.cpu_count()}},

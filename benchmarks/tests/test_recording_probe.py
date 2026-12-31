@@ -56,12 +56,12 @@ class RecordingProbeTest(unittest.TestCase):
 
     def test_runner_rejects_invalid_round_count_without_device_access(self):
         with self.assertRaises(ValueError):
-            run_probe("ios", "unused", "missing.jar", "unused-output", rounds=0)
+            run_probe("ios", "unused", "missing-visiontest", "unused-output", rounds=0)
 
     def test_trace_option_precedes_flow_subcommand(self):
-        self.assertEqual(["java", "-jar", "source.jar", "--trace-performance", "trace.jsonl",
+        self.assertEqual(["build/visiontest", "--standalone", "--trace-performance", "trace.jsonl",
                           "flow", "-p", "ios", "--record"],
-                         traced_flow_command(["java", "-jar", "source.jar", "flow", "-p", "ios"],
+                         traced_flow_command(["build/visiontest", "--standalone", "flow", "-p", "ios"],
                                              "trace.jsonl", record=True))
 
     def test_android_fixture_uses_accessibility_descriptions_not_short_resource_ids(self):

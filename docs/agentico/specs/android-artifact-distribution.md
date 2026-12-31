@@ -113,4 +113,3 @@ Network, tag-discovery, checksum, unsupported-host, and filesystem failures in `
   `client/installer-smoke.py` on all four hosts in `.github/workflows/release.yaml`.
 - Check the Rust implementation in `client/src/management/android.rs`
   with the wire fixtures in `client/rust-host-smoke.py`.
-- `ToolFactoryPathTest` covers the Kotlin reference implementation.

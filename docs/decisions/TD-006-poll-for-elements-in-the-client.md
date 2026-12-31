@@ -16,7 +16,7 @@ Agents previously repeated single-shot element searches while waiting for UI tra
 
 ## Decision
 
-Kotlin clients perform bounded polling of the existing `ui.findElement` operation at 500 ms intervals. Android and iOS expose consistent appear and gone waits: appearance returns the find result, disappearance returns confirmation, timeouts name the selectors, and transport or protocol failures remain errors.
+The host performs bounded polling of the existing `ui.findElement` operation at 500 ms intervals. Android and iOS expose consistent appear and gone waits: appearance returns the find result, disappearance returns confirmation, timeouts name the selectors, and transport or protocol failures remain errors.
 
 ## Rationale
 

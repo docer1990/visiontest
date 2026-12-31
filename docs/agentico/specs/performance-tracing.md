@@ -1,18 +1,10 @@
 # Host performance tracing
 
-Status: the correlated recorder, local JSONL sink, CLI/MCP activation, and bounded
-session lifecycle, shared HTTP transport, client polling, shared registrar operations,
-Screenshot processing and device/process boundaries are implemented. Optional
-native metadata validation and import are implemented on the host, and Android/iOS
-servers emit bounded request-owned native timing metadata.
-Command benchmarks and agent usage/outcome measurements remain later deliveries under
-[the approved baseline design](2026-10-05-performance-baseline-design.md).
+The [Rust host](2026-12-10-rust-host-runtime-design.md) records local JSONL
+traces and imports optional native timing metadata from Android and iOS.
 See the [measurement guide](../../performance.md) for activation examples and
-interpretation.
-
-The [installed Rust host](2026-12-10-rust-host-runtime-design.md) shares
-the trace format and outcome rules. References below to JVM exceptions,
-coroutines, registrars and Kotlin constructors describe the reference host.
+interpretation, and [the benchmark contract](performance-benchmarks.md) for
+collecting and comparing command timings.
 
 ## Activation and session lifecycle
 
@@ -37,8 +29,8 @@ starting a traced invocation. Shutdown waits at most 1,000 ms, and repeated fini
 calls preserve the original result and diagnostic.
 
 Each MCP tool handler starts exactly one invocation around its timed business
-handler. The coroutine context retains correlation across timeout and IO contexts;
-existing result/error formatting remains outside the invocation. Discovery and
+handler. The host retains correlation across timeouts and I/O.
+Existing result/error formatting remains outside the invocation. Discovery and
 JSON-RPC framing remain unchanged. MCP startup components precede tool invocations
 and are not currently emitted as component spans; the session origin covers startup.
 
@@ -48,8 +40,7 @@ marker. It excludes component construction and backend execution. Validation fai
 help, and version close preparation at their gateway. Preparation is a correlated
 interval that can start before its runner's invocation span; it is not parser CPU
 time. Parse failure before eager trace configuration is available can produce no trace.
-The CLI explicitly carries its dispatch coroutine context into synchronous lazy
-component construction, which emits a separate `component.init` child span.
+Component construction emits a separate `component.init` child span.
 
 For commands forwarded to the Rust daemon, the client sends elapsed preparation
 time through the connection handshake. The daemon places request entry at that offset from
@@ -89,12 +80,10 @@ corresponding work occurs; absence from an invocation does not imply zero work.
 ## Outcomes and failures
 
 `outcome` reports control flow: `returned`, `thrown`, `timeout`, or `cancelled`.
-Coroutine timeout cancellation, JVM timeout exceptions, and socket timeouts are
-`timeout`; other cancellation is `cancelled`. The exact original throwable escapes
-unchanged. Nested failures complete their spans even when the caller catches them;
-the enclosing span can still return normally. Sink failures cannot change an
-operation return value or replace its throwable. Coroutine cancellation remains
-effective if a sink cancels the active job.
+A deadline or socket timeout records `timeout`. Other cancellation records
+`cancelled`. Nested failures complete their spans even if the caller handles
+the error and the parent span returns normally. Trace sink failures must
+preserve the original result, error and cancellation behavior.
 
 When a wait or HTTP request stops a Rust CLI command, both `operation` and
 `invocation` retain the timeout or cancellation in standalone and daemon mode.
@@ -122,14 +111,10 @@ counts refer to UTF-8 bodies at their actual transport boundary, not character
 counts or total network traffic. Decoded bytes refer to decoded screenshot data;
 poll counts and waits belong to their measured polling boundary.
 
-Durations and session-relative start offsets use a monotonic clock, Rust
-`Instant` or the reference JVM clock (`System.nanoTime()` by default). Values
-are nonnegative. In Kotlin, coroutine context carries
-the invocation and immutable parent identity across suspensions and dispatcher
-changes; leaving a span restores its parent. Overlapping invocations remain
-isolated, and a different recorder cannot inherit another recorder's active span.
-Disabled tracing and spans outside an invocation execute their blocks without
-recording. There is no mutable global current invocation or plain thread-local.
+The Rust host uses monotonic `Instant` values for durations and session-relative
+start offsets. Values are nonnegative. Preserve invocation and parent identity
+across worker boundaries. Overlapping invocations stay isolated. Disabled
+tracing and spans outside an invocation execute without recording.
 
 Host and device clocks are separate domains. Never subtract timestamps from
 different processes. Inclusive spans can overlap; self time requires the union of
@@ -139,9 +124,8 @@ absence never means zero native work or one-way network latency.
 
 ## Shared transport and client waits
 
-Default public client constructors disable tracing; internal constructors accept a
-recorder. CLI component creation and MCP factory creation pass their session recorder
-to both platform clients. HTTP tracing sends the same body and JSON-RPC ID once,
+CLI and MCP pass the session recorder to the shared transport.
+HTTP tracing sends the same body and JSON-RPC ID once,
 retains existing connect/read timeouts, and returns the original decoded response.
 Only an active traced RPC adds the optional timing request header described below.
 It adds no health probes or retries.
@@ -272,13 +256,9 @@ unavailable stages stay missing rather than being assigned zero duration.
 
 ## Shared operations and screenshots
 
-Every shared registrar operation owns one `operation` span for both CLI dispatch
-and MCP tool handlers. Delegated interaction operations use this same boundary.
-The tool DSL retains only its invocation span; it does not duplicate the operation
-span. Public registrar constructors continue to disable tracing. Internal factory
-construction passes the session recorder to registrars and their screenshot savers.
-The CLI holder configures its derived registrars before publishing the constructed
-holder, preserving its original eight-argument constructor and eager construction.
+Each shared operation owns one `operation` span for CLI dispatch and MCP
+tool handlers. Delegated interactions use the same boundary. MCP framing
+must not add a duplicate operation span.
 Existing validation order, health checks, RPC calls, return text, and exceptions
 remain unchanged.
 
@@ -301,25 +281,11 @@ the screenshot response solely for a duplicate metric.
 
 ## Device discovery and processes
 
-Kotlin CLI and MCP construction passes the session recorder to Android and to
-IOSManager's simulator and both its ordinary and 120,000 ms boot-wait executors.
-Legacy public Kotlin and JVM constructors, including no-argument constructors,
-continue to disable tracing.
-
-`device.discovery` includes Android startup, lock acquisition, cache lookup, and
-on cache misses the existing list query and mapping. A cache hit still records
-this stage but makes no additional ADB list call. iOS discovery includes the
-existing simctl list query and JSON parsing. Empty successful queries do not imply
-that a device is available.
-
-`adb` surrounds actual Android server startup, ADAM list and shell requests, and
-validated host ADB subprocess execution. Invalid host arguments still fail before
-device access or process creation. `simctl` surrounds ProcessExecutor's existing
-process creation, wait, and stream draining. Its exit code sets operationOutcome
-success or failure, while a nonzero code still returns CommandResult normally.
-CommandTimeoutException retains its type and message and records timeout without
-an error category. Existing timeout budgets, cleanup, stream threads, locking,
-cache policy, output, and exception propagation remain unchanged.
+`device.discovery` covers inventory queries and parsing. A successful empty
+query does not establish that a device is available. The `adb` and `simctl`
+spans cover their respective subprocesses. Validation must still precede
+device access. Tracing must preserve existing deadlines, exit codes, error
+mapping and cleanup.
 
 `process.launch` surrounds detached instrumentation or xcodebuild process creation
 only. It ends before startup delays and health polling; it does not measure the

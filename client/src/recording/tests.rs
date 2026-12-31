@@ -723,3 +723,33 @@ fn finalization_retains_recorder_and_transfer_deadlines() {
         assert_eq!(failure.stop, Some(super::OperationStop::Timeout));
     }
 }
+
+#[test]
+fn rejects_corrupt_sample_tables_and_video_descriptions_before_publication() -> anyhow::Result<()> {
+    let dir = Fixture::new();
+    let path = dir.0.join("recording.mov");
+    for (kind, offset, value) in [
+        (b"stsz", 8, 1_000_001_u32),
+        (b"stco", 4, 2),
+        (b"stsc", 8, 0),
+        (b"stsc", 12, 2),
+        (b"stsc", 16, 2),
+        (b"avc1", 24, 0),
+        (b"avcC", 4, 0),
+    ] {
+        let mut bytes = movie(b"vide", 5, 28);
+        let start = bytes
+            .windows(4)
+            .position(|w| w == kind)
+            .expect("fixture box")
+            + 4
+            + offset;
+        bytes[start..start + 4].copy_from_slice(&value.to_be_bytes());
+        fs::write(&path, bytes)?;
+        assert!(
+            container::validate(&path, Instant::now() + Duration::from_secs(2)).is_err(),
+            "accepted corrupt {kind:?} at offset {offset}"
+        );
+    }
+    Ok(())
+}

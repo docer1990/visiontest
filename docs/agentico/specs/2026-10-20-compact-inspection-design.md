@@ -58,7 +58,7 @@ Standalone returned failures still exit zero; flow failure semantics are unchang
 
 ## Architecture and tests
 
-Pure common options/projection helpers are called by registrar operations.
+Pure common options/projection helpers are called by shared operations.
 Clients and native servers remain transport/acquisition owners. CLI and MCP
 only parse options; flow calls the same operations. Full-mode behavior does not
 pass through the new projection.
@@ -81,5 +81,5 @@ timing separately from offline projection tests; state unavailable agent usage.
 Do not invent token measurements or silently exclude failed runs.
 
 Update README navigation, CLI JSON/flow guides, CLI behavioral contract, MCP
-reference and the self-contained distributed skill. Run :app:test, :app:e2eTest,
-build and git diff --check without relaxing coverage or lint gates.
+reference and the self-contained distributed skill. Run the
+[repository checks](../../../AGENTS.md#verification) without relaxing coverage or lint gates.

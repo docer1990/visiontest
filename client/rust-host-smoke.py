@@ -208,7 +208,44 @@ def check_element_actions(cli, platform, server):
         server.action_reply = {"result": {"success": True, "extra": "preserved"}}
 
 
-def check_recording(cli, root, server, binary, env):
+def check_lost_recorded_reply(cli, closed_stdout, root, server, env, mode):
+    flow = (*mode, "flow", "-p", "ios", "--record", "--json", "--step", "press_home",
+            "--step", "tap_by_coordinates 100 200", "--step", "dismiss_keyboard")
+    confirmed = {"success": True, "extra": "first reply"}
+    for closed in (False, True):
+        # A lost reply fences iOS for the lifetime of this daemon.
+        directory = root / ("closed-daemon" if closed else "lost-daemon")
+        environment = dict(env, VISIONTEST_DAEMON_DIR=str(directory))
+        server.action_reply = [{"result": confirmed}, None]
+        before = len(server.actions)
+        try:
+            if closed:
+                result = closed_stdout(*flow, standalone=False, environment=environment)
+                assert b"reply received" in result.stderr, result
+            else:
+                result = cli(*flow, environment=environment)
+                report = json.loads(result.stdout)
+                assert report["failedStep"] == "step-2" and report["skippedSteps"] == ["step-3"], report
+                assert [(s["status"], s["certainty"]) for s in report["steps"]] == [
+                    ("succeeded", "confirmed"), ("uncertain", "unknown"), ("skipped", "not_executed"),
+                ], report
+                assert [s["result"] for s in report["steps"]] == [confirmed, None, None], report
+                assert report["error"] == report["steps"][1]["error"], report
+                assert "action outcome is uncertain" in report["error"]["message"], report
+                assert report["recording"]["phase"] == "finalize" and report["recording"]["path"] is None, report
+            assert result.returncode == 1 and b"action outcome is uncertain, do not replay" in result.stderr, result
+            if not mode:
+                blocked = cli("press_home", "-p", "ios", environment=environment)
+                assert b"fenced" in blocked.stderr, blocked
+            assert server.actions[before:] == [
+                ("device.pressHome", {}), ("ui.tapByCoordinates", {"x": 100, "y": 200}),
+            ], server.actions[before:]
+        finally:
+            if not mode:
+                cli("daemon", "stop", environment=environment)
+
+
+def check_recording(cli, closed_stdout, root, server, binary, env):
     # The fixture emits a single structurally addressable H.264 sample.
     def words(*values):
         return b"".join(n.to_bytes(4, "big") for n in values)
@@ -291,6 +328,7 @@ stop()
                     assert report["evidence"][0]["status"] == "succeeded"
                 else:
                     assert report["steps"][0]["status"] == "succeeded" and report["failedStep"] is None
+            check_lost_recorded_reply(cli, closed_stdout, root, server, env, mode)
         finally:
             server.action_reply = normal
             (root / "movie").write_bytes(movie)
@@ -1000,12 +1038,12 @@ esac
             assert help_result.returncode == 0 and b"--timeout" in help_result.stdout, help_result
             assert cli(*mode, "flow", "-p", "ios", "--step", "--help").returncode == 2
             assert cli(*mode, "flow", "-p", "ios", "--step", "press_back").returncode == 5
-        def closed_stdout(*args, standalone=True):
+        def closed_stdout(*args, standalone=True, environment=env):
             reader, writer = os.pipe()
             os.close(reader)
             with os.fdopen(writer, "wb") as output:
                 return subprocess.run(
-                    [binary, *(["--standalone"] if standalone else []), *args], env=env, cwd=root,
+                    [binary, *(["--standalone"] if standalone else []), *args], env=environment, cwd=root,
                     stdout=output, stderr=subprocess.PIPE, timeout=10,
                 )
 
@@ -1122,7 +1160,7 @@ esac
             check_wait_cancellation(binary, env, root, platform, backend)
         check_cli_http_cancellation(binary, env, root, android)
         check_cancelled_evidence(cli, binary, env, root, ios)
-        check_recording(cli, root, ios, binary, env)
+        check_recording(cli, closed_stdout, root, ios, binary, env)
         timeout_env = dict(env, VISIONTEST_DAEMON_DIR=str(root / "timeout-daemon"))
 
         def timeout_cli(*args):

@@ -1,4 +1,6 @@
-use super::{Context, Operation, Result, failure, no_device, reported_error, uncertain};
+use super::{
+    Context, Operation, OperationFailure, Result, failure, no_device, reported_error, uncertain,
+};
 use crate::read_operations::Platform;
 use crate::trace::Stage;
 use serde_json::{Value, json};
@@ -57,11 +59,7 @@ pub(super) fn android_serial(ctx: &Context<'_>) -> Result<String> {
             let inventory = ctx.adb(&["devices"]).map_err(|error| {
                 ctx.check()
                     .err()
-                    .unwrap_or_else(|| super::OperationFailure {
-                        stop: error.stop,
-                        mcp_failure: Some(super::McpFailure::AdbInit),
-                        ..failure("Unable to start ADB")
-                    })
+                    .unwrap_or_else(|| OperationFailure::adb_init(error.stop))
             })?;
             let devices = crate::target_admission::android_inventory(&inventory)
                 .map_err(|error| failure(error.to_string()))?;
@@ -98,7 +96,7 @@ fn android(ctx: &Context<'_>, op: &Operation, json: bool) -> Result<String> {
             Ok(raw) => Ok(app_list(ctx.platform, android_apps(&raw), json)),
             Err(_) => reported_error(
                 ctx,
-                "Error listing apps".into(),
+                OperationFailure::read("Error listing apps"),
                 "Failed to list apps",
                 "ERR_APP_LIST",
             ),
@@ -149,14 +147,14 @@ fn android(ctx: &Context<'_>, op: &Operation, json: bool) -> Result<String> {
         Operation::Info(id) => match ctx.adb(&["-s", &serial, "shell", "dumpsys", "package", id]) {
             Err(err) if err.http_status.is_some() => reported_error(
                 ctx,
-                format!("Cannot find information for {id}"),
+                OperationFailure::read(format!("Cannot find information for {id}")),
                 "Failed to get app information",
                 "ERR_APP_INFO",
             ),
             Err(err) => Err(err),
             Ok(raw) if raw.contains("Unable to find package") => reported_error(
                 ctx,
-                format!("Package not found: {id}"),
+                OperationFailure::read(format!("Package not found: {id}")),
                 "Package not found",
                 "ERR_PKG_NOT_FOUND",
             ),
@@ -194,7 +192,7 @@ fn android(ctx: &Context<'_>, op: &Operation, json: bool) -> Result<String> {
                 ctx.operation_outcome(false);
                 return reported_error(
                     ctx,
-                    format!("Error launching app: {id}"),
+                    OperationFailure::confirmed_process(format!("Error launching app: {id}")),
                     "Command execution failed (code: -1)",
                     "ERR_CMD_FAILED",
                 );
@@ -374,7 +372,7 @@ fn ios(ctx: &Context<'_>, op: &Operation, json: bool) -> Result<String> {
             )
             .map_err(|error| {
                 // Boot was dispatched. Only a confirmed bootstatus exit resolves readiness.
-                if error.http_status.is_some() || error.uncertain {
+                if error.http_status.is_some() || error.state().requires_fence() {
                     error
                 } else {
                     uncertain(error)
@@ -391,7 +389,7 @@ fn ios(ctx: &Context<'_>, op: &Operation, json: bool) -> Result<String> {
         Operation::Info(id) => match ctx.simctl(&["get_app_container", &target, id]) {
             Err(err) if err.http_status.is_some() => reported_error(
                 ctx,
-                format!("App not found: {id}"),
+                OperationFailure::read(format!("App not found: {id}")),
                 "App not found",
                 "ERR_APP_NOT_FOUND",
             ),
@@ -634,7 +632,7 @@ mod tests {
             let spans = traced(ctx, |ctx| {
                 let mut cmd = ctx.command("xcrun").unwrap();
                 let error = ctx.output(Stage::Simctl, &mut cmd, true, 0).unwrap_err();
-                assert!(error.uncertain);
+                assert!(error.state().requires_fence());
                 assert!(
                     error
                         .message
@@ -709,7 +707,12 @@ mod tests {
                 let launch = Operation::Launch("dev.demo".into());
                 let err = ctx.execute(&launch, false).unwrap_err();
                 assert_eq!(err.message, "Error launching app: dev.demo");
-                assert!(!err.uncertain);
+                assert_eq!(
+                    err.state(),
+                    crate::host_operations::FailureState::ConfirmedProcess
+                );
+                assert!(!err.state().replies().received());
+                assert!(!err.state().requires_fence());
                 ctx.mode = Mode::Mcp;
                 assert_eq!(
                     ctx.execute(&launch, false).unwrap(),
@@ -828,7 +831,7 @@ mod tests {
                 let error = ctx.execute(&Operation::List, false).unwrap_err();
                 assert_eq!(fs::read_to_string(attempts).unwrap(), "boot\n");
                 assert!(
-                    error.uncertain && error.message.contains("do not replay"),
+                    error.state().requires_fence() && error.message.contains("do not replay"),
                     "{error:?}"
                 );
                 assert!(error.message.contains("Request cancelled"));
@@ -866,6 +869,7 @@ mod tests {
                 ctx.target = Some("C");
                 let info = Operation::Info("dev.demo".into());
                 let err = ctx.execute(&info, true).unwrap_err();
+                assert_eq!(err.state(), crate::host_operations::FailureState::Read);
                 assert_eq!(
                     (err.code, err.message.as_str()),
                     (1, "App not found: dev.demo")
@@ -895,7 +899,7 @@ mod tests {
                     let err = ctx
                         .execute(&Operation::Launch("dev.demo".into()), false)
                         .unwrap_err();
-                    assert!(err.uncertain, "{err:?}");
+                    assert!(err.state().requires_fence(), "{err:?}");
                     assert!(err.message.contains("do not replay"));
                     assert_eq!(
                         fs::read_to_string(ctx.cwd.join("calls")).unwrap(),

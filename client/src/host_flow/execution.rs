@@ -11,7 +11,8 @@ use visiontest::actions::action_response;
 use visiontest::host_cli::HostCommand;
 use visiontest::host_http::HostHttp;
 use visiontest::host_operations::{
-    OperationStop, RpcSession, check_health, rpc_deadline, send_rpc_if,
+    ActionReplies, FailureState, OperationFailure, OperationStop, RpcSession, check_health,
+    rpc_deadline, send_rpc_if,
 };
 use visiontest::read_operations::{Platform, RpcOutcome};
 use visiontest::trace::Stage;
@@ -33,33 +34,28 @@ impl Flow {
         self,
         cancelled: &AtomicBool,
         deadline: Instant,
-        admit: impl FnOnce(
-            Instant,
-        )
-            -> Result<Option<String>, visiontest::host_operations::OperationFailure>,
+        admit: impl FnOnce(Instant) -> Result<Option<String>, OperationFailure>,
         can_send: &dyn Fn() -> bool,
         on_uncertain: impl FnOnce(),
         context: RunContext,
     ) -> ExecutionOutput {
         let startup = self.admission_deadline(Instant::now(), deadline);
         let admission = if Instant::now() >= startup {
-            Err(Failure::new(
-                1,
-                "TimeoutException",
+            Err(Failure::timeout(
+                FailureState::BeforeDispatch,
                 "Flow deadline exceeded before target discovery",
             ))
         } else {
             let result = admit(startup);
             if Instant::now() >= startup {
-                Err(Failure::new(
-                    1,
-                    "TimeoutException",
+                Err(Failure::timeout(
+                    FailureState::BeforeDispatch,
                     "Flow deadline exceeded during target discovery",
                 ))
             } else {
                 result.map_err(|e| Failure {
                     stop: e.stop,
-                    ..Failure::new(e.code, "AdmissionError", e.message)
+                    ..Failure::new(e.state(), e.code, "AdmissionError", e.message)
                 })
             }
         };
@@ -67,9 +63,16 @@ impl Flow {
         let backend = admission.and_then(|target| {
             HostHttp::traced(self.platform, operation.as_ref())
                 .map(|http| (http, target))
-                .map_err(|e| Failure::new(1, "IOException", e.to_string()))
+                .map_err(|e| {
+                    Failure::new(
+                        FailureState::BeforeDispatch,
+                        1,
+                        "IOException",
+                        e.to_string(),
+                    )
+                })
         });
-        let (report, failure, received_reply) = if self.record {
+        let (report, failure, replies) = if self.record {
             let environment;
             let env = if let Some(env) = context.environment {
                 env
@@ -88,25 +91,24 @@ impl Flow {
                 None,
             )
         };
-        let stop = failure.as_ref().and_then(|f| match f.kind {
-            "TimeoutException" => Some(OperationStop::Timeout),
-            "InterruptedException" => Some(OperationStop::Cancelled),
-            _ => f.stop,
-        });
+        let stop = failure.as_ref().and_then(|f| f.stop);
         if let Some(span) = operation {
-            if !failure.as_ref().is_some_and(|f| f.uncertain) {
-                span.operation_outcome(failure.is_none());
+            if let Some(outcome) = failure
+                .as_ref()
+                .map_or(Some(true), |f| f.state.trace_outcome())
+            {
+                span.operation_outcome(outcome);
             }
             finish_span(&span, failure.as_ref().map_or(0, |f| f.code), stop);
         }
-        if failure.as_ref().is_some_and(|f| f.uncertain) {
+        if failure.as_ref().is_some_and(|f| f.state.requires_fence()) {
             on_uncertain();
         }
         let streams = self.report_streams(&report, failure);
         ExecutionOutput {
-            stop,
             streams,
-            received_reply,
+            stop,
+            replies,
         }
     }
 }
@@ -116,7 +118,7 @@ pub fn run_standalone(
     cancelled: &std::sync::Arc<AtomicBool>,
     trace: &mut crate::CliTrace,
 ) -> Result<u8> {
-    let mut received_reply = false;
+    let mut replies = ActionReplies::None;
     let (code, stdout, stderr) = match parse(args) {
         Ok(mut flow) => match flow.prepare(
             &std::env::current_dir()?,
@@ -139,7 +141,7 @@ pub fn run_standalone(
                     },
                 );
                 trace.stop = output.stop;
-                received_reply = output.received_reply;
+                replies = output.replies;
                 output.streams
             }
             Err(error) => (preflight_code(&error), String::new(), format!("{error:#}")),
@@ -147,7 +149,7 @@ pub fn run_standalone(
         Err(error) => (preflight_code(&error), String::new(), format!("{error:#}")),
     };
     crate::bound_output_on_interrupt(cancelled)?;
-    let written = crate::write_standalone_output(&stdout, received_reply);
+    let written = crate::write_standalone_output(&stdout, replies.received());
     if !stderr.is_empty() {
         let _ = writeln!(io::stderr().lock(), "{stderr}");
     }
@@ -165,7 +167,7 @@ pub(super) fn execute(
     deadline: Instant,
     can_send: &dyn Fn() -> bool,
     monitor: Option<&video::Monitor>,
-) -> (Value, Option<Failure>, bool) {
+) -> (Value, Option<Failure>, ActionReplies) {
     let Input::Inline(prepared) = &flow.input else {
         unreachable!("flow inputs must be prepared")
     };
@@ -175,7 +177,7 @@ pub(super) fn execute(
     };
     // Reserve room for step metadata, skipped IDs and duplicated error diagnostics.
     let mut remaining = crate::protocol::OUTPUT * 3 / 4;
-    let mut received_reply = false;
+    let mut replies = ActionReplies::None;
     let mut failed_step = None;
     let mut skipped = Vec::new();
     let mut steps = Vec::with_capacity(prepared.len());
@@ -203,19 +205,14 @@ pub(super) fn execute(
                 active,
                 &allowed,
             ) {
-                Ok(result) => ("succeeded", "confirmed", result, Value::Null),
-                Err(mut outcome) => {
-                    outcome = video::interruption(outcome, monitor);
-                    if outcome.uncertain {
-                        outcome
-                            .message
-                            .push_str("; action outcome is uncertain, do not replay");
-                    }
-                    let (status, certainty) = if outcome.uncertain {
-                        ("uncertain", "unknown")
-                    } else {
-                        ("failed", "confirmed")
-                    };
+                Ok((result, step_replies)) => {
+                    replies.include(step_replies);
+                    ("succeeded", "confirmed", result, Value::Null)
+                }
+                Err(outcome) => {
+                    let mut outcome = video::interruption(outcome, monitor);
+                    replies.include(outcome.state.replies());
+                    let (status, certainty) = outcome.state.flow_status();
                     let report = (status, certainty, outcome.result.take(), outcome.error());
                     failure = Some(outcome);
                     failed_step = Some(id.clone());
@@ -223,8 +220,6 @@ pub(super) fn execute(
                 }
             }
         };
-        // The output-loss warning concerns actions, including confirmed failures.
-        received_reply |= step.command.is_action() && !result.is_null();
         let result = bounded_result(result, &mut remaining);
         steps.push(json!({
             "id": id, "command": step.name, "status": status, "certainty": certainty,
@@ -263,7 +258,7 @@ pub(super) fn execute(
             "error": failure.as_ref().map(Failure::error)
         }),
         failure,
-        received_reply,
+        replies,
     )
 }
 
@@ -274,24 +269,33 @@ fn perform_step(
     deadline: Instant,
     cancelled: &AtomicBool,
     can_send: &dyn Fn() -> bool,
-) -> Result<Value, Failure> {
+) -> Result<(Value, ActionReplies), Failure> {
     if !command.is_action() {
-        return observations::read(flow, command, http, deadline, cancelled, can_send);
+        return observations::read(flow, command, http, deadline, cancelled, can_send)
+            .map(|result| (result, ActionReplies::None));
     }
     let readiness = check_health(command.platform(), http, deadline, cancelled);
     if cancelled.load(Ordering::Relaxed) {
-        return Err(Failure::new(
-            1,
-            "InterruptedException",
-            "Flow execution cancelled",
-        ));
+        return Err(Failure {
+            stop: Some(OperationStop::Cancelled),
+            ..Failure::new(
+                FailureState::BeforeDispatch,
+                1,
+                "InterruptedException",
+                "Flow execution cancelled",
+            )
+        });
     }
     if Instant::now() >= deadline {
-        return Err(Failure::step_timeout());
+        return Err(Failure::timeout(
+            FailureState::BeforeDispatch,
+            "Flow step deadline exceeded",
+        ));
     }
     readiness.map_err(|error| Failure {
         stop: error.stop,
         ..Failure::new(
+            error.state(),
             3,
             "CliExit",
             "Automation server is not running. Run 'start_automation_server' first.",
@@ -308,33 +312,42 @@ fn perform_step(
         can_send,
         http.trace(),
     )
-    .map_err(Failure::from_http)?;
-    classify_response(&raw, deadline)
+    .map_err(|error| Failure::from_action_http(&error))?;
+    classify_response(&raw, deadline).map(|result| (result, ActionReplies::Received))
 }
 
 fn classify_response(raw: &[u8], deadline: Instant) -> Result<Value, Failure> {
-    let malformed = |message: String| {
-        let mut failure = Failure::new(1, "CommandExecutionException", message);
-        failure.uncertain = true;
-        failure
-    };
-    let outcome = match action_response(raw).map_err(|error| malformed(error.to_string()))? {
+    let response = action_response(raw).map_err(|error| {
+        Failure::new(
+            FailureState::UncertainMutation,
+            1,
+            "CommandExecutionException",
+            error.to_string(),
+        )
+    })?;
+    let outcome = match response {
         RpcOutcome::Error(error) => {
             let message = error["message"].as_str().unwrap_or("Operation failed");
-            let mut failure = Failure::new(1, "RpcError", message);
+            let mut failure = Failure::new(FailureState::ConfirmedAction, 1, "RpcError", message);
             failure.result = json!({"error": error});
             Err(failure)
         }
         RpcOutcome::Result(result) if result["success"] == true => Ok(result),
         RpcOutcome::Result(result) => {
             let message = result["error"].as_str().unwrap_or("Operation failed");
-            let mut failure = Failure::new(1, "OperationFailure", message);
+            let mut failure = Failure::new(
+                FailureState::ConfirmedAction,
+                1,
+                "OperationFailure",
+                message,
+            );
             failure.result = result;
             Err(failure)
         }
     };
     if Instant::now() >= deadline {
-        let mut timeout = Failure::step_timeout();
+        let mut timeout =
+            Failure::timeout(FailureState::ConfirmedAction, "Flow step deadline exceeded");
         timeout.result = outcome.unwrap_or_else(|failure| failure.result);
         return Err(timeout);
     }

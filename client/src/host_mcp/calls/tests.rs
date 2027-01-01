@@ -191,15 +191,12 @@ fn trace_distinguishes_rpc_stops_from_failed_readiness_before_tool_deadline() {
         let result = call.run(
             &mut |_, deadline, _, _, _| {
                 assert!(Instant::now() < deadline);
-                Err(OperationFailure {
-                    code,
-                    stop: Some(stop),
-                    message: message.into(),
-                    uncertain,
-                    received_reply: false,
-                    http_status: None,
-                    mcp_failure: None,
-                })
+                let failure = if uncertain {
+                    OperationFailure::uncertain_mutation("RPC deadline exceeded")
+                } else {
+                    OperationFailure::before_dispatch(code, message)
+                };
+                Err(failure.with_stop(Some(stop)))
             },
             &AtomicBool::new(false),
             &fences,

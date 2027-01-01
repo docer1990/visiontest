@@ -225,17 +225,10 @@ fn tool_errors_match_kotlin_and_invalid_paths_do_not_dispatch() {
         ),
         |_, _| {
             calls += 1;
-            Err(OperationFailure {
-                code: 3,
-                stop: None,
-                http_status: None,
-                mcp_failure: None,
-                received_reply: false,
-                uncertain: false,
-                message:
-                    "iOS automation server is not running. Use 'ios_start_automation_server' first."
-                        .into(),
-            })
+            Err(OperationFailure::before_dispatch(
+                3,
+                "iOS automation server is not running. Use 'ios_start_automation_server' first.",
+            ))
         },
     );
     assert_eq!(calls, 1);
@@ -561,15 +554,7 @@ fn cancelled_uncertain_action_fences_only_its_platform() {
                     assert!(Instant::now() < deadline);
                     thread::yield_now();
                 }
-                return Err(OperationFailure {
-                    code: 1,
-                    stop: None,
-                    http_status: None,
-                    mcp_failure: None,
-                    received_reply: false,
-                    uncertain: true,
-                    message: "interrupted".into(),
-                });
+                return Err(OperationFailure::uncertain_mutation("interrupted"));
             }
             Ok("ok".into())
         },

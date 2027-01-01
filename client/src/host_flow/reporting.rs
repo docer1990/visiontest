@@ -66,7 +66,7 @@ fn write_text(mut output: impl Write, report: &Value, failure: Option<&Failure>)
             write!(output, "; failed step {id}")?;
         }
         write!(output, ". {}", failure.message)?;
-        if failure.uncertain {
+        if failure.state.requires_fence() {
             write!(
                 output,
                 ". The action effect is unknown. Inspect the UI before retrying."
@@ -104,10 +104,11 @@ mod tests {
     use super::*;
     use crate::host_flow::{RunContext, parse, words};
     use std::sync::atomic::AtomicBool;
+    use visiontest::host_operations::{FailureState, OperationFailure};
 
     #[test]
     fn large_observation_diagnostics_leave_space_for_the_report() {
-        let failure = Failure::new(1, "RpcError", "界".repeat(8192));
+        let failure = Failure::new(FailureState::Read, 1, "RpcError", "界".repeat(8192));
         assert!(failure.message.len() <= 4096);
         assert!(failure.message.starts_with('界'));
     }
@@ -120,15 +121,10 @@ mod tests {
             &AtomicBool::new(false),
             deadline,
             |_| {
-                Err(visiontest::host_operations::OperationFailure {
-                    received_reply: false,
-                    code: 4,
-                    message: "No available simulator".into(),
-                    stop: None,
-                    http_status: None,
-                    mcp_failure: None,
-                    uncertain: false,
-                })
+                Err(OperationFailure::before_dispatch(
+                    4,
+                    "No available simulator",
+                ))
             },
             &|| unreachable!(),
             || unreachable!(),

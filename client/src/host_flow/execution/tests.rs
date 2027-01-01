@@ -31,7 +31,10 @@ fn cancellation_cannot_silently_skip_required_observations() {
         monitor: None,
     };
     let records = collector.collect(flow.deadline(), &mut failure, false);
-    assert_eq!(failure.unwrap().kind, "InterruptedException");
+    let failure = failure.unwrap();
+    assert_eq!(failure.kind, "InterruptedException");
+    assert_eq!(failure.stop, Some(OperationStop::Cancelled));
+    assert_eq!(failure.state, FailureState::Read);
     assert_eq!(records[0]["status"], "failed");
 }
 
@@ -170,6 +173,34 @@ fn interactive_observations_preserve_unrelated_satisfied_fields() {
 }
 
 #[test]
+fn returned_read_failure_does_not_count_as_an_action_reply() {
+    let flow = parse(&words(&[
+        "flow",
+        "-p",
+        "ios",
+        "--step",
+        "screenshot",
+        "--step",
+        "press_home",
+    ]))
+    .unwrap();
+    let (http, server) = serve_reply(r#"{"result":{"success":true,"pngBase64":"!"}}"#, None);
+    let (report, failure, replies) = execute(
+        &flow,
+        Ok(http),
+        &AtomicBool::new(false),
+        flow.deadline(),
+        &|| true,
+        None,
+    );
+    server.join().unwrap();
+    assert_eq!(report["steps"][0]["result"]["success"], false);
+    assert_eq!(report["steps"][1]["status"], "skipped");
+    assert_eq!(failure.unwrap().state, FailureState::Read);
+    assert_eq!(replies, ActionReplies::None);
+}
+
+#[test]
 fn action_response_trace_preserves_returned_failures_and_uncertainty() {
     let flow = parse(&words(&["flow", "-p", "ios", "--step", "press_home"])).unwrap();
     let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -213,7 +244,7 @@ fn action_response_trace_preserves_returned_failures_and_uncertainty() {
         let trace = session.invocation("flow", Some(Platform::Ios)).unwrap();
         let raw = body.replacen('{', r#"{"jsonrpc":"2.0","id":1,"#, 1);
         let (http, server) = serve_reply(&raw, Some(&trace));
-        let (report, _, _) = execute(
+        let (report, _, replies) = execute(
             &flow,
             Ok(http),
             &AtomicBool::new(false),
@@ -223,6 +254,7 @@ fn action_response_trace_preserves_returned_failures_and_uncertainty() {
         );
         server.join().unwrap();
         assert_eq!(report["steps"][0]["status"], status);
+        assert_eq!(replies.received(), status != "uncertain", "{body}");
         trace.finish(0);
     }
     assert!(session.close());
@@ -274,7 +306,7 @@ fn accepted_post_disconnect_reports_uncertain_and_does_not_send_second_tap() {
         "--json",
     ]))
     .unwrap();
-    let (report, failure, received_reply) = execute(
+    let (report, failure, replies) = execute(
         &flow,
         Ok(http),
         &AtomicBool::new(false),
@@ -291,8 +323,8 @@ fn accepted_post_disconnect_reports_uncertain_and_does_not_send_second_tap() {
     assert_eq!(report["steps"][0]["certainty"], "unknown");
     assert_eq!(report["steps"][1]["status"], "skipped");
     assert_eq!(report["skippedSteps"], json!(["step-2"]));
-    assert!(!received_reply);
-    assert!(failure.unwrap().uncertain);
+    assert_eq!(replies, ActionReplies::None);
+    assert_eq!(failure.unwrap().state, FailureState::UncertainMutation);
     assert!(
         report["error"]["message"]
             .as_str()
@@ -318,15 +350,10 @@ fn discovery_failure_after_flow_deadline_reports_timeout() {
         deadline,
         |_| {
             thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            Err(visiontest::host_operations::OperationFailure {
-                received_reply: false,
-                code: 4,
-                message: "No available simulator".into(),
-                stop: None,
-                http_status: None,
-                mcp_failure: None,
-                uncertain: false,
-            })
+            Err(OperationFailure::before_dispatch(
+                4,
+                "No available simulator",
+            ))
         },
         &|| unreachable!(),
         || unreachable!(),
@@ -337,7 +364,8 @@ fn discovery_failure_after_flow_deadline_reports_timeout() {
     assert_eq!(report["error"]["type"], "TimeoutException", "{stderr}");
     assert_eq!(code, 1);
     assert_eq!(report["skippedSteps"], json!(["step-1"]));
-    assert!(!output.received_reply);
+    assert_eq!(output.replies, ActionReplies::None);
+    assert_eq!(output.stop, Some(OperationStop::Timeout));
 }
 
 #[test]
@@ -354,7 +382,9 @@ fn late_validated_replies_time_out_with_confirmed_evidence() {
         let failure = classify_response(&serde_json::to_vec(&envelope).unwrap(), expired)
             .expect_err("late reply must stop the flow");
         assert_eq!(failure.kind, "TimeoutException");
-        assert!(!failure.uncertain);
+        assert_eq!(failure.stop, Some(OperationStop::Timeout));
+        assert_eq!(failure.state, FailureState::ConfirmedAction);
+        assert_eq!(failure.state.replies(), ActionReplies::Received);
         assert_eq!(
             failure.result,
             reply.get("result").unwrap_or(&reply).clone()
@@ -362,8 +392,29 @@ fn late_validated_replies_time_out_with_confirmed_evidence() {
     }
     let malformed = br#"{"jsonrpc":"2.0","id":1,"result":{"success":"true"}}"#;
     let failure = classify_response(malformed, expired).unwrap_err();
-    assert!(failure.uncertain);
+    assert_eq!(failure.state, FailureState::UncertainMutation);
     assert!(failure.result.is_null());
+}
+
+#[test]
+fn interrupted_actions_preserve_stop_reason_on_both_sides_of_dispatch() {
+    for possibly_dispatched in [false, true] {
+        let cancelled = Failure::from_action_http(&HttpError::Cancelled {
+            possibly_dispatched,
+        });
+        assert_eq!(cancelled.stop, Some(OperationStop::Cancelled));
+        let expected = if possibly_dispatched {
+            FailureState::UncertainMutation
+        } else {
+            FailureState::BeforeDispatch
+        };
+        assert_eq!(cancelled.state, expected);
+        let timeout = Failure::from_action_http(&HttpError::Deadline {
+            possibly_dispatched,
+        });
+        assert_eq!(timeout.stop, Some(OperationStop::Timeout));
+        assert_eq!(timeout.state, expected);
+    }
 }
 
 #[test]
@@ -388,7 +439,7 @@ fn regression_only_matching_action_replies_confirm_dispatch() {
         assert!(
             classify_response(raw.as_bytes(), deadline)
                 .err()
-                .is_some_and(|f| f.uncertain),
+                .is_some_and(|f| f.state == FailureState::UncertainMutation),
             "{raw}"
         );
     }
@@ -415,21 +466,21 @@ fn confirmed_errors_and_malformed_action_responses_remain_distinct() {
     for (raw, expected) in [
         (
             r#"{"jsonrpc":"2.0","id":1,"result":{"success":false,"error":"outside viewport"}}"#,
-            false,
+            FailureState::ConfirmedAction,
         ),
         (
             r#"{"jsonrpc":"2.0","id":1.0,"error":{"code":-32000,"message":"outside viewport"}}"#,
-            false,
+            FailureState::ConfirmedAction,
         ),
         (
             r#"{"jsonrpc":"2.0","id":1,"result":{"success":"false"}}"#,
-            true,
+            FailureState::UncertainMutation,
         ),
     ] {
         let result = classify_response(raw.as_bytes(), Instant::now() + STEP_BUDGET)
             .err()
             .unwrap();
-        assert_eq!(result.uncertain, expected, "{raw}");
+        assert_eq!(result.state, expected, "{raw}");
     }
 }
 

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use visiontest::host_cli::HostCommand;
 use visiontest::host_http::HostHttp;
-use visiontest::host_operations::{RpcSession, flow_read};
+use visiontest::host_operations::{FailureState, RpcSession, flow_read};
 
 pub(super) fn read(
     flow: &Flow,
@@ -29,8 +29,8 @@ pub(super) fn read(
     )
     .map_err(|error| Failure {
         result: error.result,
-        stop: error.probe_stop,
-        ..Failure::new(error.code, error.kind, error.message)
+        stop: error.stop,
+        ..Failure::new(FailureState::Read, error.code, error.kind, error.message)
     })?;
     let unsatisfied = matches!(command, HostCommand::Inspection(inspection) if inspection.is_wait())
         && result["satisfied"] == false;
@@ -55,7 +55,7 @@ pub(super) fn read(
     } else {
         return Ok(result);
     };
-    let mut failure = Failure::new(1, kind, message);
+    let mut failure = Failure::new(FailureState::Read, 1, kind, message);
     failure.result = result;
     Err(failure)
 }

@@ -31,15 +31,138 @@ impl McpFailure {
     }
 }
 
+/// Evidence for one failed operation. Only a validated action reply confirms
+/// an action. A stop cause alone says nothing about dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureState {
+    BeforeDispatch,
+    Read,
+    ConfirmedAction,
+    /// A management command exited with a status, without a native RPC reply.
+    ConfirmedProcess,
+    UncertainMutation,
+}
+
+impl FailureState {
+    pub fn for_action(error: &HttpError) -> Self {
+        if error.possibly_dispatched() {
+            Self::UncertainMutation
+        } else {
+            Self::BeforeDispatch
+        }
+    }
+
+    pub fn requires_fence(self) -> bool {
+        self == Self::UncertainMutation
+    }
+
+    pub fn replies(self) -> ActionReplies {
+        if self == Self::ConfirmedAction {
+            ActionReplies::Received
+        } else {
+            ActionReplies::None
+        }
+    }
+
+    pub fn diagnostic(self, mut message: String) -> String {
+        if self.requires_fence() {
+            message.push_str("; action outcome is uncertain, do not replay");
+        }
+        message
+    }
+
+    pub fn flow_status(self) -> (&'static str, &'static str) {
+        if self.requires_fence() {
+            ("uncertain", "unknown")
+        } else {
+            ("failed", "confirmed")
+        }
+    }
+
+    pub fn trace_outcome(self) -> Option<bool> {
+        (!self.requires_fence()).then_some(false)
+    }
+}
+
+/// Evidence for the whole execution. A later uncertain mutation cannot
+/// erase an earlier confirmed reply, even if the output stream closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionReplies {
+    None,
+    Received,
+}
+
+impl ActionReplies {
+    pub fn include(&mut self, other: Self) {
+        if other == Self::Received {
+            *self = other;
+        }
+    }
+
+    pub fn received(self) -> bool {
+        self == Self::Received
+    }
+}
+
+/// Thrown failures only. Normally returned native failures remain in Ok.
 #[derive(Debug)]
 pub struct OperationFailure {
+    state: FailureState,
     pub mcp_failure: Option<McpFailure>,
     pub code: u8,
     pub stop: Option<OperationStop>,
     pub http_status: Option<u16>,
     pub message: String,
-    pub uncertain: bool,
-    pub received_reply: bool,
+}
+
+impl OperationFailure {
+    fn new(state: FailureState, code: u8, message: impl Into<String>) -> Self {
+        Self {
+            state,
+            code,
+            message: state.diagnostic(message.into()),
+            stop: None,
+            http_status: None,
+            mcp_failure: None,
+        }
+    }
+
+    pub fn before_dispatch(code: u8, message: impl Into<String>) -> Self {
+        Self::new(FailureState::BeforeDispatch, code, message)
+    }
+
+    pub fn confirmed_action(message: impl Into<String>) -> Self {
+        Self::new(FailureState::ConfirmedAction, 1, message)
+    }
+
+    pub fn uncertain_mutation(message: impl Into<String>) -> Self {
+        Self::new(FailureState::UncertainMutation, 1, message)
+    }
+
+    pub(crate) fn read(message: impl Into<String>) -> Self {
+        Self::new(FailureState::Read, 1, message)
+    }
+
+    pub(crate) fn confirmed_process(message: impl Into<String>) -> Self {
+        Self::new(FailureState::ConfirmedProcess, 1, message)
+    }
+
+    pub(crate) fn adb_init(stop: Option<OperationStop>) -> Self {
+        Self {
+            stop,
+            mcp_failure: Some(McpFailure::AdbInit),
+            ..Self::read("Unable to start ADB")
+        }
+    }
+
+    pub fn state(&self) -> FailureState {
+        self.state
+    }
+
+    pub fn with_stop(mut self, stop: Option<OperationStop>) -> Self {
+        self.stop = stop;
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,18 +180,22 @@ impl OperationStop {
         }
     }
 
-    fn from_http(error: &HttpError) -> Option<Self> {
+    pub fn from_http(error: &HttpError) -> Option<Self> {
         match error {
             HttpError::Deadline { .. } => Some(Self::Timeout),
             HttpError::Cancelled { .. } => Some(Self::Cancelled),
             _ => None,
         }
     }
+}
 
-    fn failure(self, message: String) -> OperationFailure {
-        OperationFailure {
-            stop: Some(self),
-            ..failure(message)
+impl HttpError {
+    pub fn flow_kind(&self) -> &'static str {
+        match self {
+            Self::Deadline { .. } => "TimeoutException",
+            Self::Cancelled { .. } => "InterruptedException",
+            Self::Status { .. } => "CommandExecutionException",
+            Self::Transport { .. } | Self::BodyTooLarge => "IOException",
         }
     }
 }
@@ -96,7 +223,8 @@ pub fn execute_operation_if(
     }
     let (cwd, deadline, cancelled, can_send) = (ctx.cwd, ctx.deadline, ctx.cancelled, ctx.can_send);
     let platform = command.platform();
-    let http = HostHttp::traced(platform, ctx.trace).map_err(|error| failure(error.to_string()))?;
+    let http = HostHttp::traced(platform, ctx.trace)
+        .map_err(|error| OperationFailure::before_dispatch(1, error.to_string()))?;
     check_health(platform, &http, deadline, cancelled)?;
     let session = RpcSession {
         http: &http,
@@ -125,59 +253,39 @@ pub fn check_health(
         cancelled,
     );
     if cancelled.load(Ordering::Relaxed) {
-        return Err(OperationStop::Cancelled.failure("Request cancelled".into()));
+        return Err(OperationFailure::before_dispatch(1, "Request cancelled")
+            .with_stop(Some(OperationStop::Cancelled)));
     }
     if !matches!(healthy, Ok(true)) {
-        return Err(OperationFailure {
-            code: 3,
-            stop: healthy.as_ref().err().and_then(OperationStop::from_http),
-            http_status: None,
-            mcp_failure: None,
-            received_reply: false,
-            uncertain: false,
-            message: match platform {
+        return Err(OperationFailure::before_dispatch(
+            3,
+            match platform {
                 Platform::Android => {
                     "Automation server is not running. Use 'start_automation_server' first."
                 }
                 Platform::Ios => {
                     "iOS automation server is not running. Use 'ios_start_automation_server' first."
                 }
-            }
-            .into(),
-        });
+            },
+        )
+        .with_stop(healthy.as_ref().err().and_then(OperationStop::from_http)));
     }
     Ok(())
 }
 
-fn failure(message: String) -> OperationFailure {
-    OperationFailure {
-        code: 1,
-        message,
-        stop: None,
-        http_status: None,
-        mcp_failure: None,
-        received_reply: false,
-        uncertain: false,
-    }
-}
-
 fn http_failure(error: HttpError, action: bool) -> OperationFailure {
-    let uncertain = action && error.possibly_dispatched();
+    let state = if action {
+        FailureState::for_action(&error)
+    } else {
+        FailureState::Read
+    };
     OperationFailure {
-        code: 1,
         stop: OperationStop::from_http(&error),
-        mcp_failure: None,
         http_status: match &error {
             HttpError::Status { code, .. } => Some(*code),
             _ => None,
         },
-        message: if uncertain {
-            format!("{error}; action outcome is uncertain, do not replay")
-        } else {
-            error.to_string()
-        },
-        received_reply: false,
-        uncertain,
+        ..OperationFailure::new(state, 1, error.to_string())
     }
 }
 
@@ -219,16 +327,15 @@ fn execute_healthy(
             }
             Err(PollError::Timeout(message)) => Err(OperationFailure {
                 mcp_failure: Some(McpFailure::WaitTimeout),
-                ..OperationStop::Timeout.failure(message)
+                ..OperationFailure::read(message).with_stop(Some(OperationStop::Timeout))
             }),
             Err(PollError::Protocol(error)) => Err(OperationFailure {
                 mcp_failure: Some(McpFailure::WaitProtocol),
-                ..failure(error.to_string())
+                ..OperationFailure::read(error.to_string())
             }),
             Err(PollError::Http(error)) => Err(http_failure(error, false)),
-            Err(PollError::Cancelled) => {
-                Err(OperationStop::Cancelled.failure("Request cancelled".into()))
-            }
+            Err(PollError::Cancelled) => Err(OperationFailure::read("Request cancelled")
+                .with_stop(Some(OperationStop::Cancelled))),
         };
     }
     let action = command.is_action();
@@ -244,29 +351,23 @@ fn execute_healthy(
     let mcp_inspection = matches!(&command, HostCommand::Inspection(inspection) if inspection.output == InspectionOutput::Mcp);
     match command.render_traced(&raw, cwd, trace) {
         Ok(result) => Ok(result),
-        Err(error) if error.is::<crate::host_cli::ConfirmedTapFailure>() => {
-            protocol_failure(mcp_action, error).map_err(|error| OperationFailure {
-                received_reply: true,
-                ..error
-            })
-        }
-        Err(error) if action => Err(OperationFailure {
-            uncertain: true,
-            ..failure(format!(
-                "{error}; action outcome is uncertain, do not replay"
-            ))
-        }),
-        Err(error) => protocol_failure(mcp_inspection, error),
+        Err(error) if error.is::<crate::host_cli::ConfirmedTapFailure>() => protocol_failure(
+            mcp_action,
+            OperationFailure::confirmed_action(error.to_string()),
+        ),
+        Err(error) if action => Err(OperationFailure::uncertain_mutation(error.to_string())),
+        Err(error) => protocol_failure(mcp_inspection, OperationFailure::read(error.to_string())),
     }
 }
 
-fn protocol_failure(mcp: bool, error: anyhow::Error) -> Result<String, OperationFailure> {
+fn protocol_failure(mcp: bool, error: OperationFailure) -> Result<String, OperationFailure> {
     if mcp {
         Ok(format!(
-            "Command execution failed (code: -1): {error} [Code: ERR_CMD_FAILED]"
+            "Command execution failed (code: -1): {} [Code: ERR_CMD_FAILED]",
+            error.message
         ))
     } else {
-        Err(failure(error.to_string()))
+        Err(error)
     }
 }
 
@@ -486,6 +587,46 @@ mod tests {
     }
 
     #[test]
+    fn stop_causes_are_independent_of_dispatch_and_read_failures_never_fence() {
+        for possibly_dispatched in [false, true] {
+            for action in [false, true] {
+                for (error, stop) in [
+                    (
+                        HttpError::Deadline {
+                            possibly_dispatched,
+                        },
+                        OperationStop::Timeout,
+                    ),
+                    (
+                        HttpError::Cancelled {
+                            possibly_dispatched,
+                        },
+                        OperationStop::Cancelled,
+                    ),
+                ] {
+                    let failure = http_failure(error, action);
+                    let expected = match (action, possibly_dispatched) {
+                        (false, _) => FailureState::Read,
+                        (true, false) => FailureState::BeforeDispatch,
+                        (true, true) => FailureState::UncertainMutation,
+                    };
+                    assert_eq!(failure.state(), expected);
+                    assert_eq!(failure.stop, Some(stop));
+                    assert_eq!(failure.state().replies(), ActionReplies::None);
+                    assert_eq!(
+                        failure.state().requires_fence(),
+                        action && possibly_dispatched
+                    );
+                    assert_eq!(
+                        failure.message.contains("do not replay"),
+                        action && possibly_dispatched
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rpc_deadlines_preserve_action_uncertainty_and_ignore_error_prose() {
         for possibly_dispatched in [false, true] {
             let error = http_failure(
@@ -495,7 +636,7 @@ mod tests {
                 true,
             );
             assert_eq!(error.stop, Some(OperationStop::Timeout));
-            assert_eq!(error.uncertain, possibly_dispatched);
+            assert_eq!(error.state().requires_fence(), possibly_dispatched);
         }
         let status = http_failure(
             HttpError::Status {
@@ -877,8 +1018,8 @@ mod tests {
                     );
                 } else {
                     let failure = reply.unwrap_err();
-                    assert_eq!(failure.uncertain, uncertain);
-                    assert_eq!(failure.received_reply, !uncertain);
+                    assert_eq!(failure.state().requires_fence(), uncertain);
+                    assert_eq!(failure.state().replies().received(), !uncertain);
                     assert_eq!(failure.message.contains("do not replay"), uncertain);
                     if !uncertain {
                         assert_eq!(failure.message, "Element tap failed: blocked");

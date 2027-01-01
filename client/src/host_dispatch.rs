@@ -6,7 +6,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use visiontest::host_cli::{HostCommand, parse_command};
-use visiontest::host_operations::{OperationFailure, OperationStop, execute_operation_if};
+use visiontest::host_operations::{
+    ActionReplies, OperationFailure, OperationStop, execute_operation_if,
+};
 use visiontest::host_process::run_inventory;
 use visiontest::management::{self, Mode, Operation};
 use visiontest::read_operations::Platform;
@@ -24,7 +26,7 @@ pub fn finish_span(span: &Span, code: u8, stop: Option<OperationStop>) {
 pub struct ExecutionOutput {
     pub streams: (u8, String, String),
     pub stop: Option<OperationStop>,
-    pub received_reply: bool,
+    pub replies: ActionReplies,
 }
 
 enum Prepared {
@@ -53,21 +55,14 @@ impl Job {
             Prepared::Command(_) => ExecutionOutput {
                 stop: Some(OperationStop::Timeout),
                 streams: (1, String::new(), message.into()),
-                received_reply: false,
+                replies: ActionReplies::None,
             },
             Prepared::Flow(flow, deadline) => flow.run(
                 cancelled,
                 deadline,
                 |_| {
-                    Err(OperationFailure {
-                        code: 1,
-                        stop: Some(OperationStop::Timeout),
-                        http_status: None,
-                        mcp_failure: None,
-                        received_reply: false,
-                        uncertain: false,
-                        message: message.into(),
-                    })
+                    Err(OperationFailure::before_dispatch(1, message)
+                        .with_stop(Some(OperationStop::Timeout)))
                 },
                 &|| false,
                 || {},
@@ -82,15 +77,7 @@ pub fn prepare(
     cancelled: &dyn Fn() -> bool,
     read_input: &mut dyn FnMut() -> anyhow::Result<Vec<u8>>,
 ) -> Result<Job, OperationFailure> {
-    let invalid = || OperationFailure {
-        code: 1,
-        stop: None,
-        http_status: None,
-        mcp_failure: None,
-        received_reply: false,
-        uncertain: false,
-        message: "Invalid daemon execution request".into(),
-    };
+    let invalid = || OperationFailure::before_dispatch(1, "Invalid daemon execution request");
     let args: Vec<String> =
         serde_json::from_value(request["arguments"].clone()).map_err(|_| invalid())?;
     let cwd = request["cwd"]
@@ -116,14 +103,11 @@ pub fn prepare(
         return Err(invalid());
     }
     let prepared = if args.first().is_some_and(|arg| arg == "flow") {
-        let usage = |error: anyhow::Error| OperationFailure {
-            code: host_flow::preflight_code(&error),
-            message: format!("{error:#}"),
-            stop: None,
-            http_status: None,
-            mcp_failure: None,
-            received_reply: false,
-            uncertain: false,
+        let usage = |error: anyhow::Error| {
+            OperationFailure::before_dispatch(
+                host_flow::preflight_code(&error),
+                format!("{error:#}"),
+            )
         };
         let mut flow = host_flow::parse(&args).map_err(usage)?;
         flow.invalidate_session = Some(management::cleanup);
@@ -131,15 +115,10 @@ pub fn prepare(
         let deadline = flow.deadline();
         Prepared::Flow(flow, deadline)
     } else {
-        Prepared::Command(parse_command(&args).map_err(|error| OperationFailure {
-            code: error.code,
-            message: error.message,
-            stop: None,
-            http_status: None,
-            mcp_failure: None,
-            received_reply: false,
-            uncertain: false,
-        })?)
+        Prepared::Command(
+            parse_command(&args)
+                .map_err(|error| OperationFailure::before_dispatch(error.code, error.message))?,
+        )
     };
     Ok(Job {
         prepared,
@@ -179,14 +158,8 @@ fn finish_admission(
     accepted: impl FnOnce(&Option<String>),
     cleanup: impl FnOnce(),
 ) -> Result<Option<String>, OperationFailure> {
-    let failure = |error: AdmissionError, stop| OperationFailure {
-        code: error.exit_code(),
-        stop,
-        http_status: None,
-        mcp_failure: None,
-        received_reply: false,
-        uncertain: false,
-        message: error.to_string(),
+    let failure = |error: AdmissionError, stop| {
+        OperationFailure::before_dispatch(error.exit_code(), error.to_string()).with_stop(stop)
     };
     if !request.can_send() {
         return Err(failure(
@@ -205,8 +178,8 @@ impl From<OperationFailure> for ExecutionOutput {
     fn from(error: OperationFailure) -> Self {
         Self {
             stop: error.stop,
+            replies: error.state().replies(),
             streams: (error.code, String::new(), error.message),
-            received_reply: error.received_reply,
         }
     }
 }
@@ -234,10 +207,10 @@ fn dispatch(
     let diagnostics = matches!(&prepared,Prepared::Command(HostCommand::Management{op,..}) if !op.requires_target(platform));
     let admit = |deadline: Option<Instant>| {
         if mutation && fence.load(Ordering::Acquire) {
-            return Err(OperationFailure {
-                message: "Platform fenced after an uncertain action. Restart the native backend and daemon before further actions.".into(),
-                code: 1, stop: None, http_status: None, mcp_failure: None, received_reply: false, uncertain: false,
-            });
+            return Err(OperationFailure::before_dispatch(
+                1,
+                "Platform fenced after an uncertain action. Restart the native backend and daemon before further actions.",
+            ));
         }
         let admission = if diagnostics {
             match platform {
@@ -307,16 +280,17 @@ fn dispatch(
             management::cleanup,
         )
     };
+    let on_uncertain = || {
+        management::cleanup();
+        fence.store(true, Ordering::Release);
+    };
     Ok(match prepared {
         Prepared::Flow(flow, deadline) => flow.run(
             cancelled,
             deadline,
             |startup| admit(Some(startup)),
             &|| request.can_send(),
-            || {
-                management::cleanup();
-                fence.store(true, Ordering::Release);
-            },
+            on_uncertain,
             host_flow::RunContext {
                 environment: Some(&environment),
                 trace: request.trace.as_ref(),
@@ -334,15 +308,18 @@ fn dispatch(
                 request.trace.as_ref(),
             )
             .inspect_err(|error| {
-                if error.uncertain {
-                    management::cleanup();
-                    fence.store(true, Ordering::Release);
+                if error.state().requires_fence() {
+                    on_uncertain();
                 }
             })?;
             ExecutionOutput {
                 stop: None,
                 streams: command_output(stdout, mutation, crate::protocol::OUTPUT),
-                received_reply: mutation,
+                replies: if mutation {
+                    ActionReplies::Received
+                } else {
+                    ActionReplies::None
+                },
             }
         }
     })
@@ -527,18 +504,10 @@ mod tests {
                     Ok(ExecutionOutput {
                         stop: None,
                         streams: (0, "ok".into(), String::new()),
-                        received_reply: true,
+                        replies: ActionReplies::Received,
                     })
                 } else {
-                    Err(OperationFailure {
-                        code,
-                        message: "failed".into(),
-                        uncertain: false,
-                        stop: None,
-                        http_status: None,
-                        mcp_failure: None,
-                        received_reply: false,
-                    })
+                    Err(OperationFailure::before_dispatch(code, "failed"))
                 }
             });
             assert_eq!(output.streams.0, code);

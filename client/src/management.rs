@@ -62,37 +62,27 @@ pub struct Context<'a> {
 }
 
 fn failure(message: impl Into<String>) -> OperationFailure {
-    OperationFailure {
-        code: 1,
-        message: message.into(),
-        uncertain: false,
-        received_reply: false,
-        stop: None,
-        http_status: None,
-        mcp_failure: None,
-    }
+    OperationFailure::before_dispatch(1, message)
 }
 
-fn uncertain(mut error: OperationFailure) -> OperationFailure {
-    error.uncertain = true;
-    error
-        .message
-        .push_str("; action outcome is uncertain, do not replay");
-    error
+fn uncertain(error: OperationFailure) -> OperationFailure {
+    OperationFailure::uncertain_mutation(error.message).with_stop(error.stop)
 }
 
 fn no_device(message: impl Into<String>) -> OperationFailure {
-    OperationFailure {
-        code: 4,
-        ..failure(message)
-    }
+    OperationFailure::before_dispatch(4, message)
 }
 
-fn reported_error(ctx: &Context<'_>, message: String, prefix: &str, code: &str) -> Result<String> {
+fn reported_error(
+    ctx: &Context<'_>,
+    error: OperationFailure,
+    prefix: &str,
+    code: &str,
+) -> Result<String> {
     if ctx.mode == Mode::Mcp {
-        Ok(format!("{prefix}: {message} [Code: {code}]"))
+        Ok(format!("{prefix}: {} [Code: {code}]", error.message))
     } else {
-        Err(failure(message))
+        Err(error)
     }
 }
 
@@ -171,12 +161,9 @@ impl Context<'_> {
             {
                 Ok(McpFailure::AdbInit.render(&error.message))
             }
-            (Platform::Ios, Err(error)) if error.http_status.is_some() => reported_error(
-                self,
-                error.message,
-                "iOS simulator error",
-                "ERR_IOS_SIMULATOR",
-            ),
+            (Platform::Ios, Err(error)) if error.http_status.is_some() => {
+                reported_error(self, error, "iOS simulator error", "ERR_IOS_SIMULATOR")
+            }
             (_, result) => result,
         }
     }
@@ -202,15 +189,9 @@ impl Context<'_> {
 
     fn check(&self) -> Result<()> {
         if self.cancelled.load(Ordering::Acquire) || !(self.can_send)() {
-            Err(OperationFailure {
-                stop: Some(OperationStop::Cancelled),
-                ..failure("Request cancelled")
-            })
+            Err(failure("Request cancelled").with_stop(Some(OperationStop::Cancelled)))
         } else if Instant::now() >= self.deadline {
-            Err(OperationFailure {
-                stop: Some(OperationStop::Timeout),
-                ..failure("Operation deadline exceeded")
-            })
+            Err(failure("Operation deadline exceeded").with_stop(Some(OperationStop::Timeout)))
         } else {
             Ok(())
         }
@@ -341,36 +322,39 @@ impl Context<'_> {
             collect_output(&mut child, deadline, self.cancelled)
         })
         .map_err(|e| {
-            let error = OperationFailure {
-                stop: OperationStop::from_inventory(&e),
-                ..failure(e.to_string())
+            let message = e.to_string();
+            let error = match (dispatched, mutation) {
+                (false, _) => failure(message),
+                (true, false) => OperationFailure::read(message),
+                (true, true) => OperationFailure::uncertain_mutation(message),
             };
-            if mutation && dispatched {
-                uncertain(error)
-            } else {
-                error
-            }
+            error.with_stop(OperationStop::from_inventory(&e))
         })?;
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         if output.status.success() {
             return Ok(stdout);
         }
-        if output.status.code().is_none() {
-            let error = failure(format!("Command terminated by {}", output.status));
-            return Err(if mutation { uncertain(error) } else { error });
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(OperationFailure {
-            http_status: output
-                .status
-                .code()
-                .and_then(|code| u16::try_from(code).ok()),
-            ..failure(if stderr.trim().is_empty() {
-                stdout
+        let Some(status) = output.status.code() else {
+            let message = format!("Command terminated by {}", output.status);
+            return Err(if mutation {
+                OperationFailure::uncertain_mutation(message)
             } else {
-                stderr.trim().to_owned()
-            })
-        })
+                OperationFailure::read(message)
+            });
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = if stderr.trim().is_empty() {
+            stdout
+        } else {
+            stderr.trim().to_owned()
+        };
+        let mut error = if mutation {
+            OperationFailure::confirmed_process(message)
+        } else {
+            OperationFailure::read(message)
+        };
+        error.http_status = u16::try_from(status).ok();
+        Err(error)
     }
 }
 

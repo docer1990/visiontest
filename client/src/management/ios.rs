@@ -59,11 +59,11 @@ impl Session {
         } else {
             self.retire().map(|_| ())
         }
-        .map_err(|error| uncertain(failure(error.to_string())))?;
+        .map_err(|error| super::OperationFailure::uncertain_mutation(error.to_string()))?;
         if let Some(status) = self.interrupted.take() {
-            return Err(uncertain(failure(format!(
+            return Err(super::OperationFailure::uncertain_mutation(format!(
                 "xcodebuild terminated by {status} before startup was confirmed"
-            ))));
+            )));
         }
         if let Some(child) = &mut self.child {
             child.confirmed = true;
@@ -235,13 +235,13 @@ fn launch(
             if let Some(status) = child
                 .process
                 .try_wait()
-                .map_err(|error| uncertain(failure(error.to_string())))?
+                .map_err(|error| super::OperationFailure::uncertain_mutation(error.to_string()))?
             {
                 *owned = None;
                 let Some(code) = status.code() else {
-                    return Err(uncertain(failure(format!(
+                    return Err(super::OperationFailure::uncertain_mutation(format!(
                         "xcodebuild ({label}) terminated by {status}"
-                    ))));
+                    )));
                 };
                 if attempts.peek().is_some() {
                     continue 'launch;
@@ -381,7 +381,7 @@ mod tests {
                 }
                 let error = session.prepare_start(healthy).unwrap_err();
                 assert!(
-                    error.uncertain && error.message.contains("do not replay"),
+                    error.state().requires_fence() && error.message.contains("do not replay"),
                     "{error:?}"
                 );
                 assert!(session.child.is_none());
@@ -456,7 +456,7 @@ mod tests {
             assert_eq!(attempts, "test-without-building\n");
             let error = result.unwrap_err();
             assert!(
-                error.uncertain && error.message.contains("do not replay"),
+                error.state().requires_fence() && error.message.contains("do not replay"),
                 "{error:?}"
             );
         }

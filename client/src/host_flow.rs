@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use visiontest::host_cli::HostCommand;
 use visiontest::host_http::HttpError;
-use visiontest::host_operations::OperationStop;
+use visiontest::host_operations::{FailureState, OperationStop};
 use visiontest::read_operations::Platform;
 use visiontest::trace::Span;
 
@@ -61,38 +61,41 @@ struct Failure {
     kind: &'static str,
     stop: Option<OperationStop>,
     message: String,
-    uncertain: bool,
+    state: FailureState,
     result: Value,
 }
 
 impl Failure {
-    fn new(code: u8, kind: &'static str, message: impl Into<String>) -> Self {
+    fn new(state: FailureState, code: u8, kind: &'static str, message: impl Into<String>) -> Self {
         let mut message = message.into();
         message.truncate(message.floor_char_boundary(4096));
         Self {
             code,
             kind,
             stop: None,
-            message,
-            uncertain: false,
+            message: state.diagnostic(message),
+            state,
             result: Value::Null,
         }
     }
 
-    fn step_timeout() -> Self {
-        Self::new(1, "TimeoutException", "Flow step deadline exceeded")
+    fn timeout(state: FailureState, message: &str) -> Self {
+        Self {
+            stop: Some(OperationStop::Timeout),
+            ..Self::new(state, 1, "TimeoutException", message)
+        }
     }
 
-    fn from_http(error: HttpError) -> Self {
-        let kind = match error {
-            HttpError::Deadline { .. } => "TimeoutException",
-            HttpError::Cancelled { .. } => "InterruptedException",
-            HttpError::Status { .. } => "CommandExecutionException",
-            HttpError::Transport { .. } | HttpError::BodyTooLarge => "IOException",
-        };
-        let mut failure = Self::new(1, kind, error.to_string());
-        failure.uncertain = error.possibly_dispatched();
-        failure
+    fn from_action_http(error: &HttpError) -> Self {
+        Self {
+            stop: OperationStop::from_http(error),
+            ..Self::new(
+                FailureState::for_action(error),
+                1,
+                error.flow_kind(),
+                error.to_string(),
+            )
+        }
     }
 
     fn error(&self) -> Value {

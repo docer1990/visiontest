@@ -13,7 +13,7 @@ pub struct FlowReadFailure {
     pub result: Value,
     pub kind: &'static str,
     pub code: u8,
-    pub probe_stop: Option<OperationStop>,
+    pub stop: Option<OperationStop>,
     pub message: String,
 }
 
@@ -23,8 +23,19 @@ impl FlowReadFailure {
             result: Value::Null,
             kind,
             code: 1,
-            probe_stop: None,
+            stop: None,
             message: message.into(),
+        }
+    }
+
+    fn stopped(stop: OperationStop, message: impl Into<String>) -> Self {
+        let kind = match stop {
+            OperationStop::Cancelled => "InterruptedException",
+            OperationStop::Timeout => "TimeoutException",
+        };
+        Self {
+            stop: Some(stop),
+            ..Self::new(kind, message)
         }
     }
 
@@ -35,26 +46,23 @@ impl FlowReadFailure {
 
 impl From<HttpError> for FlowReadFailure {
     fn from(error: HttpError) -> Self {
-        let kind = match error {
-            HttpError::Deadline { .. } => "TimeoutException",
-            HttpError::Cancelled { .. } => "InterruptedException",
-            HttpError::Status { .. } => "CommandExecutionException",
-            HttpError::Transport { .. } | HttpError::BodyTooLarge => "IOException",
-        };
-        Self::new(kind, error.to_string())
+        Self {
+            stop: OperationStop::from_http(&error),
+            ..Self::new(error.flow_kind(), error.to_string())
+        }
     }
 }
 
 fn check_budget(deadline: Instant, cancelled: &AtomicBool) -> Result<(), FlowReadFailure> {
     if cancelled.load(Ordering::Acquire) {
-        return Err(FlowReadFailure::new(
-            "InterruptedException",
+        return Err(FlowReadFailure::stopped(
+            OperationStop::Cancelled,
             "Flow execution cancelled",
         ));
     }
     if Instant::now() >= deadline {
-        return Err(FlowReadFailure::new(
-            "TimeoutException",
+        return Err(FlowReadFailure::stopped(
+            OperationStop::Timeout,
             "Flow execution deadline exceeded",
         ));
     }
@@ -87,7 +95,7 @@ pub fn flow_read(
         result: Value::Null,
         kind: "CliExit",
         code: error.code,
-        probe_stop: error.stop,
+        stop: error.stop,
         message: error.message,
     })?;
     let request = command.request();
@@ -118,11 +126,13 @@ fn read_healthy(
             inspection.flow_wait(raw, gone)
         })
         .map_err(|error| match error {
-            PollError::Timeout(message) => FlowReadFailure::new("TimeoutException", message),
+            PollError::Timeout(message) => {
+                FlowReadFailure::stopped(OperationStop::Timeout, message)
+            }
             PollError::Protocol(error) => FlowReadFailure::protocol(error),
             PollError::Http(error) => error.into(),
             PollError::Cancelled => {
-                FlowReadFailure::new("InterruptedException", "Flow execution cancelled")
+                FlowReadFailure::stopped(OperationStop::Cancelled, "Flow execution cancelled")
             }
         });
     }

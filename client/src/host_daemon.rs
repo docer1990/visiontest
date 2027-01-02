@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use visiontest::host_operations::OperationStop;
+use visiontest::host_operations::{ActionReplies, OperationStop};
 use visiontest::trace::{DIAGNOSTIC, Session, Span};
 
 const POLL: Duration = Duration::from_millis(25);
@@ -269,11 +269,18 @@ impl Host<'_> {
                         1,
                         "",
                         "Incompatible daemon application build; run 'visiontest daemon stop' then retry explicitly",
-                        false,
+                        ActionReplies::None,
                     );
                 }
                 if let Err(error) = validate_request(&message) {
-                    return respond(&connection, id, 1, "", &error.to_string(), false);
+                    return respond(
+                        &connection,
+                        id,
+                        1,
+                        "",
+                        &error.to_string(),
+                        ActionReplies::None,
+                    );
                 }
                 self.handle_execution(&connection, stream, message)
             }
@@ -300,7 +307,7 @@ impl Host<'_> {
                     1,
                     "",
                     "Daemon busy; request was not executed",
-                    false,
+                    ActionReplies::None,
                 );
             }
             state.preparing += 1;
@@ -352,7 +359,14 @@ impl Host<'_> {
                 if trace_failed || trace.is_some_and(|span| !span.close_session()) {
                     error.message.insert_str(0, &format!("{DIAGNOSTIC}\n"));
                 }
-                return respond(connection, id, error.code, "", &error.message, false);
+                return respond(
+                    connection,
+                    id,
+                    error.code,
+                    "",
+                    &error.message,
+                    ActionReplies::None,
+                );
             }
         };
         // A cancellation or disconnect may have arrived while parsing a large
@@ -386,12 +400,26 @@ impl Host<'_> {
         if !admitted {
             let mut message = "Daemon busy; request was not executed".to_owned();
             request.finish_trace(1, None, &mut message);
-            return respond(connection, request.id(), 1, "", &message, false);
+            return respond(
+                connection,
+                request.id(),
+                1,
+                "",
+                &message,
+                ActionReplies::None,
+            );
         }
         if let Ok(Some(job)) = self.wait_for_control(&request, queue_deadline) {
             let (code, stdout, mut stderr) = job.expired(&request.cancelled).streams;
             request.finish_trace(code, Some(OperationStop::Timeout), &mut stderr);
-            return respond(connection, request.id(), code, &stdout, &stderr, false);
+            return respond(
+                connection,
+                request.id(),
+                code,
+                &stdout,
+                &stderr,
+                ActionReplies::None,
+            );
         }
         // Losing the control socket cancels any in-flight operation.
         request.cancel();
@@ -470,7 +498,14 @@ impl Host<'_> {
         if Instant::now() >= job.queue_deadline(request.accepted + QUEUE_AGE) {
             let (code, stdout, mut stderr) = job.expired(&request.cancelled).streams;
             request.finish_trace(code, Some(OperationStop::Timeout), &mut stderr);
-            return respond(&connection, request.id(), code, &stdout, &stderr, false);
+            return respond(
+                &connection,
+                request.id(),
+                code,
+                &stdout,
+                &stderr,
+                ActionReplies::None,
+            );
         }
         let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             execute(job, request, &self.fences)
@@ -478,7 +513,7 @@ impl Host<'_> {
         .unwrap_or_else(|_| ExecutionOutput {
             stop: None,
             streams: (1, String::new(), "Daemon execution failed".into()),
-            received_reply: false,
+            replies: ActionReplies::None,
         });
         let (code, stdout, mut stderr) = output.streams;
         request.finish_trace(code, output.stop, &mut stderr);
@@ -488,7 +523,7 @@ impl Host<'_> {
             code,
             &stdout,
             &stderr,
-            output.received_reply,
+            output.replies,
         )
     }
 }
@@ -628,7 +663,7 @@ fn respond(
     code: u8,
     stdout: &str,
     stderr: &str,
-    received_reply: bool,
+    replies: ActionReplies,
 ) -> Result<()> {
     let total = output_size(stdout).saturating_add(output_size(stderr));
     let (code, stdout, stderr) = if total > OUTPUT {
@@ -645,7 +680,7 @@ fn respond(
             connection.send(&json!({"kind": kind, "requestId": id, "data": "Cg=="}))?;
         }
     }
-    connection.send(&json!({"kind": "completion", "requestId": id, "exitCode": code, "receivedActionReply":received_reply}))
+    connection.send(&json!({"kind": "completion", "requestId": id, "exitCode": code, "receivedActionReply":replies.received()}))
 }
 
 #[cfg(test)]
@@ -655,28 +690,17 @@ mod tests {
 
     #[test]
     fn confirmed_tap_failure_reaches_completion_frame() -> Result<()> {
-        let output = ExecutionOutput::from(visiontest::host_operations::OperationFailure {
-            code: 1,
-            stop: None,
-            http_status: None,
-            mcp_failure: None,
-            message: "Element tap failed: blocked".into(),
-            uncertain: false,
-            received_reply: true,
-        });
+        let output = ExecutionOutput::from(
+            visiontest::host_operations::OperationFailure::confirmed_action(
+                "Element tap failed: blocked",
+            ),
+        );
         let (client, server) = UnixStream::pair()?;
         let interrupted = AtomicBool::new(false);
         let reader = Connection::new(client, &interrupted)?;
         let writer = Connection::new(server, &interrupted)?;
         let (code, stdout, stderr) = output.streams;
-        respond(
-            &writer,
-            "tap",
-            code,
-            &stdout,
-            &stderr,
-            output.received_reply,
-        )?;
+        respond(&writer, "tap", code, &stdout, &stderr, output.replies)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let frame = reader.receive(deadline, || Ok(()))?;
@@ -917,7 +941,7 @@ mod tests {
         assert_eq!(code, 1);
         assert!(report["failedStep"].is_null());
         assert_eq!(report["skippedSteps"], json!(["step-1", "step-2"]));
-        assert!(!output.received_reply);
+        assert!(!output.replies.received());
         assert!(!fences.any());
         Ok(())
     }
@@ -953,7 +977,7 @@ mod tests {
                 ExecutionOutput {
                     stop: None,
                     streams: (0, String::new(), String::new()),
-                    received_reply: false,
+                    replies: ActionReplies::None,
                 }
             });
             assert!(!dispatched.load(Ordering::Relaxed));
@@ -979,7 +1003,7 @@ mod tests {
             ExecutionOutput {
                 stop: None,
                 streams: (0, String::new(), String::new()),
-                received_reply: false,
+                replies: ActionReplies::None,
             }
         };
         thread::scope(|scope| {

@@ -8,10 +8,11 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use visiontest::host_http::HostHttp;
+use visiontest::host_operations::{ActionReplies, FailureState, OperationStop};
 use visiontest::recording::{RecordingFailure, Session};
 
 pub(super) fn interruption(error: Failure, monitor: Option<&Monitor>) -> Failure {
-    if error.kind == "InterruptedException"
+    if error.stop == Some(OperationStop::Cancelled)
         && let Some(message) = monitor.and_then(|m| m.error.get())
     {
         return recording_interruption(error, message);
@@ -21,9 +22,8 @@ pub(super) fn interruption(error: Failure, monitor: Option<&Monitor>) -> Failure
 
 fn recording_interruption(error: Failure, message: &str) -> Failure {
     Failure {
-        uncertain: error.uncertain,
         result: error.result,
-        ..Failure::new(1, "RecordingException", message)
+        ..Failure::new(error.state, 1, "RecordingException", message)
     }
 }
 
@@ -42,9 +42,14 @@ impl Monitor {
                 self.interrupted.store(true, Ordering::Release);
             }
         }
-        self.error
-            .get()
-            .map(|message| Failure::new(1, "RecordingException", message))
+        self.error.get().map(|message| {
+            Failure::new(
+                FailureState::BeforeDispatch,
+                1,
+                "RecordingException",
+                message,
+            )
+        })
     }
 
     pub fn cancelled(&self) -> &AtomicBool {
@@ -77,7 +82,12 @@ impl From<RecordingFailure> for Failure {
     fn from(error: RecordingFailure) -> Self {
         Self {
             stop: error.stop,
-            ..Self::new(error.code, "RecordingException", error.message)
+            ..Self::new(
+                FailureState::BeforeDispatch,
+                error.code,
+                "RecordingException",
+                error.message,
+            )
         }
     }
 }
@@ -95,7 +105,7 @@ impl Flow {
         startup: Instant,
         can_send: &dyn Fn() -> bool,
         environment: &BTreeMap<String, String>,
-    ) -> (Value, Option<Failure>, bool) {
+    ) -> (Value, Option<Failure>, ActionReplies) {
         let session = backend.and_then(|(http, target)| {
             let mut budget = self.flow_budget;
             if !self.observations.evidence.is_empty() {
@@ -181,20 +191,28 @@ fn apply_recording(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use visiontest::host_operations::OperationStop;
 
     #[test]
     fn recorder_exit_preserves_saved_screenshot_and_dispatch_certainty() {
         let saved = json!({"success": true, "path": "/tmp/saved.png"});
-        for (result, uncertain) in [(saved, false), (Value::Null, true)] {
-            let mut interrupted =
-                Failure::new(1, "InterruptedException", "Flow execution cancelled");
-            interrupted.result = result.clone();
-            interrupted.uncertain = uncertain;
+        for (result, state) in [
+            (saved, FailureState::Read),
+            (Value::Null, FailureState::UncertainMutation),
+        ] {
+            let interrupted = Failure {
+                stop: Some(OperationStop::Cancelled),
+                result: result.clone(),
+                ..Failure::new(state, 1, "InterruptedException", "Flow execution cancelled")
+            };
             let failure = recording_interruption(interrupted, "Recorder exited early");
             assert_eq!(failure.kind, "RecordingException");
-            assert_eq!(failure.message, "Recorder exited early");
-            assert_eq!(failure.uncertain, uncertain);
+            assert_eq!(failure.stop, None);
+            assert!(failure.message.starts_with("Recorder exited early"));
+            assert_eq!(
+                failure.message.contains("do not replay"),
+                state == FailureState::UncertainMutation
+            );
+            assert_eq!(failure.state, state);
             assert_eq!(failure.result, result);
         }
     }
@@ -203,7 +221,8 @@ mod tests {
     fn finalization_deadline_is_primary_only_after_successful_steps() {
         let message = "Recording deadline exceeded";
         for step_failed in [false, true] {
-            let mut failure = step_failed.then(|| Failure::new(4, "StepException", "step failed"));
+            let mut failure = step_failed
+                .then(|| Failure::new(FailureState::Read, 4, "StepException", "step failed"));
             let mut report = json!({
                 "success": !step_failed,
                 "exitCode": if step_failed {4} else {0},

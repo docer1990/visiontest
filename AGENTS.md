@@ -47,6 +47,13 @@ validation in `calls.rs`. In `client/src/host_flow/`, validate every step in
 
 ## Verification
 
+Before every merge, run the Trail of Bits `differential-review:differential-review`
+skill on the full diff against the target branch. This applies to every branch,
+including merges without a pull request. Repeat the review if the diff changes
+before merge. Record the reviewed commits, findings by severity with file and
+line references, checks run and coverage limits. State explicitly when there
+are no findings. This security review is separate from the Rust review below.
+
 Keep short Rust unit tests inline. When fixtures or scenarios make the
 implementation hard to navigate, move the private test module to
 `<module>/tests.rs` and declare it with `#[cfg(test)] mod tests;` in the

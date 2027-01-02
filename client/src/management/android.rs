@@ -105,10 +105,7 @@ fn install(ctx: &Context<'_>, device: &str) -> Result<String> {
 }
 
 fn apk_argument(path: &Path) -> Result<&str> {
-    let invalid = |message| crate::host_operations::OperationFailure {
-        code: 2,
-        ..failure(message)
-    };
+    let invalid = |message| super::OperationFailure::before_dispatch(2, message);
     let path = path
         .to_str()
         .filter(|s| s.ends_with(".apk"))
@@ -153,9 +150,9 @@ impl Instrumentation {
 
     fn check_startup(&mut self, device: &str) -> Result<bool> {
         let interrupted = |status: ExitStatus| {
-            uncertain(failure(format!(
+            super::OperationFailure::uncertain_mutation(format!(
                 "ADB instrumentation on {device} terminated by {status}"
-            )))
+            ))
         };
         if let Some(status) = self.interrupted.remove(device) {
             return Err(interrupted(status));
@@ -166,7 +163,7 @@ impl Instrumentation {
         match client
             .child
             .try_wait()
-            .map_err(|e| uncertain(failure(e.to_string())))?
+            .map_err(|e| super::OperationFailure::uncertain_mutation(e.to_string()))?
         {
             None => Ok(true),
             Some(status) if client.starting && status.code().is_none() => {
@@ -418,7 +415,7 @@ mod tests {
         with_adb("exec /bin/sleep 10", |ctx| {
             ctx.deadline = Instant::now() + Duration::from_millis(400);
             let error = lifecycle(ctx, &Operation::Start, || false).unwrap_err();
-            assert!(error.uncertain);
+            assert!(error.state().requires_fence());
             assert_eq!(
                 fs::read_to_string(ctx.cwd.join("calls")).unwrap(),
                 "-s emulator forward tcp:9008 tcp:9008\n"
@@ -500,7 +497,7 @@ mod tests {
                 .interrupted
                 .insert(device.into(), ExitStatus::from_raw(libc::SIGTERM));
             let error = start(ctx, device, || Ok(true)).unwrap_err();
-            assert!(error.uncertain && error.message.contains("do not replay"));
+            assert!(error.state().requires_fence() && error.message.contains("do not replay"));
             assert!(!ctx.cwd.join("calls").exists());
         });
     }
@@ -525,14 +522,20 @@ mod tests {
             .into(),
             interrupted: BTreeMap::new(),
         };
-        assert!(state.check_startup("direct").unwrap_err().uncertain);
+        assert!(
+            state
+                .check_startup("direct")
+                .unwrap_err()
+                .state()
+                .requires_fence()
+        );
         state.reap();
         assert!(state.children.is_empty());
         assert_eq!(state.interrupted.len(), 1);
         assert!(!state.check_startup("normal").unwrap());
         assert!(!state.check_startup("confirmed").unwrap());
         let error = state.check_startup("pending").unwrap_err();
-        assert!(error.uncertain && error.message.contains("do not replay"));
+        assert!(error.state().requires_fence() && error.message.contains("do not replay"));
         assert!(state.interrupted.is_empty());
     }
 
@@ -551,7 +554,7 @@ mod tests {
             })
             .unwrap_err();
             assert!(
-                error.uncertain && error.message.contains("do not replay"),
+                error.state().requires_fence() && error.message.contains("do not replay"),
                 "{error:?}"
             );
         });
@@ -572,7 +575,7 @@ mod tests {
             };
             let error = start(&local, "sleep-cancel", || Ok(false)).unwrap_err();
             assert!(
-                error.uncertain && error.message.contains("do not replay"),
+                error.state().requires_fence() && error.message.contains("do not replay"),
                 "{error:?}"
             );
         });

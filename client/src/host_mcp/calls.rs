@@ -106,7 +106,10 @@ impl PreparedCall {
             for span in operation.iter().chain(self.trace.iter()) {
                 crate::host_dispatch::finish_span(span, code, stop);
             }
-            if result.as_ref().is_err_and(|error| error.uncertain) {
+            if result
+                .as_ref()
+                .is_err_and(|error| error.state().requires_fence())
+            {
                 fence.store(true, Ordering::Release);
             }
             match result {
@@ -119,7 +122,7 @@ impl PreparedCall {
                 Err(error) if fenced && error.message == visiontest::management::MCP_FENCED => {
                     error.message
                 }
-                Err(error) if !error.uncertain && Instant::now() >= deadline => {
+                Err(error) if !error.state().requires_fence() && Instant::now() >= deadline => {
                     Self::timeout_message(self.name, self.timeout_ms)
                 }
                 Err(error) if error.code == 4 => match platform {

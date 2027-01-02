@@ -9,6 +9,8 @@ On the sole selected target, prepare the navigation fixture outside timing.
 Measure device information, compact inspection and two waits in standalone
 and daemon modes. Compare equivalent tools through one initialized MCP
 session. Retain startup, first use, subsequent samples and every failure.
+Setup failures before the first dispatch belong to first use. On Ctrl-C,
+finish and journal each submitted overlap request exactly once before exiting.
 Run a 12-operation sequence and sustained mixed load, including simultaneous
 CLI callers and MCP. Record wall throughput, latency distributions, daemon and
 MCP CPU, RSS, thread, descriptor and socket series before, during and after load.

@@ -10,6 +10,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock
 
 from benchmarks.assertions import evaluate
 from benchmarks.daemon_resources import monitor, private_output
@@ -300,17 +301,25 @@ def load(prefix, commands, session, platform_name, env, output, timeout_ms, seco
         for i, name in enumerate(sequence):
             record(request(mode, name, 'workflow', i, mode))
 
+    journal_lock = Lock()
+
+    def run_lane(mode, name, index, lane):
+        row = request(mode, name, 'overlap', index, lane)
+        # Executor shutdown drains submitted work even if Ctrl-C interrupts the main thread.
+        with journal_lock:
+            record(row)
+
     with monitor(output / 'resources.jsonl', pids, interval=1, idle=3):
         with ThreadPoolExecutor(max_workers=3) as pool:
             deadline = time.monotonic() + seconds
             index = 0
             while index == 0 or time.monotonic() < deadline:
                 # A round starts two CLI clients and one stdio call together.
-                jobs = [pool.submit(request, mode, seq[index % len(seq)], 'overlap', index, lane)
+                jobs = [pool.submit(run_lane, mode, seq[index % len(seq)], index, lane)
                         for lane, mode, seq in [('cli1', 'daemon', cli), ('cli2', 'daemon', cli),
                                                 ('mcp', 'mcp', mcp)]]
                 for job in jobs:
-                    record(job.result())
+                    job.result()
                 index += 1
 
 
@@ -427,13 +436,12 @@ def collect(prefix, *, platform_name, target, output, repetitions, timeout_ms, e
                     for index in range(repetitions + 1):
                         trace = output / f'{name}-{mode}-{index}.trace.jsonl'
                         setup = prepare(prefix, platform_name=platform_name, target=target, timeout_ms=timeout_ms, env=env)
+                        phase = 'subsequent' if dispatched else 'first_use'
                         if setup['setup_error']:
-                            phase = 'subsequent' if index else 'first_use'
                             row = {'duration_ns': None, 'duration_ms': None, 'exit_code': None, 'stdout': '',
                                    'stderr': '', 'timed_out': False, 'mode': mode, 'phase': phase,
                                    'command': command, 'uncertain': False, 'trace_complete': False}
                         else:
-                            phase = 'subsequent' if dispatched else 'first_use'
                             dispatched = True
                             row = execute(prefix, command, mode=mode, phase=phase,
                                           timeout_ms=timeout_ms, env=env, trace_path=trace)

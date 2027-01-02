@@ -138,10 +138,12 @@ class DaemonBenchmarkTest(unittest.TestCase):
                                      repetitions=1, timeout_ms=1000, env={}, execute=execute,
                                      prepare=lambda *a, **kw: {'setup_duration_ns': 9, 'setup_error': 'fixture not ready'})
             execute.assert_not_called()
-            self.assertEqual(1, summary['flow/daemon']['setup_failures'])
+            self.assertEqual(2, summary['first_use/flow/daemon']['setup_failures'])
+            self.assertNotIn('flow/daemon', summary)
             rows = [json.loads(line) for line in (output / 'samples.jsonl').read_text().splitlines()]
             failures = [r for r in rows if r.get('setup_error')]
             self.assertEqual(12, len(failures))
+            self.assertTrue(all(r['phase'] == 'first_use' for r in failures))
             self.assertTrue(all(r['duration_ns'] is None and r['exit_code'] is None for r in failures))
 
     def test_fixture_preparation_resets_only_fixed_namespace_and_uses_standalone_readiness(self):
@@ -344,3 +346,47 @@ with daemon.monitor(out / 'resources.jsonl', {}, 1, 0):
 """, str(output)], check=True, umask=0o022)
             for name in ('samples.jsonl', 'summary.json', 'resources.jsonl'):
                 self.assertEqual(0o600, (output / name).stat().st_mode & 0o777)
+
+    def test_ctrl_c_during_overlap_journals_submitted_requests_once(self):
+        import signal
+        from concurrent.futures import Future
+        from threading import Event
+
+        original = Future.result
+        commands = {key: [key] for key in ('command', 'compact', 'flow')}
+        for interrupt_at in (1, 2):
+            with self.subTest(wait=interrupt_at):
+                rows = []
+                release = Event()
+                waits = 0
+
+                def interrupt_wait(future, *args, **kwargs):
+                    nonlocal waits
+                    waits += 1
+                    if waits == interrupt_at:
+                        try:
+                            signal.raise_signal(signal.SIGINT)
+                        finally:
+                            release.set()
+                    return original(future, *args, **kwargs)
+
+                def cli(prefix, command, **kwargs):
+                    if kwargs['phase'] == 'overlap' and interrupt_at == 1:
+                        self.assertTrue(release.wait(5))
+                    return dict(mode='daemon', phase=kwargs['phase'], exit_code=0)
+
+                def mcp(session, platform, name, phase):
+                    if phase == 'overlap':
+                        self.assertTrue(release.wait(5))
+                    return dict(mode='mcp', phase=phase, timed_out=True, uncertain=True)
+
+                with patch.object(daemon, 'monitor'), patch.object(Future, 'result', interrupt_wait), \
+                        patch.object(daemon, 'measure', side_effect=cli) as run_cli, \
+                        patch.object(daemon, 'measure_mcp', side_effect=mcp) as run_mcp:
+                    with self.assertRaises(KeyboardInterrupt):
+                        daemon.load([], commands, None, 'ios', {}, Path('.'), 10, 0, {}, rows.append,
+                                    lambda: {'setup_error': None})
+                overlap = [row for row in rows if row['phase'] == 'overlap']
+                self.assertCountEqual(['cli1', 'cli2', 'mcp'], [row['lane'] for row in overlap])
+                self.assertTrue(next(row for row in overlap if row['lane'] == 'mcp')['uncertain'])
+                self.assertEqual((14, 13), (run_cli.call_count, run_mcp.call_count))

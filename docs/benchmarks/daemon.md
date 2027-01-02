@@ -101,9 +101,14 @@ The same warm hosts then run these workloads without resetting between reads.
 ### Reading a collection
 
 * `samples.jsonl` is flushed after each attempt. It retains setup results,
-  commands, responses, timings and failures. Missing setup skips dispatch.
+  commands, responses, timings and failures. Failed setup skips dispatch and
+  stays in `first_use` until the first request is sent. During overlap, Ctrl-C
+  stops the loop and the runner waits for submitted requests to finish and
+  journal their results once. Use lane and iteration to group those rows
+  because completion order can vary.
   Check `session_error` for incomplete MCP runs. A dead MCP process ends
-  the session. No timed-out request is replayed. The runner creates a new output directory with mode `0700` and files
+  the session. No timed-out request is replayed. The runner creates a new
+  output directory with mode `0700` and files
   with mode `0600`, subject to stricter umask settings. Keep raw output private
   since inventory, paths and fixture content can appear in it.
 * `*.trace.jsonl` contains one session per CLI request and one for the entire

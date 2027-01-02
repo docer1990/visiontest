@@ -13,3 +13,6 @@ Run a 12-operation sequence and sustained mixed load, including simultaneous
 CLI callers and MCP. Record wall throughput, latency distributions, daemon and
 MCP CPU, RSS, thread, descriptor and socket series before, during and after load.
 Publish reproducible commands and keep Kotlin evidence archival.
+
+Create the collection directory and all output files with owner-only access
+from creation, including the temporary replacement journal.

@@ -103,7 +103,8 @@ The same warm hosts then run these workloads without resetting between reads.
 * `samples.jsonl` is flushed after each attempt. It retains setup results,
   commands, responses, timings and failures. Missing setup skips dispatch.
   Check `session_error` for incomplete MCP runs. A dead MCP process ends
-  the session. No timed-out request is replayed. Keep raw output private
+  the session. No timed-out request is replayed. The runner creates a new output directory with mode `0700` and files
+  with mode `0600`, subject to stricter umask settings. Keep raw output private
   since inventory, paths and fixture content can appear in it.
 * `*.trace.jsonl` contains one session per CLI request and one for the entire
   MCP process. On clean shutdown the runner joins MCP records by validated

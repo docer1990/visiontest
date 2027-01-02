@@ -1,6 +1,7 @@
 """Sample persistent host processes around the benchmark load."""
 import json
 import math
+import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +10,12 @@ from pathlib import Path
 from threading import Event
 
 from benchmarks.execution import run_process
+
+
+def private_output(path):
+    def create(name, flags):
+        return os.open(name, flags, 0o600)
+    return open(path, 'x', encoding='utf-8', opener=create)
 
 
 def _output(*args):
@@ -66,7 +73,7 @@ def monitor(path: Path, pids: dict[str, int], interval: float, idle: float):
     if not math.isfinite(interval) or interval <= 0 or not math.isfinite(idle) or idle < 0:
         raise ValueError('interval must be positive and idle nonnegative, both finite')
     stop = Event()
-    with path.open('w', encoding='utf-8') as stream:
+    with private_output(path) as stream:
         def sample(phase):
             for mode, pid in pids.items():
                 row = dict(phase=phase, mode=mode, pid=pid, time=time.time(), **counters(pid))

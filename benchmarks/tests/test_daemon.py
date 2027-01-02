@@ -105,6 +105,7 @@ class DaemonBenchmarkTest(unittest.TestCase):
             run.assert_any_call([host, '--version'], 5000)
             provenance = json.loads((output / 'environment.json').read_text())
             self.assertIn('native_cli_sha256', provenance)
+            self.assertEqual(0o600, (output / 'environment.json').stat().st_mode & 0o777)
 
     def test_complete_trace_exposes_host_costs_and_missing_initialization_is_unmeasured(self):
         result = dict(duration_ns=1200000, exit_code=0, stdout='{}', stderr='', timed_out=False)
@@ -316,3 +317,30 @@ class DaemonBenchmarkTest(unittest.TestCase):
             self.assertEqual(expected, cli['operation_failed'])
             self.assertEqual(expected, mcp['operation_failed'])
             payload['elements'].append({'selector': {'resourceId': 'start'}})
+
+    def test_collection_creates_private_files_even_with_permissive_umask(self):
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'run'
+            subprocess.run([sys.executable, '-B', '-c', """
+from pathlib import Path
+import sys
+from unittest.mock import patch
+from benchmarks import daemon
+
+out = Path(sys.argv[1])
+def prepare(*args, **kwargs):
+    assert out.stat().st_mode & 0o777 == 0o700
+    assert (out / 'samples.jsonl').stat().st_mode & 0o777 == 0o600
+    return {'setup_error': 'offline'}
+
+result = dict(stdout='{}', stderr='', exit_code=0, timed_out=False, duration_ns=1)
+with patch.object(daemon, 'run_process', return_value=result), patch.object(daemon.time, 'sleep'):
+    daemon.collect(['host'], platform_name='ios', target='fixture', output=out,
+                   repetitions=1, timeout_ms=100, env={}, prepare=prepare)
+with daemon.monitor(out / 'resources.jsonl', {}, 1, 0):
+    pass
+""", str(output)], check=True, umask=0o022)
+            for name in ('samples.jsonl', 'summary.json', 'resources.jsonl'):
+                self.assertEqual(0o600, (output / name).stat().st_mode & 0o777)

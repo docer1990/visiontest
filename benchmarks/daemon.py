@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from benchmarks.assertions import evaluate
-from benchmarks.daemon_resources import monitor
+from benchmarks.daemon_resources import monitor, private_output
 from benchmarks.mcp import McpSession, McpProtocolError, McpTimeoutError, _public_payload
 from benchmarks.traces import join_trace
 from benchmarks.execution import run_process
@@ -381,7 +381,7 @@ def report(samples):
 def collect(prefix, *, platform_name, target, output, repetitions, timeout_ms, env,
             execute=measure, prepare=prepare_fixture, load_seconds=None):
     """Collect paired fresh CLI processes and optionally a persistent MCP session."""
-    output.mkdir(parents=True, exist_ok=False)
+    output.mkdir(mode=0o700, parents=True, exist_ok=False)
     samples = []
     measured_modes = ['standalone', 'daemon']
 
@@ -403,7 +403,7 @@ def collect(prefix, *, platform_name, target, output, repetitions, timeout_ms, e
     commands = {'command': ['get_device_info', '-p', platform_name, '--json'],
                 'flow': ['flow', '-p', platform_name, '--step', wait_step, '--step', wait_step, '--json'],
                 'compact': ['get_interactive_elements', '-p', platform_name, '--compact', '--json']}
-    with (output / 'samples.jsonl').open('w') as stream:
+    with private_output(output / 'samples.jsonl') as stream:
         def record(row):
             samples.append(row)
             print(json.dumps(row, sort_keys=True), file=stream, flush=True)
@@ -450,12 +450,13 @@ def collect(prefix, *, platform_name, target, output, repetitions, timeout_ms, e
             control('stop')
     # Preserve the flushed journal until the persistent trace has been finalized and joined.
     joined = output / 'joined.tmp'
-    with joined.open('w') as stream:
+    with private_output(joined) as stream:
         for row in samples:
             print(json.dumps(row, sort_keys=True), file=stream)
     joined.replace(output / 'samples.jsonl')
     summary = report(samples)
-    (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+    with private_output(output / 'summary.json') as stream:
+        stream.write(json.dumps(summary, indent=2) + '\n')
     return summary
 
 
@@ -489,7 +490,8 @@ def main():
                                    'RSS is host resident set after completion, not peak client RSS.',
                                    'Native HTTP and health spans are reported without subtracting admission costs.',
                                    'Short local pilot; no hardware-independent speed threshold.']}
-    (args.output / 'environment.json').write_text(json.dumps(provenance, indent=2) + '\n')
+    with private_output(args.output / 'environment.json') as stream:
+        stream.write(json.dumps(provenance, indent=2) + '\n')
     print(json.dumps(summary, indent=2))
 
 

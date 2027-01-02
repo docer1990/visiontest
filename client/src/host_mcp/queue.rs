@@ -1,4 +1,5 @@
 use super::calls::PreparedCall;
+use crate::host_dispatch::Queued;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +11,7 @@ pub(super) const MAX_QUEUED_CALLS: usize = 8;
 
 #[derive(Default)]
 struct QueueState {
-    jobs: VecDeque<Job>,
+    jobs: VecDeque<Queued<Job>>,
     pending: HashMap<String, Arc<AtomicBool>>,
     closed: bool,
 }
@@ -56,11 +57,13 @@ impl CallQueue {
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         state.pending.insert(key, Arc::clone(&cancelled));
-        state.jobs.push_back(Job {
+        let job = Job {
             id,
             call,
             cancelled,
-        });
+        };
+        let trace = job.call.trace.clone();
+        state.jobs.push_back(Queued::new(job, trace));
         self.changed.notify_all();
         Ok(())
     }
@@ -70,7 +73,7 @@ impl CallQueue {
         let key = id.to_string();
         if let Some(flag) = state.pending.get(&key) {
             flag.store(true, Ordering::Release);
-            if let Some(index) = state.jobs.iter().position(|job| job.id == *id) {
+            if let Some(index) = state.jobs.iter().position(|job| job.item.id == *id) {
                 state.jobs.remove(index);
                 state.pending.remove(&key);
                 self.changed.notify_all();
@@ -102,7 +105,7 @@ impl CallQueue {
             .unwrap();
         let job = state.jobs.pop_front();
         self.changed.notify_all();
-        job
+        job.map(Queued::dequeue)
     }
 
     // Only one of the worker and the expiry thread can claim a queued call.
@@ -114,14 +117,15 @@ impl CallQueue {
                 .jobs
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, job)| job.call.queue_deadline)
+                .min_by_key(|(_, job)| job.item.call.queue_deadline)
             {
                 let left = job
+                    .item
                     .call
                     .queue_deadline
                     .saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return state.jobs.remove(index);
+                    return state.jobs.remove(index).map(Queued::dequeue);
                 }
                 state = self.changed.wait_timeout(state, left).unwrap().0;
             } else if state.closed {

@@ -19,7 +19,7 @@ def union_duration(intervals: list[tuple[int, int]]) -> int:
     return total
 
 
-def join_trace(path, calls):
+def join_trace(path, calls, *, describe=None):
     try:
         rows = [json.loads(line) for line in Path(path).read_text(encoding='utf-8').splitlines()]
         if any(not isinstance(row, dict) for row in rows):
@@ -46,7 +46,7 @@ def join_trace(path, calls):
         return {call['sample_id']: {
             'session_id': row['sessionId'], 'invocation_id': row['invocationId'],
             'invocation_sequence': row['invocationSequence'],
-            'trace_complete': True, **_contributors(rows, row),
+            'trace_complete': True, **(describe or _contributors)(rows, row),
         } for call, row in zip(calls, invocations) if call['measured']}
     except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
         gap = str(error) if isinstance(error, TraceValidationError) else 'invalid_trace'

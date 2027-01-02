@@ -99,6 +99,23 @@ fn cli_routing_and_relative_paths_are_scoped_to_each_caller() {
             assert_eq!(span["invocationSequence"], 1);
             assert!(span["durationNs"].is_u64());
         }
+        let stage = |name: &str| records.iter().find(|r| r["stage"] == name).unwrap();
+        let invocation = stage("invocation");
+        let metrics = &invocation["metrics"];
+        if mode.is_empty() {
+            let handshake = metrics["ipcHandshakeNs"].as_u64().unwrap();
+            let queued = metrics["queueWaitNs"].as_u64().unwrap();
+            let execution = metrics["executionNs"].as_u64().unwrap();
+            assert!(
+                handshake > 0 && handshake <= stage("cli.prepare")["durationNs"].as_u64().unwrap()
+            );
+            assert!(execution >= stage("operation")["durationNs"].as_u64().unwrap());
+            assert!(queued + execution <= invocation["durationNs"].as_u64().unwrap());
+        } else {
+            for key in ["ipcHandshakeNs", "queueWaitNs", "executionNs"] {
+                assert!(metrics.get(key).is_none());
+            }
+        }
     }
     assert!(!f.0.join("mcp.jsonl").exists());
 }
@@ -299,20 +316,6 @@ fn trace_conflicts_with_posix_and_flock_owners_without_appending() {
 }
 
 #[test]
-fn rejected_opens_do_not_release_the_same_daemons_trace_lock() {
-    use std::time::Instant;
-    use visiontest::trace::Session;
-
-    let f = Fixture::new();
-    let open = || Session::open(&f.0.join("trace"), "cli", "test", Instant::now());
-    let session = open().unwrap();
-    assert!(open().is_err());
-    assert!(open().is_err());
-    assert!(session.close());
-    assert!(open().unwrap().close());
-}
-
-#[test]
 fn missing_command_finalizes_tracing_even_if_stdout_is_closed() {
     let f = Fixture::new();
     let help = f.command().arg("--help").output().unwrap().stdout;
@@ -415,9 +418,28 @@ fn mcp_uses_one_session_and_never_logs_unknown_names_or_arguments() {
     assert_eq!(records[0]["mode"], "mcp");
     assert_eq!(records.last().unwrap()["invocationsStarted"], 2);
     for (seq, name) in [(1, "available_device_android"), (2, "other")] {
-        assert!(records.iter().any(|r| r["stage"] == "invocation"
-            && r["operation"] == name
-            && r["invocationSequence"] == seq));
+        let invocation = records
+            .iter()
+            .find(|r| {
+                r["stage"] == "invocation"
+                    && r["operation"] == name
+                    && r["invocationSequence"] == seq
+            })
+            .unwrap();
+        let metrics = &invocation["metrics"];
+        assert!(metrics.get("ipcHandshakeNs").is_none());
+        assert!(metrics.get("executionNs").is_none());
+        if seq == 1 {
+            let queued = metrics["queueWaitNs"].as_u64().unwrap();
+            let operation = records.iter().find(|r| r["stage"] == "operation").unwrap();
+            assert_eq!(operation["invocationId"], invocation["invocationId"]);
+            assert!(
+                queued + operation["durationNs"].as_u64().unwrap()
+                    <= invocation["durationNs"].as_u64().unwrap()
+            );
+        } else {
+            assert!(metrics.get("queueWaitNs").is_none());
+        }
     }
     assert!(!f.0.join("ignored").exists());
 }

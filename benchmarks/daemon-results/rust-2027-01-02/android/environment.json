@@ -1,0 +1,27 @@
+{
+  "host": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "python": "3.15.2",
+  "native_cli_version": "visiontest version 1.0.1",
+  "platform": "android",
+  "target": "emulator-5554",
+  "repetitions": 10,
+  "timeout_ms": 60000,
+  "load_seconds": 60,
+  "sample_interval_s": 1,
+  "idle_seconds": 3,
+  "native_cli_sha256": "17369fd1a705d6cf628cc8b6a779f3a93ffc02bbbd551034979c5e5d579dcdd7",
+  "git_commit": "709eccffb0915fe673bd14189de513b66bf45ea7",
+  "limitations": [
+    "Synthetic fixture reset/readiness precedes each read-only sample or sequence; setup native calls are untraced.",
+    "RSS is host resident set after completion, not peak client RSS.",
+    "Native HTTP and health spans are reported without subtracting admission costs.",
+    "Short local pilot; no hardware-independent speed threshold."
+  ],
+  "source": "Working tree based on git_commit with #101 tracing changes",
+  "rustc": "1.100.1",
+  "model": "sdk_gphone64_arm64",
+  "os": "Android 17 API 37",
+  "fixture_apk_sha256": "dd96c20ebde8f1aaa12c137a59e6a085ed03dcfa99244cfe86a65f222dad17fd",
+  "server_apk_sha256": "4def354b4044969150dccbfb4e80341aa216d8466a789ce9a9d0335e08c8779f",
+  "instrumentation_apk_sha256": "bcbe2f2eec2b17205de4311bef8c0413a8012e59ba34855fdbde8659d060a121"
+}

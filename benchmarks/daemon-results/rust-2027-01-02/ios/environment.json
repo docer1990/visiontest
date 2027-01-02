@@ -1,0 +1,27 @@
+{
+  "host": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "python": "3.15.2",
+  "native_cli_version": "visiontest version 1.0.1",
+  "platform": "ios",
+  "target": "BCE46790-E094-41E9-895C-18F236DFF50E",
+  "repetitions": 10,
+  "timeout_ms": 60000,
+  "load_seconds": 60,
+  "sample_interval_s": 1,
+  "idle_seconds": 3,
+  "native_cli_sha256": "17369fd1a705d6cf628cc8b6a779f3a93ffc02bbbd551034979c5e5d579dcdd7",
+  "git_commit": "709eccffb0915fe673bd14189de513b66bf45ea7",
+  "limitations": [
+    "Synthetic fixture reset/readiness precedes each read-only sample or sequence; setup native calls are untraced.",
+    "RSS is host resident set after completion, not peak client RSS.",
+    "Native HTTP and health spans are reported without subtracting admission costs.",
+    "Short local pilot; no hardware-independent speed threshold."
+  ],
+  "source": "Working tree based on git_commit with #101 tracing changes",
+  "rustc": "1.100.1",
+  "model": "iPhone 17",
+  "os": "iOS 26.5",
+  "xcode": "27.2 (27B52)",
+  "fixture_sha256": "849e00c8058332c1026fc69bd9760cb04e7199e528eeb3a3358f50bf3409fcd4",
+  "xctest_binary_sha256": "9eebe7569ad2778c6046f0a33aca9b9f58bed900a63f3d6b599eeae4a26ff235"
+}

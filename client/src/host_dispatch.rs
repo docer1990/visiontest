@@ -13,7 +13,45 @@ use visiontest::host_process::run_inventory;
 use visiontest::management::{self, Mode, Operation};
 use visiontest::read_operations::Platform;
 use visiontest::target_admission::{AdmissionError, admit_target_for};
-use visiontest::trace::{Span, Stage};
+use visiontest::trace::{Metric, Span, Stage};
+
+// Keep the timer with the queue entry so expiry and cancellation also end the wait.
+pub(crate) struct Queued<T> {
+    _timer: Option<QueueTimer>,
+    pub(crate) item: T,
+}
+
+impl<T> Queued<T> {
+    pub(crate) fn new(item: T, trace: Option<Span>) -> Self {
+        Self {
+            item,
+            _timer: trace.map(|span| QueueTimer {
+                span,
+                started: Instant::now(),
+            }),
+        }
+    }
+
+    pub(crate) fn dequeue(self) -> T {
+        self.item
+    }
+}
+
+struct QueueTimer {
+    span: Span,
+    started: Instant,
+}
+
+impl Drop for QueueTimer {
+    fn drop(&mut self) {
+        self.span
+            .metric(Metric::QueueWaitNs, elapsed_ns(self.started));
+    }
+}
+
+pub(crate) fn elapsed_ns(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
 
 pub fn finish_span(span: &Span, code: u8, stop: Option<OperationStop>) {
     match stop {

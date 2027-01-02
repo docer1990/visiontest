@@ -63,6 +63,9 @@ pub enum Metric {
     DecodedBytes,
     PollCount,
     WaitNs,
+    IpcHandshakeNs,
+    QueueWaitNs,
+    ExecutionNs,
 }
 impl Metric {
     fn name(self) -> &'static str {
@@ -72,6 +75,9 @@ impl Metric {
             Self::DecodedBytes => "decodedBytes",
             Self::PollCount => "pollCount",
             Self::WaitNs => "waitNs",
+            Self::IpcHandshakeNs => "ipcHandshakeNs",
+            Self::QueueWaitNs => "queueWaitNs",
+            Self::ExecutionNs => "executionNs",
         }
     }
 }

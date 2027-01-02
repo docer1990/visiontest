@@ -2,7 +2,7 @@ import unittest
 import json
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from benchmarks import daemon
 
@@ -51,7 +51,9 @@ class DaemonBenchmarkTest(unittest.TestCase):
             summary = daemon.collect(['build/visiontest'], platform_name='ios', output=output,
                                      repetitions=2, timeout_ms=1000, env={}, target='fixture', execute=execute,
                                      prepare=lambda *a, **kw: {'setup_duration_ns': 9000000000, 'setup_error': None})
-            self.assertEqual(12, len(calls))
+            self.assertEqual(18, len(calls))
+            self.assertEqual(["get_interactive_elements", "-p", "ios", "--compact", "--json"], calls[12][0])
+            self.assertEqual(calls[12][0], calls[15][0])
             self.assertEqual(calls[0][0], calls[3][0])
             self.assertEqual(calls[6][0], calls[9][0])
             self.assertEqual(['flow', '-p', 'ios', '--step',
@@ -60,7 +62,7 @@ class DaemonBenchmarkTest(unittest.TestCase):
                               '--json'], calls[6][0])
             self.assertEqual(2, summary['flow/daemon']['samples'])
             self.assertEqual(1, summary['flow/daemon']['median_ms'])
-            self.assertEqual(16, len((output / 'samples.jsonl').read_text().splitlines()))
+            self.assertEqual(24, len((output / 'samples.jsonl').read_text().splitlines()))
             calls.clear()
             daemon.collect(['build/visiontest'], platform_name='android', output=Path(temporary) / 'android',
                            repetitions=2, timeout_ms=1000, env={}, target='fixture', execute=execute,
@@ -104,11 +106,15 @@ class DaemonBenchmarkTest(unittest.TestCase):
             provenance = json.loads((output / 'environment.json').read_text())
             self.assertIn('native_cli_sha256', provenance)
 
-    def test_complete_trace_exposes_host_costs_and_no_initialization_is_explicit_zero(self):
+    def test_complete_trace_exposes_host_costs_and_missing_initialization_is_unmeasured(self):
         result = dict(duration_ns=1200000, exit_code=0, stdout='{}', stderr='', timed_out=False)
-        rows = [dict(type='session'), dict(stage='invocation', durationNs=23),
-                dict(stage='cli.prepare', durationNs=7),
-                dict(type='session.end', complete=True, dropped=0, invocationsStarted=1, invocationsCompleted=1)]
+        from benchmarks.tests.test_traces import records, span
+        rows = records()
+        rows[1].update(durationNs=23, metrics={'ipcHandshakeNs': 2, 'queueWaitNs': 3, 'executionNs': 8})
+        rows.insert(1, span(1, 'cli.prepare', duration=7, identifier='b' * 32))
+        rows[-1]['written'] += 1
+        for event in rows[1:-1]:
+            event['operation'] = 'get_device_info'
         with tempfile.TemporaryDirectory() as temporary, patch.object(daemon, 'run_process', return_value=result):
             trace = Path(temporary) / 'trace.jsonl'
             trace.write_text('\n'.join(json.dumps(row) for row in rows))
@@ -116,8 +122,10 @@ class DaemonBenchmarkTest(unittest.TestCase):
                                  timeout_ms=10, env={}, trace_path=trace)
             self.assertTrue(row['trace_complete'])
             self.assertEqual(23, row['host_invocation_ns'])
+            self.assertEqual((2, 3, 8), (row['ipc_handshake_ns'], row['queue_wait_ns'], row['execution_ns']))
+            self.assertIsNone(row['native_request_ns'])
             self.assertEqual(7, row['cli_prepare_ns'])
-            self.assertEqual(0, row['component_init_ns'])
+            self.assertIsNone(row['component_init_ns'])
             self.assertEqual(0, row['native_http_count'])
 
     def test_setup_failure_is_retained_and_never_executes_measured_command(self):
@@ -132,7 +140,7 @@ class DaemonBenchmarkTest(unittest.TestCase):
             self.assertEqual(1, summary['flow/daemon']['setup_failures'])
             rows = [json.loads(line) for line in (output / 'samples.jsonl').read_text().splitlines()]
             failures = [r for r in rows if r.get('setup_error')]
-            self.assertEqual(8, len(failures))
+            self.assertEqual(12, len(failures))
             self.assertTrue(all(r['duration_ns'] is None and r['exit_code'] is None for r in failures))
 
     def test_fixture_preparation_resets_only_fixed_namespace_and_uses_standalone_readiness(self):
@@ -176,3 +184,135 @@ class DaemonBenchmarkTest(unittest.TestCase):
             row = daemon.measure(['build/visiontest'], ['get_device_info'], mode='daemon', phase='subsequent',
                                  timeout_ms=10, env={})
         self.assertTrue(row['operation_failed'])
+
+    def test_partial_trace_and_unknown_certainty_keep_failed_attempt(self):
+        result = dict(duration_ns=100, exit_code=0, timed_out=False, stderr='',
+                      stdout='{"steps":[{"certainty":"unknown"}]}')
+        with tempfile.TemporaryDirectory() as tmp, patch.object(daemon, 'run_process', return_value=result):
+            path = Path(tmp) / 'trace'
+            path.write_text('{"type":')
+            row = daemon.measure(['host'], ['flow'], mode='daemon', phase='first_use',
+                                 env={}, timeout_ms=10, trace_path=path)
+            self.assertFalse(row['trace_complete'])
+            self.assertTrue(row['uncertain'])
+            self.assertEqual(1, daemon.summarize([row])['failures'])
+
+    def test_mcp_wait_and_returned_timeout(self):
+        session = Mock()
+        session.call_tool.return_value = {'isError': False, 'content': [
+            {'type': 'text', 'text': 'Operation timed out [Code: ERR_TIMEOUT]'}]}
+        row = daemon.measure_mcp(session, 'ios', 'wait', 'workflow')
+        session.call_tool.assert_called_once_with('ios_wait_for_element',
+            {'resourceId': 'start', 'timeoutMs': 5000, 'bundleId': 'dev.visiontest.benchmark'})
+        self.assertTrue(row['timed_out'])
+        self.assertTrue(row['operation_failed'])
+
+    def test_overlapping_throughput_uses_common_wall_window(self):
+        rows = [dict(phase="overlap", exit_code=0, duration_ms=1000, timed_out=False, uncertain=False,
+                     start_ns=start, end_ns=start + 10**9) for start in [0, 500000000]]
+        self.assertAlmostEqual(2 / 1.5, daemon.summarize(rows)['successes_per_second'])
+
+    def test_load_setup_failure_never_dispatches(self):
+        session, record = Mock(), Mock()
+        daemon.load([], {}, session, 'ios', {}, Path('.'), 10, 1, {}, record,
+                    lambda: {'setup_error': 'ambiguous target'})
+        session.call_tool.assert_not_called()
+        self.assertEqual('ambiguous target', record.call_args.args[0]['setup_error'])
+
+    def test_native_service_requires_metadata_for_every_exchange(self):
+        root = dict(invocationId='i', stage='invocation', durationNs=40, outcome='returned')
+        rows = [root, dict(invocationId='i', stage='http.exchange', durationNs=15),
+                dict(invocationId='i', type='native.timing', status='available',
+                     clockDomain='native.request', requestSpanId='a',
+                     spans=[dict(stage='request', durationNs=10)])]
+        self.assertEqual(10, daemon.describe(rows, root)['native_request_ns'])
+        rows.append(rows[1])
+        self.assertIsNone(daemon.describe(rows, root)['native_request_ns'])
+
+    def test_single_workflows_then_two_cli_clients_and_one_mcp_share_load_window(self):
+        session = Mock()
+        session.call_tool.return_value = {'structuredContent': {
+            'success': True, 'format': 'compact-v1', 'elements': [{'selector': {'resourceId': 'start'}}],
+            'found': True, 'resourceId': 'start', 'displayWidth': 400, 'displayHeight': 800,
+            'productName': 'simulator', 'osVersion': '26.5'}}
+        def cli(prefix, command, **kwargs):
+            return dict(mode='daemon', phase=kwargs['phase'], command=command,
+                        duration_ms=1, exit_code=0, start_ns=1, end_ns=1000001)
+        rows = []
+        commands = {key: [key] for key in ('command', 'compact', 'flow')}
+        with patch.object(daemon, 'monitor'), patch.object(daemon, 'measure', cli):
+            daemon.load([], commands, session, 'ios', {}, Path('.'), 10, 0, {}, rows.append,
+                        lambda: {'setup_error': None})
+        report = daemon.report(rows)
+        self.assertEqual(12, report['workflow/daemon']['samples'])
+        self.assertEqual(12, report['workflow/mcp']['samples'])
+        self.assertEqual(3, report['overlap/all']['samples'])
+        self.assertEqual(2, report['overlap/daemon']['samples'])
+        self.assertEqual(1, report['overlap/mcp']['samples'])
+        self.assertEqual(report['overlap/all']['elapsed_s'], report['overlap/daemon']['elapsed_s'])
+        self.assertEqual(13, session.call_tool.call_count)
+        self.assertEqual(0, report['workflow/mcp']['failures'])
+
+    def test_invalid_metric_is_a_gap_not_a_latency(self):
+        from benchmarks.tests.test_traces import records
+        rows = records()
+        rows[1]['metrics'] = {'queueWaitNs': -1}
+        sample = dict(command=['info'])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'trace'
+            path.write_text('\n'.join(map(json.dumps, rows)))
+            daemon.attach_trace(path, [sample])
+        self.assertFalse(sample['trace_complete'])
+        self.assertIsNone(sample['queue_wait_ns'])
+
+    def test_failed_mcp_initialization_is_not_dropped(self):
+        from benchmarks.mcp import McpTimeoutError
+        rows = []
+        with patch.object(daemon, 'McpSession') as session:
+            session.return_value.__enter__.return_value.initialize.side_effect = McpTimeoutError('timeout')
+            daemon.run_session([], {}, 'android', 'one', {}, Path('.'), 1, 1, 1, None,
+                               rows.append, None)
+        report = daemon.report(rows)['session_error/session/mcp']
+        self.assertEqual(1, report['failures'])
+        self.assertEqual(1, report['timeouts'])
+
+    def test_mcp_skipped_setup_does_not_consume_first_use(self):
+        rows = []
+        prepare = Mock(side_effect=[{'setup_error': 'offline'}, {'setup_error': None}])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(daemon, 'McpSession') as session, \
+                patch.object(daemon, 'load'), patch.object(daemon, 'rss_kib'):
+            client = session.return_value.__enter__.return_value
+            client.timings = {}
+            client.call_tool.return_value = {'structuredContent': {'found': True, 'resourceId': 'start'}}
+            daemon.run_session([], {}, 'ios', 'one', {}, Path(tmp), 1, 1, 1, None, rows.append, prepare)
+        self.assertEqual(['first_use'] * 3 + ['subsequent'], [r['phase'] for r in rows if 'response' in r])
+
+    def test_dead_mcp_session_preserves_timeout_and_stops_before_load(self):
+        from benchmarks.mcp import McpTimeoutError
+        rows = []
+        with tempfile.TemporaryDirectory() as tmp, patch.object(daemon, 'McpSession') as session, \
+                patch.object(daemon, 'load') as load, patch.object(daemon, 'rss_kib'):
+            client = session.return_value.__enter__.return_value
+            client.timings = {}
+            client.call_tool.side_effect = McpTimeoutError('timed out waiting for MCP response')
+            daemon.run_session([], {}, 'ios', 'one', {}, Path(tmp), 1, 1, 1, None, rows.append,
+                               lambda *a, **kw: {'setup_error': None})
+            load.assert_not_called()
+            self.assertEqual(1, client.call_tool.call_count)
+        self.assertTrue(rows[1]['uncertain'])
+        self.assertTrue(rows[1]['timed_out'])
+        self.assertEqual('session_error', rows[-1]['phase'])
+
+    def test_compact_requires_fixture_control_in_both_modes(self):
+        session = Mock()
+        payload = {'success': True, 'format': 'compact-v1', 'elements': []}
+        for expected in [True, False]:
+            session.call_tool.return_value = {'structuredContent': payload}
+            result = dict(exit_code=0, duration_ns=1, timed_out=False, stdout=json.dumps(payload), stderr='')
+            with patch.object(daemon, 'run_process', return_value=result):
+                cli = daemon.measure(['host'], ['get_interactive_elements', '-p', 'ios', '--compact', '--json'],
+                                     mode='daemon', phase='workflow', timeout_ms=1000, env={})
+            mcp = daemon.measure_mcp(session, 'ios', 'compact', 'workflow')
+            self.assertEqual(expected, cli['operation_failed'])
+            self.assertEqual(expected, mcp['operation_failed'])
+            payload['elements'].append({'selector': {'resourceId': 'start'}})

@@ -13,7 +13,8 @@ versioned offline fixtures, payload token estimates and a live iOS functional ch
 For standalone versus the automatic daemon, see
 [daemon collection and evidence](../docs/benchmarks/daemon.md). The dedicated
 `python3 -m benchmarks.daemon --help` runner records cold host startup, first
-device use, fresh subsequent clients, request counts and host RSS separately.
+device use, subsequent clients, warm MCP calls, host queues, native service,
+12-request workflows and resource series under overlapping CLI and MCP load.
 
 ## Prerequisites
 

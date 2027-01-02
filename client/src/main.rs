@@ -556,7 +556,11 @@ fn run_host_command(
                 && io::stderr().is_terminal()
                 && env::var_os("TERM").is_none_or(|term| term != "dumb");
             let mut request = execution_request(arguments)?;
+            let connecting = trace.path.as_ref().map(|_| Instant::now());
             let connection = connect(start()?, true)?;
+            if let Some(started) = connecting {
+                request["traceIpcHandshakeNs"] = json!(started.elapsed().as_nanos());
+            }
             trace.forward(&mut request);
             if stdin_flow {
                 connection.execute_stdin_flow(request)

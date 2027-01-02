@@ -1,4 +1,4 @@
-use crate::host_dispatch::{self, ExecutionOutput, Job};
+use crate::host_dispatch::{self, ExecutionOutput, Job, Queued};
 use crate::protocol::{CHUNK, CONTROL, Connection, FRAME, OUTPUT, VERSION, valid_build};
 use crate::runtime::Runtime;
 use anyhow::{Context, Result, bail, ensure};
@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use visiontest::host_operations::{ActionReplies, OperationStop};
-use visiontest::trace::{DIAGNOSTIC, Session, Span};
+use visiontest::trace::{DIAGNOSTIC, Metric, Session, Span};
 
 const POLL: Duration = Duration::from_millis(25);
 const IDLE: Duration = Duration::from_secs(15 * 60);
@@ -110,7 +110,7 @@ impl Request {
 
 struct State {
     preparing: usize,
-    queued: VecDeque<(Arc<Request>, Job)>,
+    queued: VecDeque<(Arc<Request>, Queued<Job>)>,
     active: Option<(Arc<Request>, Instant)>,
     stop_at: Option<Instant>,
     last_activity: Instant,
@@ -330,11 +330,17 @@ impl Host<'_> {
                 Some("ios") => Some(Platform::Ios),
                 _ => None,
             };
-            session.invocation_at(
+            let span = session.invocation_at(
                 crate::trace_operation(message["arguments"][0].as_str().unwrap_or("")),
                 platform,
                 entry,
-            )
+            )?;
+            if let Some(ns) = message["traceIpcHandshakeNs"].as_u64()
+                && u128::from(ns) <= entry.duration_since(origin).as_nanos()
+            {
+                span.metric(Metric::IpcHandshakeNs, ns);
+            }
+            Some(span)
         });
         let trace_failed = path.is_some() && trace.is_none();
         let job = host_dispatch::prepare(
@@ -392,7 +398,8 @@ impl Host<'_> {
             {
                 false
             } else {
-                state.queued.push_back((Arc::clone(&request), job));
+                let queued = Queued::new(job, request.trace.clone());
+                state.queued.push_back((Arc::clone(&request), queued));
                 state.last_activity = Instant::now();
                 true
             }
@@ -464,7 +471,7 @@ impl Host<'_> {
             .position(|(item, _)| Arc::ptr_eq(item, request))?;
         let (_, job) = state.queued.remove(index)?;
         state.last_activity = Instant::now();
-        Some(job)
+        Some(job.dequeue())
     }
 
     fn work(&self, execute: &Execute<'_>) {
@@ -481,7 +488,7 @@ impl Host<'_> {
                 thread::sleep(POLL);
                 continue;
             };
-            let _ = self.execute(&request, job, execute);
+            let _ = self.execute(&request, job.dequeue(), execute);
             let _ = request.socket.shutdown(Shutdown::Both);
             let mut state = self.state.lock().unwrap();
             state.active = None;
@@ -507,6 +514,7 @@ impl Host<'_> {
                 ActionReplies::None,
             );
         }
+        let executing = request.trace.as_ref().map(|span| (span, Instant::now()));
         let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             execute(job, request, &self.fences)
         }))
@@ -515,6 +523,9 @@ impl Host<'_> {
             streams: (1, String::new(), "Daemon execution failed".into()),
             replies: ActionReplies::None,
         });
+        if let Some((span, started)) = executing {
+            span.metric(Metric::ExecutionNs, host_dispatch::elapsed_ns(started));
+        }
         let (code, stdout, mut stderr) = output.streams;
         request.finish_trace(code, output.stop, &mut stderr);
         respond(

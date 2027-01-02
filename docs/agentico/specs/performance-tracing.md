@@ -103,13 +103,31 @@ Ordinary cancellations and non-socket timeout exceptions omit the error category
 
 ## Metrics and clocks
 
-Allowed metrics are `requestBytes`, `responseBytes`, `decodedBytes`, `pollCount`,
-and `waitNs`. Repeated measurements accumulate on the active span with safe
+Allowed host metrics are `requestBytes`, `responseBytes`, `decodedBytes`, `pollCount`,
+`waitNs`, `ipcHandshakeNs`, `queueWaitNs`, and `executionNs`.
+Repeated measurements accumulate on the active span with safe
 concurrent updates. Negative samples are ignored; totals saturate at the maximum
 signed 64-bit integer. Unmeasured metrics remain absent. Request and response byte
 counts refer to UTF-8 bodies at their actual transport boundary, not character
 counts or total network traffic. Decoded bytes refer to decoded screenshot data;
 poll counts and waits belong to their measured polling boundary.
+
+The `metrics` object on an `invocation` can include three host timings.
+
+- For forwarded CLI commands, `ipcHandshakeNs` covers the client connecting to
+  the daemon through the ready handshake, including startup when needed. The
+  client sends this elapsed duration with the request. It overlaps `cli.prepare`
+  and precedes the daemon invocation. It excludes executable hashing, request
+  transfer and the response.
+- For daemon and MCP calls, `queueWaitNs` covers successful queue insertion
+  through removal by the worker, expiry or cancellation. Rejected calls have
+  no queue measurement.
+- For dispatched daemon jobs, `executionNs` covers the worker's dispatch call,
+  including target admission and any nested operations. It excludes queue
+  wait, trace shutdown and sending the reply. MCP uses its existing
+  `operation` span for execution.
+
+Standalone commands and lifecycle commands omit all three metrics.
 
 The Rust host uses monotonic `Instant` values for durations and session-relative
 start offsets. Values are nonnegative. Preserve invocation and parent identity
